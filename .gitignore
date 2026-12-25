@@ -1,0 +1,16 @@
+/target
+/dist
+
+# made by the game
+/songs
+/userdata
+/exports
+
+# local files
+/sounds
+/backups
+/captures
+/external
+/import/*
+!/import/README.md
+/media

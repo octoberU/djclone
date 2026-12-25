@@ -1,0 +1,67 @@
+//! Generates a flawless run, for the demo, star thresholds and tests.
+
+use crate::chart::{Compiled, NoteKind, ScratchDir};
+use crate::engine::{Action, Input};
+
+/// Seconds between movements of the platter or the dial.
+const REPORT: f64 = 0.025;
+
+pub fn perfect_run(chart: &Compiled) -> Vec<Input> {
+    let mut out: Vec<Input> =
+        chart.fader.iter().map(|f| Input { time: f.time, action: Action::Fader(f.pos) }).collect();
+    for s in &chart.spikes {
+        let fader = |time, pos| Input { time, action: Action::Fader(pos) };
+        out.extend([fader(s.time, s.pos), fader(s.until, s.from)]);
+    }
+    let mut platter = 1;
+    for (i, n) in chart.notes.iter().enumerate() {
+        let next = chart.notes[i + 1..].iter().find(|m| m.lane == n.lane).map_or(f64::INFINITY, |m| m.start);
+        let scratch = n.kind.dir().is_some();
+        let up = match n.kind {
+            NoteKind::Tap => n.start + 0.06,
+            _ => n.end,
+        };
+        // Let go before the next note on this lane.
+        let up = up.min(n.start + (next - n.start) * 0.9);
+        out.push(Input { time: n.start, action: Action::Down(n.lane) });
+        if let NoteKind::Scratch { dir, .. } = n.kind {
+            for w in n.steps.windows(2) {
+                platter = match dir {
+                    ScratchDir::Any => -platter,
+                    ScratchDir::Up => 1,
+                    ScratchDir::Down => -1,
+                };
+                out.push(Input { time: w[0] + (w[1] - w[0]) * 0.25, action: Action::Motion(platter * 4) });
+            }
+        }
+        if let NoteKind::SlowScratch { dir, .. } = n.kind {
+            let reports = ((up - n.start) / REPORT) as usize;
+            let way = if dir == ScratchDir::Down { -1 } else { 1 };
+            out.extend(
+                (0..reports).map(|k| Input { time: n.start + (k as f64 + 0.5) * REPORT, action: Action::Motion(way) }),
+            );
+        }
+        if matches!(n.kind, NoteKind::FreeScratch { .. }) {
+            // Nothing is judged here. Back and forth every eighth of a second.
+            let reports = ((up - n.start) / REPORT) as usize;
+            out.extend((1..reports).map(|k| Input {
+                time: n.start + k as f64 * REPORT,
+                action: Action::Motion(if k / 5 % 2 == 0 { 4 } else { -4 }),
+            }));
+        }
+        out.push(Input {
+            time: if scratch { up.max(n.steps[n.steps.len() - 2] + 0.001) } else { up },
+            action: Action::Up(n.lane),
+        });
+    }
+    for e in &chart.effects {
+        // Back and forth, 1.5 s per cycle.
+        let reports = ((e.end - e.start) / REPORT) as usize;
+        out.extend((0..reports).map(|k| {
+            let t = k as f64 * REPORT;
+            Input { time: e.start + t, action: Action::Dial(0.34 * (t / 1.5 * std::f64::consts::TAU).sin() as f32) }
+        }));
+    }
+    out.sort_by(|a, b| a.time.total_cmp(&b.time));
+    out
+}

@@ -1,0 +1,16 @@
+[package]
+name = "djc-input"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+djc-platform.workspace = true
+serde.workspace = true
+djc-core.workspace = true
+log.workspace = true
+rtrb.workspace = true
+windows.workspace = true
+
+[lints]
+workspace = true

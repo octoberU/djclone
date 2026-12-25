@@ -1,0 +1,1087 @@
+//! Judging and scoring. Feed [`Input`]s in time order, call [`Session::advance`] every frame, then drain the
+//! [`Event`]s. All times are song seconds.
+
+use crate::chart::{Compiled, CompiledSpike, FaderPos, Lane, NoteKind, ScratchDir};
+use crate::effect::Dial;
+use crate::rules::Rules;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Input {
+    pub time: f64,
+    pub action: Action,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Down(Lane),
+    Up(Lane),
+    /// Signed platter motion. Only the sign matters to judging.
+    Motion(i32),
+    Fader(FaderPos),
+    Euphoria,
+    /// Position of the effects dial. -1 to 1 is a full turn.
+    Dial(f32),
+    Rewind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    /// `error` is input time minus note time.
+    NoteHit {
+        index: usize,
+        lane: Lane,
+        error: f64,
+        points: u32,
+    },
+    NoteMissed {
+        index: usize,
+        lane: Lane,
+    },
+    HoldEnded {
+        index: usize,
+        lane: Lane,
+        completed: bool,
+    },
+    ScratchStep {
+        index: usize,
+        lane: Lane,
+        step: usize,
+        points: u32,
+    },
+    FadeHit {
+        index: usize,
+        pos: FaderPos,
+        points: u32,
+    },
+    FadeMissed {
+        index: usize,
+    },
+    SpikeHit {
+        index: usize,
+        pos: FaderPos,
+        points: u32,
+    },
+    SpikeMissed {
+        index: usize,
+    },
+    /// The crossfader was in the wrong place for too long. The streak stays at zero until it is back.
+    MixLost,
+    MixFound,
+    /// A press with nothing to hit.
+    Stray {
+        lane: Lane,
+    },
+    StreakLost {
+        streak: u32,
+    },
+    MultiplierUp {
+        multiplier: u32,
+    },
+    PhraseBroken {
+        index: usize,
+    },
+    EuphoriaEarned {
+        bars: u32,
+    },
+    EuphoriaStarted,
+    EuphoriaEnded,
+    EffectStarted {
+        index: usize,
+    },
+    /// The dial began to turn, so points are doubled.
+    EffectTurned {
+        index: usize,
+    },
+    EffectEnded {
+        index: usize,
+    },
+    RewindReady,
+    Rewound {
+        from: f64,
+        to: f64,
+    },
+    Star {
+        count: u32,
+    },
+    /// Bonus for a streak from the very first note.
+    HotStart {
+        points: u32,
+    },
+    Finished,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Pending,
+    Active,
+    Hit,
+    Missed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneState {
+    /// Nothing hit yet.
+    Waiting,
+    Playing,
+    /// Silent after a miss, until the next hit or [`Rules::recovery`].
+    Cut,
+}
+
+#[derive(Clone, Debug)]
+pub struct NoteState {
+    pub phase: Phase,
+    pub steps: Vec<bool>,
+    pub perfect: bool,
+    /// The first press of a scratch was scored already.
+    pressed: bool,
+    scored_to: f64,
+    /// Fraction of a point left over from the last slice, so the score does not depend on the frame rate.
+    carry: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Phrase {
+    total: u32,
+    done: u32,
+    broken: bool,
+    awarded: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stats {
+    pub score: u32,
+    pub notes_hit: u32,
+    pub notes_total: u32,
+    /// Spikes are crossfades too.
+    pub fades_hit: u32,
+    pub fades_total: u32,
+    pub perfects: u32,
+    pub best_streak: u32,
+    pub stars: u32,
+    /// Mean tap error in seconds. Positive is late.
+    pub mean_error: f64,
+}
+
+impl Stats {
+    pub fn percent(&self) -> f32 {
+        let total = self.notes_total + self.fades_total;
+        if total == 0 { 0.0 } else { (self.notes_hit + self.fades_hit) as f32 * 100.0 / total as f32 }
+    }
+    pub fn full_combo(&self) -> bool {
+        self.notes_total + self.fades_total > 0
+            && self.notes_hit == self.notes_total
+            && self.fades_hit == self.fades_total
+    }
+}
+
+pub struct Session {
+    pub chart: Arc<Compiled>,
+    pub rules: Rules,
+    time: f64,
+    notes: Vec<NoteState>,
+    fades: Vec<Phase>,
+    spikes: Vec<Phase>,
+    phrases: Vec<Phrase>,
+    held: [bool; 3],
+    fader: FaderPos,
+    /// Position before the last move, and when it moved.
+    fader_before: FaderPos,
+    fader_moved: f64,
+    /// Since when the crossfader is in the wrong place.
+    wrong_since: Option<f64>,
+    mix_lost: bool,
+    last_motion: f64,
+    /// Direction of the current stroke. 0 at rest.
+    stroke: i32,
+    /// When the lane was cut by a miss.
+    lane_cut: [Option<f64>; 3],
+    lane_started: [bool; 3],
+    score: u32,
+    streak: u32,
+    best_streak: u32,
+    /// No mistake yet, for the hot start.
+    clean: bool,
+    /// Like [`NoteState::carry`], for the crossfader and dial points.
+    carry: f64,
+    bars: u32,
+    euphoria_end_beat: Option<f64>,
+    dial: Dial,
+    rewinds: u32,
+    double_until: f64,
+    /// Where the last rewind led to.
+    landed: f64,
+    errors: Vec<f64>,
+    max_score: u32,
+    stars: u32,
+    finished: bool,
+    events: Vec<Event>,
+}
+
+const EPS: f64 = 1e-6;
+/// Motion after a pause this long is a new stroke. Seconds.
+const STROKE_GAP: f64 = 0.04;
+/// Milliseconds judged at once. Slices end at multiples of this, so the result does not depend on the frame rate.
+pub(crate) const SLICE_MS: i32 = 5;
+const MAX_SLICE: f64 = SLICE_MS as f64 / 1000.0;
+
+/// The next end of a slice.
+pub(crate) fn grid_after(t: f64) -> f64 {
+    ((t / MAX_SLICE + 1e-6).floor() + 1.0) * SLICE_MS as f64 / 1000.0
+}
+
+impl Session {
+    pub fn new(chart: Arc<Compiled>, rules: Rules) -> Self {
+        let max_score = Self::perfect_score(&chart, &rules);
+        Self::with_max(chart, rules, max_score)
+    }
+
+    fn with_max(chart: Arc<Compiled>, rules: Rules, max_score: u32) -> Self {
+        let mut phrases = vec![Phrase::default(); chart.euphoria.len()];
+        for p in chart
+            .notes
+            .iter()
+            .map(|n| n.phrase)
+            .chain(chart.fader.iter().map(|f| f.phrase))
+            .chain(chart.spikes.iter().map(|s| s.phrase))
+            .flatten()
+        {
+            phrases[p].total += 1;
+        }
+        let notes = chart
+            .notes
+            .iter()
+            .map(|n| NoteState {
+                phase: Phase::Pending,
+                steps: vec![false; n.steps.len().saturating_sub(1)],
+                perfect: false,
+                pressed: false,
+                scored_to: n.start,
+                carry: 0.0,
+            })
+            .collect();
+        Self {
+            time: f64::NEG_INFINITY,
+            fades: vec![Phase::Pending; chart.fader.len()],
+            spikes: vec![Phase::Pending; chart.spikes.len()],
+            notes,
+            phrases,
+            held: [false; 3],
+            fader: FaderPos::Center,
+            fader_before: FaderPos::Center,
+            fader_moved: f64::NEG_INFINITY,
+            wrong_since: None,
+            mix_lost: false,
+            last_motion: f64::NEG_INFINITY,
+            stroke: 0,
+            lane_cut: [None; 3],
+            lane_started: [false; 3],
+            score: 0,
+            streak: 0,
+            best_streak: 0,
+            clean: true,
+            carry: 0.0,
+            bars: 0,
+            euphoria_end_beat: None,
+            dial: Dial::default(),
+            rewinds: 0,
+            double_until: f64::NEG_INFINITY,
+            landed: f64::NEG_INFINITY,
+            errors: vec![],
+            max_score,
+            stars: 0,
+            finished: false,
+            events: vec![],
+            chart,
+            rules,
+        }
+    }
+
+    /// Starts part-way. Everything earlier counts as hit, but gives no points.
+    /// `full` is [`Self::perfect_score`], which is too slow to compute on every jump.
+    pub fn joining(chart: Arc<Compiled>, rules: Rules, at: f64, full: u32) -> Self {
+        let mut s = Self::with_max(chart.clone(), rules, full);
+        for (n, state) in chart.notes.iter().zip(&mut s.notes).filter(|(n, _)| n.start < at) {
+            state.phase = Phase::Hit;
+            state.steps.fill(true);
+            s.lane_started[n.lane.index()] = true;
+            s.clean = false;
+            n.phrase.inspect(|&p| s.phrases[p].done += 1);
+        }
+        for (f, state) in chart.fader.iter().zip(&mut s.fades).filter(|(f, _)| f.time < at) {
+            *state = Phase::Hit;
+            f.phrase.inspect(|&p| s.phrases[p].done += 1);
+        }
+        for (f, state) in chart.spikes.iter().zip(&mut s.spikes).filter(|(f, _)| f.time < at) {
+            *state = Phase::Hit;
+            f.phrase.inspect(|&p| s.phrases[p].done += 1);
+        }
+        s.phrases.iter_mut().for_each(|p| p.awarded = p.total > 0 && p.done >= p.total);
+        s.fader = chart.fader_at(at - EPS);
+        s.time = at;
+        s
+    }
+
+    /// Score of a flawless run without euphoria, effects or rewinds. Plays the whole song, so it is slow.
+    pub fn perfect_score(chart: &Arc<Compiled>, rules: &Rules) -> u32 {
+        let mut s = Self::with_max(chart.clone(), rules.clone(), u32::MAX);
+        for i in crate::bot::perfect_run(chart).into_iter().filter(|i| !matches!(i.action, Action::Dial(_))) {
+            s.input(i);
+        }
+        s.advance(chart.end + 2.0);
+        s.score
+    }
+
+    pub fn time(&self) -> f64 {
+        self.time
+    }
+    pub fn score(&self) -> u32 {
+        self.score
+    }
+    pub fn streak(&self) -> u32 {
+        self.streak
+    }
+    pub fn bars(&self) -> u32 {
+        self.bars
+    }
+    pub fn rewinds(&self) -> u32 {
+        self.rewinds
+    }
+    pub fn held(&self, lane: Lane) -> bool {
+        self.held[lane.index()]
+    }
+    pub fn fader(&self) -> FaderPos {
+        self.fader
+    }
+    pub fn note(&self, index: usize) -> &NoteState {
+        &self.notes[index]
+    }
+    pub fn fade(&self, index: usize) -> Phase {
+        self.fades[index]
+    }
+    pub fn spike(&self, index: usize) -> Phase {
+        self.spikes[index]
+    }
+    pub fn phrase_alive(&self, index: usize) -> bool {
+        self.phrases.get(index).is_some_and(|p| !p.broken && !p.awarded)
+    }
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+    pub fn euphoria_active(&self) -> bool {
+        self.euphoria_end_beat.is_some()
+    }
+    /// The points still count double after a rewind.
+    pub fn replaying(&self) -> bool {
+        self.time < self.double_until
+    }
+    /// In beats.
+    pub fn euphoria_left(&self) -> f64 {
+        self.euphoria_end_beat.map_or(0.0, |e| (e - self.chart.tempo.beat(self.time)).max(0.0))
+    }
+    /// Without euphoria, rewind and dial, as shown on the meter.
+    pub fn streak_multiplier(&self) -> u32 {
+        self.rules.multiplier(self.streak)
+    }
+    pub fn multiplier(&self) -> u32 {
+        self.streak_multiplier()
+            * if self.euphoria_active() { 2 } else { 1 }
+            * if self.replaying() { 2 } else { 1 }
+            * if self.effect_turned() { 2 } else { 1 }
+    }
+    /// The current effect zone and how far the dial is turned in it, -1 to 1.
+    pub fn effect(&self) -> Option<(usize, f32)> {
+        self.dial.zone.map(|z| (z, self.dial.amount))
+    }
+    /// The dial is turning in an effect zone, which doubles the points.
+    pub fn effect_turned(&self) -> bool {
+        self.dial.zone.is_some() && self.time <= self.dial.until
+    }
+    /// Not cut by a miss or by the crossfader.
+    pub fn lane_audible(&self, lane: Lane) -> bool {
+        let pos = if self.euphoria_active() { self.chart.mix_at(self.time) } else { self.fader };
+        self.lane_cut[lane.index()].is_none() && pos.lane_audible(lane)
+    }
+    pub fn lane_state(&self, lane: Lane) -> LaneState {
+        match (self.lane_cut[lane.index()].is_some(), self.lane_started[lane.index()]) {
+            (true, _) => LaneState::Cut,
+            (_, true) => LaneState::Playing,
+            _ => LaneState::Waiting,
+        }
+    }
+    /// The crossfader was wrong for too long. Nothing builds the streak until it is back.
+    pub fn mix_lost(&self) -> bool {
+        self.mix_lost
+    }
+    pub fn spinning(&self) -> bool {
+        self.time - self.last_motion < 0.08
+    }
+    /// While the mix is lost, the lane that the crossfader has cut cannot be played.
+    fn silenced(&self, lane: Lane) -> bool {
+        self.mix_lost && !self.fader.lane_audible(lane)
+    }
+    /// 0 to 5, linear between the thresholds.
+    pub fn star_progress(&self) -> f32 {
+        let f = self.score as f64 / self.max_score.max(1) as f64;
+        let mut lo = 0.0;
+        for (i, &hi) in self.rules.stars.iter().enumerate() {
+            if f < hi {
+                return i as f32 + ((f - lo) / (hi - lo)) as f32;
+            }
+            lo = hi;
+        }
+        5.0
+    }
+
+    pub fn stats(&self) -> Stats {
+        let hit = |p: Phase| matches!(p, Phase::Hit | Phase::Active) as u32;
+        Stats {
+            score: self.score,
+            notes_hit: self.notes.iter().map(|n| hit(n.phase)).sum(),
+            notes_total: self.notes.len() as u32,
+            fades_hit: self.fades.iter().chain(&self.spikes).map(|&p| hit(p)).sum(),
+            fades_total: (self.fades.len() + self.spikes.len()) as u32,
+            perfects: self.notes.iter().filter(|n| n.perfect).count() as u32,
+            best_streak: self.best_streak,
+            stars: self.stars,
+            mean_error: if self.errors.is_empty() {
+                0.0
+            } else {
+                self.errors.iter().sum::<f64>() / self.errors.len() as f64
+            },
+        }
+    }
+
+    pub fn drain_events(&mut self) -> std::vec::Drain<'_, Event> {
+        self.events.drain(..)
+    }
+
+    /// Inputs older than the current time are judged by their own timestamp.
+    pub fn input(&mut self, input: Input) {
+        if !input.time.is_finite() {
+            return;
+        }
+        self.advance(input.time);
+        let t = input.time;
+        match input.action {
+            Action::Down(lane) => self.press(lane, t),
+            Action::Up(lane) => self.release(lane, t),
+            Action::Motion(m) if m != 0 => self.motion(m.signum(), t),
+            Action::Motion(_) => self.stroke = 0,
+            Action::Fader(pos) => {
+                if self.fader != pos {
+                    self.fader_before = std::mem::replace(&mut self.fader, pos);
+                    self.fader_moved = t;
+                    self.cross_spikes(t);
+                }
+                self.check_fades(t);
+                self.check_mix(t);
+            }
+            Action::Euphoria => {
+                if self.bars > 0 && self.euphoria_end_beat.is_none() {
+                    self.euphoria_end_beat =
+                        Some(self.chart.tempo.beat(t) + self.bars as f64 * self.rules.euphoria_beats);
+                    self.bars = 0;
+                    self.events.push(Event::EuphoriaStarted);
+                }
+            }
+            Action::Dial(position) => {
+                let before = self.effect_turned();
+                self.dial.turn(position, t, self.rules.dial_hold);
+                if let (false, true, Some(index)) = (before, self.effect_turned(), self.dial.zone) {
+                    self.events.push(Event::EffectTurned { index });
+                }
+            }
+            Action::Rewind => self.rewind(t),
+        }
+    }
+
+    /// Judges everything up to `t`. Never goes backwards; only a rewind does.
+    pub fn advance(&mut self, t: f64) {
+        if !t.is_finite() || t <= self.time {
+            return;
+        }
+        if self.time == f64::NEG_INFINITY {
+            self.time = t.min(0.0);
+        }
+        while self.time < t {
+            let next = grid_after(self.time).min(t);
+            self.step(next);
+            self.time = next;
+        }
+    }
+
+    fn step(&mut self, t: f64) {
+        self.check_effect(t);
+        self.check_spikes(t);
+        self.check_fades(t);
+        self.check_mix(t);
+        self.keep_mixing(t);
+        for lane in Lane::ALL {
+            if self.lane_cut[lane.index()].is_some_and(|since| t - since >= self.rules.recovery) {
+                self.sound(lane);
+            }
+        }
+        for i in 0..self.notes.len() {
+            let n = &self.chart.notes[i];
+            if n.start - self.rules.tap_window > t {
+                break;
+            }
+            let (start, end, lane, kind) = (n.start, n.end, n.lane, n.kind);
+            match (self.notes[i].phase, kind) {
+                (Phase::Hit | Phase::Missed, _) => {}
+                (_, NoteKind::Scratch { .. } | NoteKind::SlowScratch { .. }) => {
+                    if t > end + self.rules.scratch_slack {
+                        let s = &self.notes[i].steps;
+                        let got = s.iter().filter(|&&h| h).count() as f64;
+                        if got / s.len().max(1) as f64 >= self.rules.scratch_pass - EPS {
+                            self.notes[i].phase = Phase::Hit;
+                            self.phrase_item(self.chart.notes[i].phrase, true);
+                            self.events.push(Event::HoldEnded { index: i, lane, completed: true });
+                        } else {
+                            self.resolve_miss(i);
+                        }
+                    } else {
+                        // The button may be let go and pressed again at any time.
+                        let on =
+                            self.held[lane.index()] && !self.silenced(lane) && t >= start - self.rules.scratch_slack;
+                        self.notes[i].phase = if on { Phase::Active } else { Phase::Pending };
+                        if on {
+                            self.start_scratch(i, t);
+                        }
+                    }
+                }
+                (Phase::Pending, NoteKind::FreeScratch { .. })
+                    if t >= start && self.held[lane.index()] && !self.silenced(lane) =>
+                {
+                    // Holding the button before it starts counts as an on-time press.
+                    self.hit_tap(i, start.max(self.time));
+                }
+                (Phase::Pending, NoteKind::FreeScratch { .. }) => {
+                    // Can be joined until half of it is over.
+                    if t > start + self.rules.tap_window.max((end - start) * 0.5) + EPS {
+                        self.resolve_miss(i);
+                    }
+                }
+                (Phase::Pending, _) => {
+                    if t > start + self.rules.tap_window + EPS {
+                        self.resolve_miss(i);
+                    }
+                }
+                (Phase::Active, _) => {
+                    if self.silenced(lane) || !self.held[lane.index()] {
+                        self.notes[i].scored_to = t;
+                    }
+                    self.accrue(i, t.min(end));
+                    if t >= end {
+                        self.notes[i].phase = Phase::Hit;
+                        self.events.push(Event::HoldEnded { index: i, lane, completed: true });
+                    }
+                }
+            }
+        }
+        if let Some(end) = self.euphoria_end_beat
+            && self.chart.tempo.beat(t) >= end
+        {
+            self.euphoria_end_beat = None;
+            self.events.push(Event::EuphoriaEnded);
+        }
+        if !self.finished && t > self.chart.end + 0.5 {
+            self.finished = true;
+            self.events.push(Event::Finished);
+        }
+    }
+
+    fn check_effect(&mut self, t: f64) {
+        let zone = self.chart.effect_at(t);
+        if zone != self.dial.zone {
+            self.events.extend(self.dial.zone.map(|index| Event::EffectEnded { index }));
+            self.events.extend(zone.map(|index| Event::EffectStarted { index }));
+            // The amount starts at 0 in every zone, wherever the dial was left.
+            self.dial.enter(zone);
+        }
+    }
+
+    fn fade_window(&self, i: usize) -> (f64, f64) {
+        let t = self.chart.fader[i].time;
+        let (before, after) = self.room(t);
+        (t - self.rules.fade_window.min(before), t + self.rules.fade_window.min(after))
+    }
+
+    fn spike_window(&self, i: usize) -> (f64, f64) {
+        let t = self.chart.spikes[i].time;
+        let (before, after) = self.room(t);
+        (t - self.rules.spike_window.min(before), t + self.rules.spike_window.min(after))
+    }
+
+    /// Half the time to the crossfader moves around the one at `t`.
+    fn room(&self, t: f64) -> (f64, f64) {
+        let (fades, spikes) = (&self.chart.fader, &self.chart.spikes);
+        let (f, s) = (fades.partition_point(|f| f.time < t), spikes.partition_point(|s| s.time < t));
+        let before = [f.checked_sub(1).map(|i| fades[i].time), s.checked_sub(1).map(|i| spikes[i].time)];
+        let (f, s) = (fades.partition_point(|f| f.time <= t), spikes.partition_point(|s| s.time <= t));
+        let after = [fades.get(f).map(|f| f.time), spikes.get(s).map(|s| s.time)];
+        let nearest = |times: [Option<f64>; 2]| {
+            times.into_iter().flatten().map(|o| (o - t).abs() / 2.0).fold(f64::INFINITY, f64::min)
+        };
+        (nearest(before), nearest(after))
+    }
+
+    /// The crossfader has just moved: it may have got across for a spike.
+    fn cross_spikes(&mut self, t: f64) {
+        for i in 0..self.spikes.len() {
+            let (open, close) = self.spike_window(i);
+            if t < open {
+                break;
+            }
+            let CompiledSpike { from, pos, .. } = self.chart.spikes[i];
+            let across = self.fader.reached(from, pos) && !self.fader_before.reached(from, pos);
+            if self.spikes[i] == Phase::Pending && t <= close && across {
+                self.hit_spike(i);
+                return;
+            }
+        }
+    }
+
+    fn hit_spike(&mut self, i: usize) {
+        let CompiledSpike { from, pos, phrase, .. } = self.chart.spikes[i];
+        self.spikes[i] = Phase::Hit;
+        self.switch_on(from, pos);
+        let points = self.award(self.rules.fade_points);
+        self.events.push(Event::SpikeHit { index: i, pos, points });
+        self.extend_streak();
+        self.phrase_item(phrase, true);
+    }
+
+    fn check_spikes(&mut self, t: f64) {
+        for i in 0..self.spikes.len() {
+            if self.spikes[i] != Phase::Pending {
+                continue;
+            }
+            let (open, close) = self.spike_window(i);
+            if t < open {
+                break;
+            }
+            if self.euphoria_active() && t >= self.chart.spikes[i].time {
+                self.hit_spike(i);
+            } else if t > close + MAX_SLICE {
+                self.spikes[i] = Phase::Missed;
+                self.events.push(Event::SpikeMissed { index: i });
+                self.break_streak();
+                self.phrase_item(self.chart.spikes[i].phrase, false);
+            }
+        }
+    }
+
+    /// The crossfader is away from where the chart wants it, but for a spike.
+    fn on_a_spike(&self, t: f64) -> bool {
+        let near = self.chart.spikes.partition_point(|s| s.time + self.rules.spike_window < t);
+        self.chart.spikes[near..]
+            .iter()
+            .take_while(|s| s.time - self.rules.spike_window <= t)
+            .any(|s| self.fader.reached(s.from, s.pos))
+    }
+
+    /// Makes a lane heard.
+    fn sound(&mut self, lane: Lane) {
+        self.lane_cut[lane.index()] = None;
+        self.lane_started[lane.index()] = true;
+    }
+
+    fn check_fades(&mut self, t: f64) {
+        for i in 0..self.fades.len() {
+            if self.fades[i] != Phase::Pending {
+                continue;
+            }
+            let (open, close) = self.fade_window(i);
+            if t < open {
+                break;
+            }
+            let fade = self.chart.fader[i];
+            let auto = self.euphoria_active() && t >= fade.time;
+            // After a missed fade the fader may be right for this one without having moved. That does not count.
+            let idle = i > 0 && self.fades[i - 1] == Phase::Missed && self.fader_moved < open;
+            if idle && !auto && self.fader == fade.pos {
+                if t > close {
+                    self.fades[i] = Phase::Missed;
+                }
+                continue;
+            }
+            // One slice of grace, in case the window closed between two slices.
+            if (self.fader == fade.pos && t <= close + MAX_SLICE) || auto {
+                self.fades[i] = Phase::Hit;
+                let before = if auto { self.chart.fader_at(fade.time - EPS) } else { self.fader_before };
+                self.switch_on(before, fade.pos);
+                // Before the award, so that this fade already counts for the streak.
+                self.find_mix();
+                let points = self.award(self.rules.fade_points);
+                self.events.push(Event::FadeHit { index: i, pos: fade.pos, points });
+                self.extend_streak();
+                self.phrase_item(fade.phrase, true);
+            } else if t > close {
+                self.fades[i] = Phase::Missed;
+                self.events.push(Event::FadeMissed { index: i });
+                self.break_streak();
+                self.phrase_item(fade.phrase, false);
+                if self.fader != self.chart.fader_at(t) {
+                    self.lose_mix(t);
+                }
+            }
+        }
+    }
+
+    /// A crossfade makes the lanes it brings in audible, even after a miss.
+    fn switch_on(&mut self, before: FaderPos, now: FaderPos) {
+        for lane in Lane::ALL {
+            let own = matches!((lane, now), (Lane::Green, FaderPos::Left) | (Lane::Blue, FaderPos::Right));
+            if own || (now.lane_audible(lane) && !before.lane_audible(lane)) {
+                self.sound(lane);
+            }
+        }
+    }
+
+    fn find_mix(&mut self) {
+        self.wrong_since = None;
+        if std::mem::take(&mut self.mix_lost) {
+            self.events.push(Event::MixFound);
+        }
+    }
+
+    /// Loses the mix when the crossfader stays where the chart does not want it.
+    fn check_mix(&mut self, t: f64) {
+        let wanted = self.chart.fader_at(t);
+        // Early for the next fade is fine.
+        let next = self.chart.fader.partition_point(|f| f.time <= t);
+        let early =
+            self.chart.fader.get(next).is_some_and(|f| f.pos == self.fader && f.time - t <= self.rules.fade_window);
+        if self.fader == wanted || early || self.euphoria_active() || self.on_a_spike(t) {
+            if self.mix_lost && !self.euphoria_active() {
+                self.switch_on(self.fader_before, self.fader);
+            }
+            self.find_mix();
+            return;
+        }
+        let since = *self.wrong_since.get_or_insert(t);
+        if t - since > self.rules.fade_window {
+            self.lose_mix(t);
+        }
+    }
+
+    /// Points for the crossfader and the dial, from the current time to `t`.
+    fn keep_mixing(&mut self, t: f64) {
+        let wanted = self.chart.fader_at(t);
+        let fader = if self.euphoria_active() { wanted } else { self.fader };
+        let side = wanted != FaderPos::Center && fader == wanted && !self.mix_lost;
+        let rate = side as u32 * self.rules.side_points_per_beat
+            + self.effect_turned() as u32 * self.rules.dial_points_per_beat;
+        if rate == 0 || t > self.chart.end {
+            return;
+        }
+        let tempo = &self.chart.tempo;
+        self.carry += (tempo.beat(t) - tempo.beat(self.time)) * rate as f64;
+        let whole = self.carry.floor();
+        self.carry -= whole;
+        self.award(whole as u32);
+    }
+
+    /// Scores the first press of a scratch.
+    fn start_scratch(&mut self, i: usize, t: f64) {
+        if std::mem::replace(&mut self.notes[i].pressed, true) {
+            return;
+        }
+        let (lane, error) = (self.chart.notes[i].lane, t - self.chart.notes[i].start);
+        self.sound(lane);
+        let points = self.award(self.tap_points(error));
+        self.events.push(Event::NoteHit { index: i, lane, error, points });
+        self.extend_streak();
+    }
+
+    fn tap_points(&self, error: f64) -> u32 {
+        self.rules.tap_points + if error.abs() <= self.rules.perfect_window { self.rules.perfect_points } else { 0 }
+    }
+
+    fn lose_mix(&mut self, t: f64) {
+        if std::mem::replace(&mut self.mix_lost, true) {
+            return;
+        }
+        self.events.push(Event::MixLost);
+        self.break_streak();
+        let phrase = self.chart.euphoria.iter().position(|p| p.0 <= t && t <= p.1);
+        self.phrase_item(phrase, false);
+    }
+
+    fn press(&mut self, lane: Lane, t: f64) {
+        self.held[lane.index()] = true;
+        if self.silenced(lane) {
+            return;
+        }
+        let mut forgiven = false;
+        for i in 0..self.notes.len() {
+            let n = &self.chart.notes[i];
+            if n.start > t + 0.5 {
+                break;
+            }
+            if n.lane != lane {
+                continue;
+            }
+            let judged = n.kind.dir().is_some();
+            if !judged && self.notes[i].phase == Phase::Pending && (t - n.start).abs() <= self.rules.tap_window + EPS {
+                self.hit_tap(i, t);
+                return;
+            }
+            if judged
+                && !matches!(self.notes[i].phase, Phase::Hit | Phase::Missed)
+                && t >= n.start - self.rules.scratch_slack
+                && t <= n.end
+            {
+                self.start_scratch(i, t);
+                return;
+            }
+            // Pressing early for a scratch, or again during a sustain, is not a mistake.
+            let lead = if n.kind.scratches() { 0.5 } else { 0.0 };
+            forgiven |= !matches!(n.kind, NoteKind::Tap) && t >= n.start - lead && t <= n.end + 0.15;
+        }
+        // Whoever goes on right after a rewind may press a note that counts already.
+        forgiven |= t < self.landed + 2.0 * self.rules.tap_window;
+        if !forgiven && self.rules.strict_taps {
+            self.events.push(Event::Stray { lane });
+            self.break_streak();
+        }
+    }
+
+    fn hit_tap(&mut self, i: usize, t: f64) {
+        let n = &self.chart.notes[i];
+        let error = t - n.start;
+        let sustained = !matches!(n.kind, NoteKind::Tap);
+        // A free scratch joined late would spoil the average.
+        if error.abs() <= self.rules.tap_window + EPS {
+            self.errors.push(error);
+        }
+        self.notes[i].perfect = error.abs() <= self.rules.perfect_window;
+        self.notes[i].scored_to = n.start.max(t);
+        self.resolve_hit(i, self.tap_points(error), error);
+        if sustained {
+            self.notes[i].phase = Phase::Active;
+        }
+    }
+
+    fn release(&mut self, lane: Lane, t: f64) {
+        self.held[lane.index()] = false;
+        for i in 0..self.notes.len() {
+            let n = &self.chart.notes[i];
+            if n.start > t + self.rules.tap_window {
+                break;
+            }
+            if n.lane == lane && self.notes[i].phase == Phase::Active {
+                match n.kind {
+                    NoteKind::Scratch { .. } | NoteKind::SlowScratch { .. } => {
+                        self.notes[i].phase = Phase::Pending;
+                        continue;
+                    }
+                    // Can be joined again.
+                    NoteKind::FreeScratch { .. } => continue,
+                    _ => {}
+                }
+                let end = n.end;
+                self.accrue(i, t.min(end));
+                self.notes[i].phase = Phase::Hit;
+                self.events.push(Event::HoldEnded { index: i, lane, completed: t >= end - self.rules.tap_window });
+            }
+        }
+    }
+
+    fn motion(&mut self, sign: i32, t: f64) {
+        let fresh = sign != self.stroke || t - self.last_motion > STROKE_GAP;
+        (self.stroke, self.last_motion) = (sign, t);
+        for i in 0..self.notes.len() {
+            let n = &self.chart.notes[i];
+            if n.start - self.rules.scratch_slack > t {
+                break;
+            }
+            let Some(dir) = n.kind.dir() else { continue };
+            let slow = matches!(n.kind, NoteKind::SlowScratch { .. });
+            let lane = n.lane;
+            let over =
+                matches!(self.notes[i].phase, Phase::Hit | Phase::Missed) || t > n.end + self.rules.scratch_slack;
+            if over
+                || !self.held[lane.index()]
+                || self.silenced(lane)
+                || (dir == ScratchDir::Up && sign < 0)
+                || (dir == ScratchDir::Down && sign > 0)
+            {
+                continue;
+            }
+            let done = &self.notes[i].steps;
+            let last = done.len() - 1;
+            let now = n.steps[1..=last].partition_point(|&s| s <= t);
+            // A stroke may still finish the last step, or already begin the next one.
+            let slack = self.rules.scratch_slack.min((n.steps[1] - n.steps[0]) * 0.5);
+            let late = (now > 0 && !done[now - 1] && t - n.steps[now] <= slack).then(|| now - 1);
+            let early = (fresh && now < last && !done[now + 1] && n.steps[now + 1] - t <= slack).then_some(now + 1);
+            let Some(step) = late.or((!done[now]).then_some(now)).or(early) else { continue };
+            self.notes[i].steps[step] = true;
+            self.sound(lane);
+            let points = self.award(if slow { self.rules.slow_step_points } else { self.rules.scratch_step_points });
+            self.events.push(Event::ScratchStep { index: i, lane, step, points });
+        }
+    }
+
+    /// Sustain points up to `to`.
+    fn accrue(&mut self, i: usize, to: f64) {
+        let n = &self.chart.notes[i];
+        let s = &mut self.notes[i];
+        if to <= s.scored_to || n.end <= n.start {
+            return;
+        }
+        let beats = (to - s.scored_to) / (n.end - n.start) * n.beats;
+        s.scored_to = to;
+        let bonus =
+            if matches!(n.kind, NoteKind::FreeScratch { .. }) && to - self.last_motion < 0.15 { 2.0 } else { 1.0 };
+        s.carry += beats * bonus * self.rules.hold_points_per_beat as f64;
+        let whole = s.carry.floor();
+        s.carry -= whole;
+        self.award(whole as u32);
+    }
+
+    fn resolve_hit(&mut self, i: usize, points: u32, error: f64) {
+        let (lane, phrase) = (self.chart.notes[i].lane, self.chart.notes[i].phrase);
+        self.notes[i].phase = Phase::Hit;
+        self.sound(lane);
+        let points = self.award(points);
+        self.events.push(Event::NoteHit { index: i, lane, error, points });
+        self.extend_streak();
+        self.phrase_item(phrase, true);
+    }
+
+    fn resolve_miss(&mut self, i: usize) {
+        let (lane, phrase) = (self.chart.notes[i].lane, self.chart.notes[i].phrase);
+        self.notes[i].phase = Phase::Missed;
+        self.lane_cut[lane.index()] = Some(self.chart.notes[i].start.max(self.time));
+        self.events.push(Event::NoteMissed { index: i, lane });
+        self.break_streak();
+        self.phrase_item(phrase, false);
+    }
+
+    fn award(&mut self, base: u32) -> u32 {
+        let points = base * self.multiplier();
+        self.add(points);
+        points
+    }
+
+    fn add(&mut self, points: u32) {
+        self.score = self.score.saturating_add(points);
+        let stars = self.star_progress().floor() as u32;
+        while self.stars < stars {
+            self.stars += 1;
+            self.events.push(Event::Star { count: self.stars });
+        }
+    }
+
+    fn extend_streak(&mut self) {
+        if self.mix_lost {
+            return;
+        }
+        let before = self.streak_multiplier();
+        self.streak += 1;
+        self.best_streak = self.best_streak.max(self.streak);
+        let after = self.streak_multiplier();
+        if after > before {
+            self.events.push(Event::MultiplierUp { multiplier: after });
+        }
+        if self.clean && self.streak == self.rules.hot_start.0 {
+            self.clean = false;
+            self.add(self.rules.hot_start.1);
+            self.events.push(Event::HotStart { points: self.rules.hot_start.1 });
+        }
+        if self.rules.rewind_streak > 0 && self.streak.is_multiple_of(self.rules.rewind_streak) && self.rewinds == 0 {
+            self.rewinds = 1;
+            self.events.push(Event::RewindReady);
+        }
+    }
+
+    fn break_streak(&mut self) {
+        self.clean = false;
+        if self.streak > 0 {
+            self.events.push(Event::StreakLost { streak: self.streak });
+            self.streak = 0;
+        }
+    }
+
+    fn phrase_item(&mut self, phrase: Option<usize>, ok: bool) {
+        let Some(index) = phrase else { return };
+        let p = &mut self.phrases[index];
+        if p.awarded || p.broken {
+            return;
+        }
+        if !ok {
+            p.broken = true;
+            self.events.push(Event::PhraseBroken { index });
+            return;
+        }
+        p.done += 1;
+        if p.done >= p.total {
+            p.awarded = true;
+            self.bars = (self.bars + 1).min(self.rules.max_euphoria);
+            self.events.push(Event::EuphoriaEarned { bars: self.bars });
+        }
+    }
+
+    fn rewind(&mut self, t: f64) {
+        if self.rewinds == 0 || t < self.double_until {
+            return;
+        }
+        let tempo = &self.chart.tempo;
+        let to = tempo.seconds_f(tempo.ticks(t) - self.rules.rewind_beats * crate::PPQ as f64).max(0.0);
+        self.rewinds -= 1;
+        for (n, s) in self.chart.notes.iter().zip(&mut self.notes) {
+            // Notes that started before the landing point stay as they were.
+            if n.start > to + self.rules.tap_window {
+                *s = NoteState {
+                    phase: Phase::Pending,
+                    steps: vec![false; s.steps.len()],
+                    perfect: false,
+                    pressed: false,
+                    scored_to: n.start,
+                    carry: 0.0,
+                };
+            }
+        }
+        for (f, s) in self.chart.fader.iter().zip(&mut self.fades) {
+            if f.time > to + self.rules.fade_window {
+                *s = Phase::Pending;
+            }
+        }
+        for (f, s) in self.chart.spikes.iter().zip(&mut self.spikes) {
+            if f.time > to + self.rules.spike_window {
+                *s = Phase::Pending;
+            }
+        }
+        // Earned phrases stay earned. Recount the others.
+        for (index, p) in self.phrases.iter_mut().enumerate().filter(|(_, p)| !p.awarded) {
+            let states =
+                self.chart.notes.iter().zip(&self.notes).filter(|(n, _)| n.phrase == Some(index)).map(|(_, s)| s.phase);
+            let fades =
+                self.chart.fader.iter().zip(&self.fades).filter(|(f, _)| f.phrase == Some(index)).map(|(_, &s)| s);
+            let spikes =
+                self.chart.spikes.iter().zip(&self.spikes).filter(|(f, _)| f.phrase == Some(index)).map(|(_, &s)| s);
+            (p.done, p.broken) = states.chain(fades).chain(spikes).fold((0, false), |(done, broken), s| {
+                (done + matches!(s, Phase::Hit | Phase::Active) as u32, broken || s == Phase::Missed)
+            });
+        }
+        if let Some(end) = &mut self.euphoria_end_beat {
+            *end -= self.rules.rewind_beats.min(tempo.beat(t));
+        }
+        self.lane_cut = [None; 3];
+        self.double_until = t;
+        self.landed = to;
+        self.time = to;
+        self.last_motion = f64::NEG_INFINITY;
+        self.dial.until = f64::NEG_INFINITY;
+        (self.wrong_since, self.mix_lost) = (None, false);
+        self.finished = false;
+        self.events.push(Event::Rewound { from: t, to });
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,17 @@
+[package]
+name = "djc-analysis"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+djc-core.workspace = true
+djc-audio.workspace = true
+anyhow.workspace = true
+realfft.workspace = true
+
+[dev-dependencies]
+hound.workspace = true
+
+[lints]
+workspace = true

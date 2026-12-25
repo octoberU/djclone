@@ -1,0 +1,520 @@
+//! [`Chart`] is what is saved and edited, in ticks. [`Compiled`] is the same in seconds, for playing and drawing.
+
+use crate::effect::{CompiledEffect, EffectZone};
+use crate::time::{PPQ, TempoMap, Tick};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lane {
+    Green,
+    Red,
+    Blue,
+}
+
+impl Lane {
+    pub const ALL: [Lane; 3] = [Lane::Green, Lane::Red, Lane::Blue];
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Which side of the mix the crossfader is on. Red is never faded out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FaderPos {
+    /// Blue is cut.
+    Left,
+    #[default]
+    Center,
+    /// Green is cut.
+    Right,
+}
+
+impl FaderPos {
+    pub fn lane_audible(self, lane: Lane) -> bool {
+        !matches!((self, lane), (FaderPos::Left, Lane::Blue) | (FaderPos::Right, Lane::Green))
+    }
+
+    /// Whether a crossfader that left `from` for `to` has got there, or even further.
+    pub fn reached(self, from: FaderPos, to: FaderPos) -> bool {
+        let (at, from, to) = (self as i32, from as i32, to as i32);
+        if to > from { at >= to } else { at <= to }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScratchDir {
+    #[default]
+    Any,
+    /// Push away from the player (positive platter motion).
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NoteKind {
+    Tap,
+    Hold {
+        len: Tick,
+    },
+    /// Hold the button and move the platter once per `step` ticks.
+    Scratch {
+        len: Tick,
+        #[serde(default = "default_step")]
+        step: Tick,
+        #[serde(default)]
+        dir: ScratchDir,
+    },
+    /// Hold the button and keep the platter moving one way until the end.
+    SlowScratch {
+        len: Tick,
+        dir: ScratchDir,
+    },
+    /// Hold the button. Any scratching inside earns a bonus.
+    FreeScratch {
+        len: Tick,
+    },
+}
+
+/// A slow scratch is judged in parts of this length.
+const SLOW_STEP: Tick = PPQ / 4;
+
+fn default_step() -> Tick {
+    PPQ / 2
+}
+
+impl NoteKind {
+    pub fn len(self) -> Tick {
+        match self {
+            NoteKind::Tap => 0,
+            NoteKind::Hold { len }
+            | NoteKind::Scratch { len, .. }
+            | NoteKind::SlowScratch { len, .. }
+            | NoteKind::FreeScratch { len } => len,
+        }
+    }
+    /// Which way the platter must move. `None` if it is not judged.
+    pub fn dir(self) -> Option<ScratchDir> {
+        match self {
+            NoteKind::Scratch { dir, .. } | NoteKind::SlowScratch { dir, .. } => Some(dir),
+            _ => None,
+        }
+    }
+    /// Whether the platter is used at all.
+    pub fn scratches(self) -> bool {
+        self.dir().is_some() || matches!(self, NoteKind::FreeScratch { .. })
+    }
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub tick: Tick,
+    pub lane: Lane,
+    #[serde(flatten)]
+    pub kind: NoteKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaderChange {
+    pub tick: Tick,
+    pub pos: FaderPos,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub tick: Tick,
+    pub len: Tick,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Difficulty {
+    Easy,
+    Medium,
+    Hard,
+    Expert,
+}
+
+impl Difficulty {
+    pub const ALL: [Difficulty; 4] = [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard, Difficulty::Expert];
+    pub fn name(self) -> &'static str {
+        ["Easy", "Medium", "Hard", "Expert"][self as usize]
+    }
+    pub fn file_stem(self) -> &'static str {
+        ["easy", "medium", "hard", "expert"][self as usize]
+    }
+}
+
+pub const CHART_VERSION: u32 = 1;
+/// Nothing may start or end past this tick (about 20,000 beats), so tick arithmetic cannot overflow.
+pub const MAX_TICK: Tick = 10_000_000;
+const MAX_STEPS: Tick = 10_000;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Chart {
+    pub version: u32,
+    pub notes: Vec<Note>,
+    #[serde(default)]
+    pub fader: Vec<FaderChange>,
+    /// Quick crossfades: over to `pos` and straight back to where `fader` has it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spikes: Vec<FaderChange>,
+    /// Phrases. Hitting everything inside one earns a bar of euphoria.
+    #[serde(default)]
+    pub euphoria: Vec<Span>,
+    #[serde(default)]
+    pub effects: Vec<EffectZone>,
+}
+
+impl Default for Chart {
+    fn default() -> Self {
+        Self { version: CHART_VERSION, notes: vec![], fader: vec![], spikes: vec![], euphoria: vec![], effects: vec![] }
+    }
+}
+
+impl Chart {
+    /// Sorts everything by time and drops crossfades that change nothing. Call before saving.
+    pub fn normalize(&mut self) {
+        self.notes.sort_by_key(|n| (n.tick, n.lane.index()));
+        self.fader.sort_by_key(|f| f.tick);
+        let mut pos = FaderPos::Center;
+        self.fader.retain(|f| std::mem::replace(&mut pos, f.pos) != f.pos);
+        self.spikes.sort_by_key(|f| f.tick);
+        let fader = std::mem::take(&mut self.fader);
+        self.spikes.retain(|s| at(&fader, s.tick) != s.pos);
+        self.fader = fader;
+        self.euphoria.sort_by_key(|s| s.tick);
+        self.effects.sort_by_key(|e| e.span.tick);
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.notes.is_empty() {
+            return Err("chart has no notes".into());
+        }
+        self.check()
+    }
+
+    /// Like [`Self::validate`], but allows an empty chart, for the editor.
+    pub fn check(&self) -> Result<(), String> {
+        if self.version != CHART_VERSION {
+            return Err(format!("chart version {} is not supported (expected {CHART_VERSION})", self.version));
+        }
+        let too_late = |tick: Tick, len: Tick| tick > MAX_TICK || len > MAX_TICK || tick.saturating_add(len) > MAX_TICK;
+        if self.notes.iter().any(|n| too_late(n.tick, n.kind.len()))
+            || self.fader.iter().chain(&self.spikes).any(|f| f.tick > MAX_TICK)
+            || self.euphoria.iter().chain(self.effects.iter().map(|e| &e.span)).any(|s| too_late(s.tick, s.len))
+        {
+            return Err(format!("chart runs past tick {MAX_TICK}"));
+        }
+        let mut free_from = [Tick::MIN; 3];
+        let mut last = Tick::MIN;
+        for n in &self.notes {
+            if n.tick < 0 || n.tick < last {
+                return Err(format!("note at tick {} is negative or out of order", n.tick));
+            }
+            last = n.tick;
+            if !matches!(n.kind, NoteKind::Tap) && n.kind.len() <= 0 {
+                return Err(format!("note at tick {} needs a positive length", n.tick));
+            }
+            if let NoteKind::Scratch { len, step, .. } = n.kind
+                && (step <= 0 || step > len)
+            {
+                return Err(format!("scratch at tick {} has step {step} outside 1..={len}", n.tick));
+            }
+            if n.kind.dir().is_some() && steps_of(n.kind) > MAX_STEPS {
+                return Err(format!("scratch at tick {} has more than {MAX_STEPS} steps", n.tick));
+            }
+            if matches!(n.kind, NoteKind::SlowScratch { dir: ScratchDir::Any, .. }) {
+                return Err(format!("slow scratch at tick {} needs a direction", n.tick));
+            }
+            let free = &mut free_from[n.lane.index()];
+            if n.tick < *free {
+                return Err(format!("{:?} notes overlap at tick {}", n.lane, n.tick));
+            }
+            *free = n.tick + n.kind.len().max(1);
+        }
+        if self.fader.windows(2).any(|w| w[1].tick <= w[0].tick) || self.fader.iter().any(|f| f.tick < 0) {
+            return Err("fader changes must be in increasing, non-negative tick order".into());
+        }
+        if self.spikes.windows(2).any(|w| w[1].tick <= w[0].tick) || self.spikes.iter().any(|s| s.tick < 0) {
+            return Err("spikes must be in increasing, non-negative tick order".into());
+        }
+        if let Some(s) = self.spikes.iter().find(|s| self.fader.binary_search_by_key(&s.tick, |f| f.tick).is_ok()) {
+            return Err(format!("the crossfader has two moves at tick {}", s.tick));
+        }
+        let effects = self.effects.iter().map(|e| e.span).collect();
+        for (name, spans) in [("euphoria", &self.euphoria), ("effects", &effects)] {
+            if spans.iter().any(|s| s.len <= 0 || s.tick < 0)
+                || spans.windows(2).any(|w| w[1].tick < w[0].tick + w[0].len)
+            {
+                return Err(format!("{name} spans must be positive, ordered and not overlap"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn compile(&self, tempo: &TempoMap) -> Result<Compiled, String> {
+        tempo.validate()?;
+        self.check()?;
+        let sec = |t: Tick| tempo.seconds(t);
+        let spans = |v: &[Span]| v.iter().map(|s| (sec(s.tick), sec(s.tick + s.len))).collect::<Vec<_>>();
+        let phrase_of = |t: Tick| self.euphoria.iter().position(|s| (s.tick..s.tick + s.len).contains(&t));
+        let notes = self
+            .notes
+            .iter()
+            .map(|n| {
+                let steps = match n.kind.dir() {
+                    Some(_) => {
+                        let (len, count) = (n.kind.len() as f64, steps_of(n.kind));
+                        (0..=count).map(|i| tempo.seconds_f(n.tick as f64 + i as f64 * len / count as f64)).collect()
+                    }
+                    None => vec![],
+                };
+                CompiledNote {
+                    start: sec(n.tick),
+                    end: sec(n.tick + n.kind.len()),
+                    lane: n.lane,
+                    kind: n.kind,
+                    beats: n.kind.len() as f64 / PPQ as f64,
+                    steps,
+                    phrase: phrase_of(n.tick),
+                }
+            })
+            .collect::<Vec<_>>();
+        let fader: Vec<_> = self
+            .fader
+            .iter()
+            .map(|f| CompiledFade { time: sec(f.tick), pos: f.pos, phrase: phrase_of(f.tick) })
+            .collect();
+        let mut spikes: Vec<_> = self
+            .spikes
+            .iter()
+            .map(|s| {
+                let (time, from) = (sec(s.tick), at(&self.fader, s.tick));
+                CompiledSpike { time, until: time + SPIKE, from, pos: s.pos, phrase: phrase_of(s.tick) }
+            })
+            .filter(|s| s.from != s.pos)
+            .collect();
+        // Back before the next move.
+        for i in 0..spikes.len() {
+            let time = spikes[i].time;
+            let next = fader.iter().map(|f: &CompiledFade| f.time).find(|&t| t > time).unwrap_or(f64::INFINITY);
+            let next = next.min(spikes.get(i + 1).map_or(f64::INFINITY, |s: &CompiledSpike| s.time));
+            spikes[i].until = spikes[i].until.min(time + (next - time) * 0.5);
+        }
+        let end = notes.iter().map(|n: &CompiledNote| n.end).fold(0.0, f64::max);
+        // Shown from its first note to the end of its last, not as wide as it was drawn.
+        let mut euphoria = spans(&self.euphoria);
+        for (i, span) in euphoria.iter_mut().enumerate() {
+            let inside = notes.iter().filter(|n: &&CompiledNote| n.phrase == Some(i));
+            if let Some(lit) = inside.map(|n| (n.start, n.end)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) {
+                *span = lit;
+            }
+        }
+        let effects = self
+            .effects
+            .iter()
+            .map(|e| CompiledEffect {
+                start: sec(e.span.tick),
+                end: sec(e.span.tick + e.span.len),
+                lane: e.lane,
+                effect: e.effect,
+            })
+            .collect();
+        Ok(Compiled { notes, fader, spikes, euphoria, effects, end, tempo: tempo.clone() })
+    }
+}
+
+/// Seconds a spike lasts when the game plays it itself.
+const SPIKE: f64 = 0.10;
+
+/// Where `fader` is at a tick.
+fn at(fader: &[FaderChange], tick: Tick) -> FaderPos {
+    fader.iter().rev().find(|f| f.tick <= tick).map_or(FaderPos::Center, |f| f.pos)
+}
+
+fn steps_of(kind: NoteKind) -> Tick {
+    let step = if let NoteKind::Scratch { step, .. } = kind { step } else { SLOW_STEP };
+    (kind.len() / step).max(1)
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledNote {
+    pub start: f64,
+    pub end: f64,
+    pub lane: Lane,
+    pub kind: NoteKind,
+    pub beats: f64,
+    /// Scratch step boundaries: one more than there are steps. Empty for other kinds.
+    pub steps: Vec<f64>,
+    pub phrase: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CompiledFade {
+    pub time: f64,
+    pub pos: FaderPos,
+    pub phrase: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CompiledSpike {
+    pub time: f64,
+    /// When it is over, if the game plays it.
+    pub until: f64,
+    /// Where the crossfader comes from and returns to.
+    pub from: FaderPos,
+    pub pos: FaderPos,
+    pub phrase: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Compiled {
+    pub notes: Vec<CompiledNote>,
+    pub fader: Vec<CompiledFade>,
+    pub spikes: Vec<CompiledSpike>,
+    /// Start of the first note and end of the last note of each phrase.
+    pub euphoria: Vec<(f64, f64)>,
+    pub effects: Vec<CompiledEffect>,
+    pub end: f64,
+    pub tempo: TempoMap,
+}
+
+impl Compiled {
+    /// Where the chart wants the fader.
+    pub fn fader_at(&self, t: f64) -> FaderPos {
+        let i = self.fader.partition_point(|f| f.time <= t);
+        if i == 0 { FaderPos::Center } else { self.fader[i - 1].pos }
+    }
+
+    /// Like [`Self::fader_at`], but moves with the spikes.
+    pub fn mix_at(&self, t: f64) -> FaderPos {
+        let i = self.spikes.partition_point(|s| s.time <= t);
+        self.spikes[..i].last().filter(|s| t < s.until).map_or_else(|| self.fader_at(t), |s| s.pos)
+    }
+
+    /// Index of the effect zone.
+    pub fn effect_at(&self, t: f64) -> Option<usize> {
+        let i = self.effects.partition_point(|e| e.start <= t).checked_sub(1)?;
+        (t < self.effects[i].end).then_some(i)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::effect::Effect;
+
+    fn note(tick: Tick, lane: Lane, kind: NoteKind) -> Note {
+        Note { tick, lane, kind }
+    }
+
+    #[test]
+    fn overlap_and_order_are_rejected() {
+        let mut c = Chart {
+            notes: vec![note(0, Lane::Green, NoteKind::Hold { len: 480 }), note(240, Lane::Green, NoteKind::Tap)],
+            ..Default::default()
+        };
+        assert!(c.validate().unwrap_err().contains("overlap"));
+        c.notes[1].lane = Lane::Blue;
+        c.validate().unwrap();
+        c.notes.swap(0, 1);
+        assert!(c.validate().is_err());
+        c.normalize();
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn extreme_values_fail_cleanly() {
+        let c =
+            Chart { notes: vec![note(Tick::MAX - 1, Lane::Red, NoteKind::Hold { len: 480 })], ..Default::default() };
+        assert!(c.validate().is_err());
+        let c = Chart { notes: vec![note(Tick::MIN, Lane::Red, NoteKind::Hold { len: -1 })], ..Default::default() };
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn normalize_drops_redundant_fades() {
+        let f = |tick, pos| FaderChange { tick, pos };
+        let mut c = Chart {
+            fader: vec![f(0, FaderPos::Center), f(10, FaderPos::Left), f(20, FaderPos::Left), f(30, FaderPos::Right)],
+            ..Default::default()
+        };
+        c.normalize();
+        assert_eq!(c.fader, vec![f(10, FaderPos::Left), f(30, FaderPos::Right)]);
+    }
+
+    #[test]
+    fn spikes_go_over_and_come_back() {
+        let f = |tick, pos| FaderChange { tick, pos };
+        let mut c = Chart {
+            fader: vec![f(960, FaderPos::Left)],
+            spikes: vec![f(1200, FaderPos::Left), f(480, FaderPos::Right), f(1440, FaderPos::Center)],
+            ..Default::default()
+        };
+        c.normalize();
+        // One that stays where it is does nothing.
+        assert_eq!(c.spikes, vec![f(480, FaderPos::Right), f(1440, FaderPos::Center)]);
+        let k = c.compile(&TempoMap::constant(120.0, 0.0)).unwrap();
+        assert_eq!(k.spikes[1].from, FaderPos::Left);
+        let at = |t| k.mix_at(t);
+        use FaderPos::*;
+        assert_eq!([0.4, 0.55, 0.7, 1.4, 1.55, 1.7].map(at), [Center, Right, Center, Left, Center, Left]);
+        assert_eq!(k.fader_at(0.55), Center);
+        c.spikes[0].tick = 960;
+        assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn charts_without_spikes_are_saved_as_before() {
+        assert!(!serde_json::to_string(&Chart::default()).unwrap().contains("spikes"));
+    }
+
+    #[test]
+    fn effect_zones_of_older_charts_filter_the_whole_mix() {
+        let c: Chart = serde_json::from_str(r#"{ "version": 1, "notes": [], "effects": [{ "tick": 480, "len": 960 }, { "tick": 1920, "len": 480, "lane": "blue", "effect": "beat_roll" }] }"#).unwrap();
+        assert_eq!(
+            c.effects,
+            [
+                EffectZone { span: Span { tick: 480, len: 960 }, lane: None, effect: Effect::Filter },
+                EffectZone { span: Span { tick: 1920, len: 480 }, lane: Some(Lane::Blue), effect: Effect::BeatRoll }
+            ]
+        );
+        let k = c.compile(&TempoMap::constant(120.0, 0.0)).unwrap();
+        assert_eq!([0.4, 0.5, 1.4, 1.5, 2.1].map(|t| k.effect_at(t)), [None, Some(0), Some(0), None, Some(1)]);
+    }
+
+    #[test]
+    fn a_phrase_is_lit_from_its_first_note_to_its_last() {
+        let notes = vec![
+            note(480, Lane::Red, NoteKind::Tap),
+            note(960, Lane::Blue, NoteKind::Hold { len: 480 }),
+            note(3000, Lane::Red, NoteKind::Tap),
+        ];
+        let c = Chart {
+            notes,
+            euphoria: vec![Span { tick: 0, len: 1920 }, Span { tick: 1920, len: 960 }],
+            ..Default::default()
+        };
+        let k = c.compile(&TempoMap::constant(120.0, 0.0)).unwrap();
+        // The second one is empty and stays as drawn.
+        assert_eq!(k.euphoria, vec![(0.5, 1.5), (2.0, 3.0)]);
+    }
+
+    #[test]
+    fn scratch_steps_cover_the_note() {
+        let c = Chart {
+            notes: vec![note(480, Lane::Blue, NoteKind::Scratch { len: 960, step: 240, dir: ScratchDir::Any })],
+            ..Default::default()
+        };
+        let k = c.compile(&TempoMap::constant(120.0, 0.0)).unwrap();
+        assert_eq!(k.notes[0].steps, vec![0.5, 0.75, 1.0, 1.25, 1.5]);
+    }
+}

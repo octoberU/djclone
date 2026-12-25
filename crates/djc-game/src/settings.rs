@@ -1,0 +1,142 @@
+//! Player preferences, saved as `userdata/settings.json`.
+
+use djc_audio::Backend;
+use djc_core::Difficulty;
+use djc_gfx::Sync;
+use djc_input::InputConfig;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Output {
+    Shared,
+    Exclusive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameSync {
+    Off,
+    Fast,
+    On,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub player: String,
+    pub output: Output,
+    /// How late the player hears the song compared with what Windows reports, in milliseconds.
+    pub audio_offset: f32,
+    /// Extra delay of the display, in milliseconds.
+    pub video_offset: f32,
+    pub master: f32,
+    pub music: f32,
+    pub sfx: f32,
+    pub menu_music: bool,
+    pub lane_speed: f32,
+    pub sync: FrameSync,
+    /// Draw on the fastest graphics chip even if another one drives the display.
+    pub fastest_chip: bool,
+    pub fullscreen: bool,
+    /// Show the street behind the menus.
+    pub street: bool,
+    /// Show it behind the highway too, at night.
+    pub backdrop: bool,
+    pub show_fps: bool,
+    pub difficulty: Difficulty,
+    pub input: InputConfig,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            player: "PLAYER".into(),
+            output: Output::Shared,
+            audio_offset: 0.0,
+            video_offset: 0.0,
+            master: 0.8,
+            music: 0.9,
+            sfx: 0.7,
+            menu_music: true,
+            lane_speed: 1.0,
+            sync: FrameSync::Fast,
+            fastest_chip: false,
+            fullscreen: true,
+            street: true,
+            backdrop: true,
+            show_fps: false,
+            difficulty: Difficulty::Medium,
+            input: InputConfig::default(),
+        }
+    }
+}
+
+impl Settings {
+    /// Limit for both delays, in milliseconds.
+    pub const MOST_DELAY: f32 = 300.0;
+
+    /// A missing file means defaults. A broken one is renamed, so nothing is lost.
+    pub fn load(path: &Path) -> Self {
+        if !path.exists() {
+            return Self::default();
+        }
+        djc_song::read_json::<Self>(path).map(Self::sane).unwrap_or_else(|e| {
+            log::error!("settings could not be read ({e}); using defaults");
+            _ = std::fs::rename(path, path.with_extension("damaged.json"));
+            Self::default()
+        })
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Err(e) = djc_song::write_json(path, self) {
+            log::error!("settings could not be saved: {e}");
+        }
+    }
+
+    /// Clamps values, since the file may have been edited by hand.
+    fn sane(mut self) -> Self {
+        let fix =
+            |v: &mut f32, lo: f32, hi: f32, default: f32| *v = if v.is_finite() { v.clamp(lo, hi) } else { default };
+        fix(&mut self.audio_offset, -Self::MOST_DELAY, Self::MOST_DELAY, 0.0);
+        fix(&mut self.video_offset, -Self::MOST_DELAY, Self::MOST_DELAY, 0.0);
+        fix(&mut self.master, 0.0, 1.0, 0.8);
+        fix(&mut self.music, 0.0, 1.0, 0.9);
+        fix(&mut self.sfx, 0.0, 1.0, 0.7);
+        fix(&mut self.lane_speed, 0.5, 2.5, 1.0);
+        self.player = self.player.trim().chars().take(10).collect();
+        if self.player.is_empty() {
+            self.player = "PLAYER".into();
+        }
+        self
+    }
+
+    pub fn backend(&self) -> Backend {
+        match self.output {
+            Output::Shared => Backend::Shared,
+            Output::Exclusive => Backend::Exclusive,
+        }
+    }
+    pub fn sync(&self) -> Sync {
+        match self.sync {
+            FrameSync::Off => Sync::Off,
+            FrameSync::Fast => Sync::Fast,
+            FrameSync::On => Sync::On,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_and_odd_files_still_load() {
+        let s: Settings = serde_json::from_str(r#"{"player":"  ","lane_speed":99,"unknown":1}"#).unwrap();
+        let s = s.sane();
+        assert_eq!((s.player.as_str(), s.lane_speed, s.master), ("PLAYER", 2.5, 0.8));
+        let all = serde_json::to_string(&Settings::default()).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&all).unwrap(), Settings::default());
+    }
+}

@@ -1,0 +1,62 @@
+DJ CLONE {version}
+
+Start "DJ Clone.exe". Keep it in this folder, together with "assets".
+
+Windows may warn about an unknown publisher the first time. Choose "More info", then "Run anyway".
+
+
+SONGS
+
+Put songs into the "songs" folder, as zip files or as folders. Sort them into folders of your own if you like.
+There is no need to unpack a zip file. New songs show up the next time you open the song list.
+
+"Edit" in the main menu makes songs from your own music. The EXPORT button there packs a song into one zip file in
+the "exports" folder, ready to share.
+
+
+EDITOR TOOLS
+
+The editor can find the beats of a song and split it into drums, bass, vocals and the rest. The two programs for that
+are not in this folder, because they are a download of 1.6 to 5 GB. "Settings > Editor tools" gets the ones for your
+graphics card. You can pause, or close the game: the download goes on where it was.
+
+They are kept in "%LOCALAPPDATA%\DJ Clone\tools", so new versions of the game do not need them again. Remove them on
+the same screen. To keep them somewhere else, for example on another drive, make a folder called "external" next to
+"DJ Clone.exe" before the download.
+
+Everything else in the editor works without them.
+
+
+CONTROLS             TURNTABLE               KEYBOARD
+
+Green, red, blue     Platter buttons         A S D
+Scratch              Platter                 J K
+Crossfader           Crossfader              Q left, E right
+Effects              Effects dial            U I
+Euphoria             Euphoria button         Space
+Rewind               Spin the platter back   R
+Menus                D-pad, green, red       Arrows, Enter, Esc
+Pause                Start                   Esc
+
+Santroller turntables work over USB. "Test turntable" in the main menu shows what the game sees.
+If hits feel early or late, run Settings > Calibrate timing.
+
+
+WHAT IT NEEDS
+
+Windows 10 or 11, 64 bit, and a graphics card with DirectX 12 or Vulkan.
+If it runs slowly, turn off "3D background" and "Background in songs" in Settings > Display.
+
+
+UPDATING
+
+Close the game and unpack the new zip over the old folder. Choose to replace the files. Your songs, exports, scores and
+settings are not in the zip, so they stay.
+
+
+YOUR FILES
+
+Settings and scores are in "userdata", which appears the first time you play. If something goes wrong,
+"userdata\log.txt" says what, and its first line has the version of the game.
+
+"Licenses.txt" has the license of the game and of the open source libraries in it.

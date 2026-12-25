@@ -1,0 +1,7 @@
+The MIT license of this project does not cover:
+
+- assets/sounds.bin, the sounds and the menu music. Some are made from recordings of OpenTracks, formerly DOVA-SYNDROME
+  (https://opentracks.com), under its license: https://opentracks.com/en/help/articles/license/
+  They are here only for the game to use. Do not extract them, share them as audio files or use them outside the game.
+- crates/djc-analysis/src/key/keysh.bin, the network that finds the key of a song, by dmckean44
+  (https://github.com/dmckean44/keysh), CC BY-NC-SA 4.0, not for commercial use

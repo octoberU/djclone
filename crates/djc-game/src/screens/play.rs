@@ -1,0 +1,939 @@
+//! Gameplay: feeds inputs to the judge on the audio clock and draws the result.
+
+use super::{List, Results, SettingsScreen};
+use crate::app::{Cx, Go, Loading, Nav, Screen, load_music};
+use crate::highway::Highway;
+use crate::hud::{Hud, SongTag};
+use crate::knob::Knob;
+use crate::look::{self, Hang};
+use crate::rub::{self, Rub};
+use crate::street::{DIVE, NIGHT, Night, Spot};
+use crate::theme;
+use djc_audio::Music;
+use djc_core::{
+    Action, Compiled, Difficulty, Event as Judged, Input, Lane, Playback, Recorder, Replay, Rules, Session, perfect_run,
+};
+use djc_input::{Button, Event, Hand, Kind, Source};
+use djc_platform::host_time;
+use djc_song::{ScoreEntry, Song};
+use djc_ui::anim::{Ease, Timeline};
+use djc_ui::{Align, Canvas, Color, Face, Paint, Rect, rgb, rgba, vec2};
+use std::sync::Arc;
+
+/// Seconds before the first bar, for the lanes to scroll in.
+const LEAD_IN: f64 = 2.6;
+/// Seconds to fade in the highway after the camera dives into the record.
+const SURFACE: f32 = 0.45;
+/// The judge runs this many seconds late, so an input still in the queue does not count as missing.
+const GRACE: f64 = 0.004;
+/// Shortest spin of a rewind in seconds. It lasts up to a beat longer, to land on the beat.
+const SPIN_BACK: f64 = 0.55;
+/// Longest time to wait for it.
+const SPIN_LIMIT: f64 = 3.0;
+/// The platter does not rewind this many seconds before a scratch.
+const SCRATCH_AHEAD: f64 = 0.3;
+/// Seconds without movement after which a hand lets go of a scratched lane.
+const LET_GO: f64 = 0.35;
+/// Raw platter speed for normal playback of a scratched stem.
+const SCRATCH_SPEED: f32 = 4.0;
+const PAUSE_ROWS: [&str; 4] = ["RESUME", "RESTART MIX", "OPTIONS", "QUIT"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Player,
+    /// The bot plays. Scores are not kept.
+    Demo,
+    /// An earlier run is played again. Its score is on the board already.
+    Replay,
+}
+
+enum State {
+    Loading(Loading),
+    Playing,
+    Paused {
+        list: List,
+        t: Timeline,
+        why: Option<&'static str>,
+    },
+    /// Seconds left before playing resumes.
+    CountIn(f32),
+    /// The music is over, effects still finish. Seconds.
+    Done(f32),
+    Failed(String),
+}
+
+/// A rewind in progress. The clock only turns back once the audio thread has handled the command.
+struct SpinBack {
+    to: f64,
+    turning: bool,
+    since: f64,
+}
+
+pub struct Play {
+    song: Song,
+    difficulty: Difficulty,
+    mode: Mode,
+    chart: Arc<Compiled>,
+    fingerprint: u64,
+    session: Session,
+    highway: Highway,
+    hud: Hud,
+    /// The window lost focus while the song was loading.
+    away: bool,
+    state: State,
+    music: Option<Arc<Music>>,
+    bot: std::iter::Peekable<std::vec::IntoIter<Input>>,
+    /// Everything the player does goes through here.
+    recorder: Recorder,
+    playback: Option<Playback>,
+    spin: Option<SpinBack>,
+    /// The player's hand on the platter.
+    hand: Hand,
+    /// Last device used, to pause when it is unplugged.
+    device: Option<Source>,
+    gains: [f32; 4],
+    /// Lanes currently driven by the platter.
+    scratched: [bool; 3],
+    /// Scratch movement for the bot.
+    rub: Rub,
+    knob: Knob,
+    intro: Timeline,
+    /// Seconds since the camera dive started.
+    dive: Option<f32>,
+    landed: bool,
+    view: f64,
+    night: Night,
+}
+
+impl Play {
+    /// Fails if the chart cannot be read.
+    pub fn new(cx: &mut Cx, song: &Song, difficulty: Difficulty, mode: Mode) -> anyhow::Result<Self> {
+        let (compiled, fingerprint) = song.compiled(difficulty)?;
+        let chart = Arc::new(compiled);
+        let tracks = song.file.tracks.iter().map(|t| (t.artist.clone(), t.title.clone())).collect();
+        let mut highway = Highway::new(chart.clone());
+        highway.speed = cx.settings.lane_speed;
+        highway.flipped = cx.settings.input.flipped;
+        cx.audio.brake(0.55);
+        Ok(Self {
+            session: Session::new(chart.clone(), Rules::for_difficulty(difficulty)),
+            bot: Self::bot(&chart, mode),
+            highway,
+            hud: {
+                let mut hud = Hud::new(SongTag { tracks });
+                hud.flipped = cx.settings.input.flipped;
+                hud
+            },
+            away: false,
+            state: State::Loading(load_music(song, cx.audio.sample_rate())),
+            song: song.clone(),
+            night: Night::new(&chart.tempo, chart.end),
+            chart,
+            fingerprint,
+            difficulty,
+            mode,
+            music: None,
+            recorder: Recorder::default(),
+            playback: None,
+            spin: None,
+            hand: Hand::default(),
+            device: None,
+            gains: [1.0; 4],
+            scratched: [false; 3],
+            rub: Rub::default(),
+            knob: Knob::default(),
+            intro: Timeline::default(),
+            view: -LEAD_IN,
+            dive: None,
+            landed: false,
+        })
+    }
+
+    /// Plays a run from the scoreboard again. Fails if it would not come to the same score any more.
+    pub fn watch(
+        cx: &mut Cx,
+        song: &Song,
+        difficulty: Difficulty,
+        entry: &ScoreEntry,
+        replay: Replay,
+    ) -> anyhow::Result<Self> {
+        let mut play = Self::new(cx, song, difficulty, Mode::Replay)?;
+        let mut check = Session::new(play.chart.clone(), Rules::for_difficulty(difficulty));
+        replay.run(&mut check);
+        if check.score() != entry.score {
+            log::warn!("replay comes to {} instead of {}", check.score(), entry.score);
+            anyhow::bail!("The song or the scoring has changed since, so this replay no longer fits.");
+        }
+        play.playback = Some(Playback::new(replay));
+        Ok(play)
+    }
+
+    fn bot(chart: &Compiled, mode: Mode) -> std::iter::Peekable<std::vec::IntoIter<Input>> {
+        let inputs = if mode == Mode::Demo { perfect_run(chart) } else { vec![] };
+        inputs.into_iter().peekable()
+    }
+
+    fn restart(&mut self, cx: &mut Cx) {
+        self.session = Session::new(self.chart.clone(), Rules::for_difficulty(self.difficulty));
+        self.bot = Self::bot(&self.chart, self.mode);
+        self.recorder = Recorder::default();
+        self.playback.iter_mut().for_each(Playback::restart);
+        self.highway = Highway::new(self.chart.clone());
+        self.hud = Hud::new(SongTag {
+            tracks: self.song.file.tracks.iter().map(|t| (t.artist.clone(), t.title.clone())).collect(),
+        });
+        self.face(cx);
+        (self.spin, self.hand) = (None, Hand::default());
+        self.view = -LEAD_IN;
+        self.dive = None;
+        self.start(cx, LEAD_IN);
+    }
+
+    /// Settings can change during a pause.
+    fn face(&mut self, cx: &Cx) {
+        self.highway.speed = cx.settings.lane_speed;
+        self.highway.flipped = cx.settings.input.flipped;
+        self.hud.flipped = cx.settings.input.flipped;
+    }
+
+    /// The music starts after `lead` seconds.
+    fn start(&mut self, cx: &mut Cx, lead: f64) {
+        let Some(music) = &self.music else { return };
+        self.gains = [1.0; 4];
+        self.knob = Knob::default();
+        self.rub = Rub::default();
+        self.scratched = [false; 3];
+        for stem in 0..3 {
+            cx.audio.scratch(stem, None);
+        }
+        cx.audio.play(music.clone(), -lead, 0.0);
+        cx.audio.stem_gains(self.gains);
+        self.state = State::Playing;
+        self.find_fader(cx, -lead);
+    }
+
+    /// The crossfader may have been moved while no input was processed.
+    fn find_fader(&mut self, cx: &Cx, time: f64) {
+        if self.mode == Mode::Player {
+            self.recorder.input(&mut self.session, Input { time, action: Action::Fader(cx.fader) });
+        }
+    }
+
+    /// Song time heard at a host time.
+    fn heard(&self, cx: &Cx, host: f64) -> f64 {
+        cx.audio.clock().at(host) - cx.settings.audio_offset as f64 / 1000.0
+    }
+
+    fn pause(&mut self, cx: &mut Cx, why: Option<&'static str>) {
+        if matches!(self.state, State::Playing | State::CountIn(_)) {
+            cx.audio.set_paused(true);
+            // The platter is not read during a pause.
+            let time = self.session.time();
+            self.recorder.rest(&mut self.session, time);
+            self.state = State::Paused { list: List::new(PAUSE_ROWS.len()), t: Timeline::default(), why };
+        }
+    }
+
+    /// The lane of the scratch note being played.
+    fn scratching(&self) -> Option<Lane> {
+        rub::scratching(&self.session).map(|n| n.lane)
+    }
+
+    /// Whether a movement of the platter is meant for a note, even if the player missed it.
+    fn scratch_near(&self) -> bool {
+        let now = self.session.time();
+        let from = self.chart.notes.partition_point(|n| n.start < now - 20.0);
+        let near = self.chart.notes[from..].iter().take_while(|n| n.start <= now + SCRATCH_AHEAD);
+        near.into_iter().any(|n| n.kind.scratches() && n.end >= now)
+    }
+
+    fn platter(&mut self, cx: &mut Cx, raw: i32, time: f64) {
+        let turned = self.hand.read(raw, time);
+        // During a rewind the record is not in the player's hand.
+        if self.mode != Mode::Player || self.spin.is_some() {
+            self.hand.scratched();
+            return;
+        }
+        if turned != 0 || raw == 0 {
+            self.act(cx, time, Action::Motion(turned));
+        } else {
+            let time = self.heard(cx, time);
+            self.recorder.rest(&mut self.session, time);
+        }
+        if let Some(lane) = self.scratching() {
+            self.scratched[lane.index()] |= turned != 0;
+        }
+        if self.scratch_near() || self.session.rewinds() == 0 {
+            self.hand.scratched();
+        } else if self.hand.threw_back() {
+            self.act(cx, time, Action::Rewind);
+        }
+    }
+
+    /// Moves the record under the player's hand, or lets go of it.
+    fn rub(&mut self, cx: &mut Cx) {
+        let now = host_time();
+        let lane = self.scratching().filter(|_| self.spin.is_none()).map(Lane::index);
+        let held = self.hand.rested(now) < LET_GO;
+        for stem in 0..3 {
+            if !self.scratched[stem] {
+                continue;
+            }
+            let on = held && lane == Some(stem);
+            self.scratched[stem] = on;
+            cx.audio.scratch(stem, on.then(|| self.hand.speed(now) / SCRATCH_SPEED));
+        }
+    }
+
+    fn act(&mut self, cx: &Cx, host: f64, action: Action) {
+        if self.mode == Mode::Player && self.spin.is_none() {
+            let time = self.heard(cx, host);
+            self.recorder.input(&mut self.session, Input { time, action });
+        }
+    }
+
+    fn react(&mut self, cx: &mut Cx) {
+        let events: Vec<Judged> = self.session.drain_events().collect();
+        for e in &events {
+            self.highway.event(e);
+            self.hud.event(e);
+            cx.play_event(e);
+            match *e {
+                Judged::Rewound { to, .. } => {
+                    let offset = cx.settings.audio_offset as f64 / 1000.0;
+                    let tempo = &self.chart.tempo;
+                    let beat = tempo.seconds_f(tempo.ticks(to) + djc_core::PPQ as f64) - to;
+                    cx.audio.spin_back(to + offset, SPIN_BACK, beat);
+                    self.spin = Some(SpinBack { to, turning: false, since: host_time() });
+                    self.bot = Self::bot(&self.chart, self.mode);
+                    while self.bot.next_if(|i| i.time < to).is_some() {}
+                }
+                Judged::Finished => self.state = State::Done(1.8),
+                _ => {}
+            }
+        }
+    }
+
+    /// Mutes missed and faded lanes and sets up the dial effect.
+    fn mix(&mut self, cx: &mut Cx) {
+        let mut gains = [1.0; 4];
+        for lane in Lane::ALL {
+            // A scratch is heard even while its lane is out of the mix.
+            let on = self.session.lane_audible(lane) || self.scratched[lane.index()];
+            gains[lane.index()] = if on { 1.0 } else { 0.0 };
+        }
+        if gains != self.gains {
+            self.gains = gains;
+            cx.audio.stem_gains(gains);
+        }
+        self.knob.follow(&mut cx.audio, &self.session);
+        match self.mode {
+            Mode::Demo | Mode::Replay => self.rub.follow(&mut cx.audio, Some(&self.session)),
+            Mode::Player => self.rub(cx),
+        }
+    }
+
+    fn run(&mut self, cx: &mut Cx) {
+        let host = host_time();
+        let ahead = cx.frame_time.min(0.03) as f64 + cx.settings.video_offset as f64 / 1000.0;
+        // What is heard when this frame reaches the screen.
+        self.view = self.heard(cx, host + ahead);
+        if let Some(spin) = &mut self.spin {
+            let rate = cx.audio.clock().rate();
+            spin.turning |= rate < 0.0;
+            let landed = spin.turning && rate > 0.0;
+            if !landed && host - spin.since < SPIN_LIMIT {
+                return;
+            }
+            log::debug!("rewound to {:.3}", spin.to);
+            self.spin = None;
+            self.find_fader(cx, self.session.time());
+        }
+        let now = self.heard(cx, host) - GRACE;
+        let rewound = self.judge(now);
+        self.react(cx);
+        if !rewound {
+            self.mix(cx);
+        }
+    }
+
+    /// Judges everything up to a time. Stops at a rewind of the bot or the replay, and returns whether there was one.
+    fn judge(&mut self, now: f64) -> bool {
+        if let Some(playback) = &mut self.playback {
+            return playback.advance(&mut self.session, now);
+        }
+        if self.mode == Mode::Player {
+            self.recorder.advance(&mut self.session, now);
+            return false;
+        }
+        while let Some(i) = self.bot.next_if(|i| i.time <= now) {
+            self.session.input(i);
+            if i.action == Action::Rewind {
+                return true;
+            }
+        }
+        self.session.advance(now);
+        false
+    }
+
+    /// For captures: leaves out all input between two times.
+    pub fn slip(&mut self, from: f64, to: f64) {
+        self.bot =
+            self.bot.by_ref().filter(|i| !(from..to).contains(&i.time)).collect::<Vec<_>>().into_iter().peekable();
+    }
+
+    /// For captures: one more input.
+    pub fn press(&mut self, time: f64, action: Action) {
+        let mut all: Vec<_> = self.bot.by_ref().chain([Input { time, action }]).collect();
+        all.sort_by(|a, b| a.time.total_cmp(&b.time));
+        self.bot = all.into_iter().peekable();
+    }
+
+    /// For captures: how it looks while the record spins back.
+    pub fn show_rewind(&mut self) {
+        self.highway.spinning_back = true;
+        self.hud.message("REWIND!", false);
+        for _ in 0..30 {
+            self.highway.update(0.01, &self.session);
+            self.hud.update(0.01, &self.session);
+        }
+    }
+
+    /// For captures: advances without audio.
+    pub fn skip_to(&mut self, cx: &mut Cx, t: f64) {
+        let dt = 1.0 / 120.0;
+        self.state = State::Playing;
+        while self.view < t {
+            self.view += dt;
+            self.intro.tick(dt as f32);
+            self.judge(self.view);
+            self.react(cx);
+            self.highway.update(dt as f32, &self.session);
+            self.hud.update(dt as f32, &self.session);
+        }
+    }
+
+    /// For captures.
+    pub fn show_pause(&mut self) {
+        self.state = State::Paused { list: List::new(PAUSE_ROWS.len()), t: Timeline { t: 2.0 }, why: None };
+    }
+
+    fn leave(&mut self, cx: &mut Cx) -> Go {
+        cx.audio.set_paused(false);
+        cx.audio.stop(0.2);
+        Go::Pop
+    }
+
+    fn draw_loading(&self, cx: &mut Cx, c: &mut Canvas) {
+        cx.street.label = theme::difficulty(self.difficulty);
+        look::street(cx, c, Spot::Deck);
+        self.draw_card(cx, c, 1.0);
+    }
+
+    fn draw_card(&self, cx: &mut Cx, c: &mut Canvas, grow: f32) {
+        let t = self.intro;
+        let accent = theme::difficulty(self.difficulty);
+        let middle = vec2(520.0, 560.0);
+        let how = Hang { near: 500.0 * (grow - 1.0), ..Hang::new(0.20, t.ease(0.0, 0.6, Ease::OutQuint)) };
+        look::hang(cx, c, middle, how, |cx, c| {
+            let r = Rect::new(190.0, 190.0, 480.0, 480.0);
+            c.scope(|c| {
+                c.rotate_at(r.center(), -0.045);
+                look::sleeve(c, r, Some(&self.song.id), t.ease(0.25, 0.6, Ease::OutBack), cx.clock * 3.49, accent);
+            });
+            const ROOM: f32 = 820.0;
+            let (title, size) =
+                theme::shrink(&mut cx.fonts, Face::Poster, &self.song.file.title().to_uppercase(), 96.0, 40.0, ROOM);
+            let w = cx.fonts.width(Face::Poster, &title, size);
+            look::raised(c, vec2(170.0, 800.0), 60.0, |c| {
+                let k = t.ease(0.2, 0.35, Ease::OutCubic);
+                look::stroke(
+                    c,
+                    Rect::new(90.0, 806.0 - size * 1.1, w + 190.0, size * 1.45),
+                    4.0,
+                    k,
+                    look::INK.fade(0.94),
+                    look::INK.fade(0.88),
+                );
+                c.scope(|c| {
+                    c.fade(t.ease(0.35, 0.25, Ease::OutCubic));
+                    look::letters(c, &mut cx.fonts, &title, vec2(160.0, 800.0), size, Align::Left, Color::WHITE);
+                });
+                let (artist, size) =
+                    theme::shrink(&mut cx.fonts, Face::Regular, &self.song.file.artist(), 36.0, 24.0, ROOM);
+                let w = cx.fonts.width(Face::Regular, &artist, size);
+                look::stroke(
+                    c,
+                    Rect::new(100.0, 826.0, w + 150.0, 66.0),
+                    12.0,
+                    t.ease(0.32, 0.3, Ease::OutCubic),
+                    look::INK.fade(0.90),
+                    look::INK.fade(0.82),
+                );
+                c.scope(|c| {
+                    c.fade(t.ease(0.45, 0.25, Ease::OutCubic));
+                    c.text(&mut cx.fonts, Face::Regular, &artist, vec2(160.0, 871.0), size, Align::Left, look::PAPER);
+                });
+                let name = self.difficulty.name().to_uppercase();
+                let w = cx.fonts.width(Face::Poster, &name, 46.0);
+                look::stroke(
+                    c,
+                    Rect::new(108.0, 906.0, w + 118.0, 74.0),
+                    21.0,
+                    t.ease(0.42, 0.3, Ease::OutCubic),
+                    accent,
+                    accent.scale(0.7),
+                );
+                c.fade(t.ease(0.55, 0.2, Ease::OutCubic));
+                look::letters(c, &mut cx.fonts, &name, vec2(160.0, 961.0), 46.0, Align::Left, Color::WHITE);
+            });
+        });
+    }
+
+    fn draw_pause(&self, cx: &mut Cx, c: &mut Canvas, list: &List, t: &Timeline, why: Option<&str>) {
+        const PITCH: f32 = 104.0;
+        let lines = why.map_or(vec![], |why| cx.fonts.wrap(Face::Regular, why, 28.0, 560.0));
+        let r =
+            Rect::new(630.0, 262.0, 660.0, 96.0 + PITCH * PAUSE_ROWS.len() as f32 + 76.0 + 36.0 * lines.len() as f32);
+        look::hang(cx, c, r.center(), Hang::new(0.09, t.ease(0.0, 0.40, Ease::OutQuint)), |cx, c| {
+            look::slab(c, r, look::PINK, 2.0);
+            let row = Rect::new(r.x + 24.0, r.y + 76.0, r.w - 48.0, PITCH);
+            look::rows(
+                c,
+                cx,
+                list,
+                row,
+                PAUSE_ROWS.len(),
+                |_| true,
+                |c, cx, i, r, near| {
+                    let k = t.stagger(i, 0.08, 0.04, 0.3, Ease::OutQuint);
+                    c.fade(k).translate(-60.0 * (1.0 - k), 0.0);
+                    let size = 64.0 + 8.0 * near;
+                    look::letters(
+                        c,
+                        &mut cx.fonts,
+                        PAUSE_ROWS[i],
+                        vec2(r.x + 30.0, r.center().y + size * 0.37),
+                        size,
+                        Align::Left,
+                        look::PAPER.scale(0.72).mix(Color::WHITE, near),
+                    );
+                },
+            );
+            let low = row.y + PITCH * PAUSE_ROWS.len() as f32 + 48.0;
+            c.text(
+                &mut cx.fonts,
+                Face::Bold,
+                self.difficulty.name(),
+                vec2(r.x + 54.0, low),
+                28.0,
+                Align::Left,
+                look::PAPER,
+            );
+            let place = format!("{} / {}", theme::clock(self.view), theme::clock(self.chart.end));
+            c.text(&mut cx.fonts, Face::Regular, &place, vec2(r.right() - 54.0, low), 28.0, Align::Right, look::PAPER);
+            for (i, line) in lines.iter().enumerate() {
+                c.text(
+                    &mut cx.fonts,
+                    Face::Regular,
+                    line,
+                    vec2(r.x + 54.0, low + 44.0 + 36.0 * i as f32),
+                    28.0,
+                    Align::Left,
+                    look::ACID,
+                );
+            }
+            look::banner(
+                c,
+                &mut cx.fonts,
+                "PAUSED",
+                vec2(r.x + 34.0, r.y + 30.0),
+                t.ease(0.12, 0.28, Ease::OutCubic),
+                look::PINK,
+            );
+        });
+        look::hints(cx, c, &[("CONTINUE", theme::GREEN, "Enter"), ("BACK", theme::RED, "Esc")]);
+    }
+}
+
+impl Screen for Play {
+    fn song(&self) -> bool {
+        true
+    }
+
+    fn raw(&self) -> bool {
+        matches!(self.state, State::Playing | State::CountIn(_))
+    }
+
+    fn input(&mut self, cx: &mut Cx, e: &Event) -> Go {
+        if let Kind::Connected(false) = e.kind {
+            if self.device == Some(e.source) {
+                self.pause(cx, Some("The turntable was unplugged. Reconnect it, then resume."));
+            }
+            return Go::Stay;
+        }
+        // Releases still have to reach the judge during a pause.
+        let releasing = matches!(e.kind, Kind::Button { down: false, .. } | Kind::Fader { .. });
+        if !matches!(self.state, State::Playing) && !(releasing && self.music.is_some()) {
+            return Go::Stay;
+        }
+        match e.kind {
+            Kind::Button { button, down } => {
+                self.device = Some(e.source);
+                let flipped = cx.settings.input.flipped && e.source == Source::Keyboard;
+                let lane = match button {
+                    Button::Green => Some(Lane::Green),
+                    Button::Red => Some(Lane::Red),
+                    Button::Blue => Some(Lane::Blue),
+                    _ => None,
+                };
+                // With a flipped deck the left key still plays the left lane, whatever its color.
+                let lane = lane.map(|l| match l {
+                    Lane::Green if flipped => Lane::Blue,
+                    Lane::Blue if flipped => Lane::Green,
+                    l => l,
+                });
+                match (lane, button, down) {
+                    (Some(l), _, true) => self.act(cx, e.time, Action::Down(l)),
+                    (Some(l), _, false) => self.act(cx, e.time, Action::Up(l)),
+                    (_, Button::Euphoria | Button::Confirm, true) => self.act(cx, e.time, Action::Euphoria),
+                    (_, Button::Rewind, true) => self.act(cx, e.time, Action::Rewind),
+                    (_, Button::Start | Button::Back, true) => self.pause(cx, None),
+                    _ => {}
+                }
+            }
+            Kind::Platter { raw, .. } => self.platter(cx, raw, e.time),
+            Kind::Fader { zone, .. } => self.act(cx, e.time, Action::Fader(zone)),
+            Kind::Effects(position) => self.act(cx, e.time, Action::Dial(position)),
+            _ => {}
+        }
+        self.react(cx);
+        Go::Stay
+    }
+
+    fn nav(&mut self, cx: &mut Cx, nav: Nav) -> Go {
+        match &mut self.state {
+            State::Paused { list, .. } => {
+                list.nav(cx, nav);
+                match (nav, list.index) {
+                    (Nav::Confirm, 0) | (Nav::Back | Nav::Start, _) => {
+                        cx.play_sfx(|s| &s.confirm);
+                        self.state = State::CountIn(1.8);
+                    }
+                    (Nav::Confirm, 1) => {
+                        cx.play_sfx(|s| &s.confirm);
+                        cx.audio.set_paused(false);
+                        self.restart(cx);
+                    }
+                    (Nav::Confirm, 2) => {
+                        cx.play_sfx(|s| &s.confirm);
+                        return Go::Push(Box::new(SettingsScreen::during_song()));
+                    }
+                    (Nav::Confirm, _) => return self.leave(cx),
+                    _ => {}
+                }
+            }
+            State::Failed(_) | State::Loading(_) if matches!(nav, Nav::Back | Nav::Confirm) => return self.leave(cx),
+            _ => {}
+        }
+        Go::Stay
+    }
+
+    fn suspend(&mut self, cx: &mut Cx) {
+        self.away = matches!(self.state, State::Loading(_));
+        self.pause(cx, None);
+    }
+
+    fn resume(&mut self, cx: &mut Cx) {
+        self.face(cx);
+    }
+
+    fn update(&mut self, cx: &mut Cx, dt: f32) -> Go {
+        self.intro.tick(dt);
+        let mut done = false;
+        match &mut self.state {
+            State::Loading(rx) => {
+                if self.music.is_none() {
+                    match rx.try_recv() {
+                        Ok(Ok(m)) => self.music = Some(Arc::new(m)),
+                        Ok(Err(e)) => {
+                            log::error!("{}: {e:#}", self.song.id);
+                            self.state = State::Failed(format!("{e:#}"));
+                            return Go::Stay;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let street = cx.settings.street;
+                if street && self.intro.t > 0.55 {
+                    cx.street.needle(true);
+                    if self.intro.t > 1.05 && !std::mem::replace(&mut self.landed, true) {
+                        cx.play_sfx(|s| &s.needle);
+                    }
+                }
+                // Leave enough time to read the title.
+                if self.music.is_some() && self.intro.t > if street { 1.9 } else { 1.4 } {
+                    self.dive = street.then_some(0.0);
+                    if street {
+                        cx.play_sfx(|s| &s.dive);
+                    }
+                    self.start(cx, LEAD_IN + if street { DIVE as f64 } else { 0.0 });
+                    if std::mem::take(&mut self.away) {
+                        self.pause(cx, None);
+                    }
+                }
+            }
+            State::Playing => {
+                self.dive = self.dive.map(|d| d + dt).filter(|d| *d < DIVE + SURFACE);
+                self.run(cx);
+            }
+            State::Paused { list, t, .. } => {
+                list.tick(dt);
+                t.tick(dt);
+            }
+            State::CountIn(left) => {
+                *left -= dt;
+                if *left <= 0.0 {
+                    cx.audio.set_paused(false);
+                    self.state = State::Playing;
+                }
+            }
+            State::Done(left) => {
+                *left -= dt;
+                done = *left <= 0.0;
+                self.view = self.heard(cx, host_time());
+            }
+            State::Failed(_) => {}
+        }
+        if !matches!(self.state, State::Paused { .. } | State::CountIn(_) | State::Loading(_)) {
+            self.highway.spinning_back = self.spin.is_some();
+            self.highway.update(dt, &self.session);
+            self.hud.update(dt, &self.session);
+        }
+        if done {
+            cx.audio.stop(1.2);
+            if self.mode == Mode::Replay {
+                return Go::Pop;
+            }
+            let results =
+                Results::new(self.song.clone(), self.difficulty, self.fingerprint, self.session.stats(), self.mode)
+                    .with_replay(std::mem::take(&mut self.recorder).finish());
+            return Go::Replace(Box::new(results));
+        }
+        Go::Stay
+    }
+
+    fn draw(&mut self, cx: &mut Cx, c: &mut Canvas) {
+        match &self.state {
+            State::Loading(_) => return self.draw_loading(cx, c),
+            State::Failed(why) => {
+                let lines = cx.fonts.wrap(Face::Regular, why, 32.0, 1000.0);
+                let t = self.intro;
+                let r = Rect::new(400.0, 440.0, 1120.0, 170.0 + 42.0 * lines.len() as f32);
+                look::street(cx, c, Spot::Songs);
+                look::hang(cx, c, r.center(), Hang::new(0.10, t.ease(0.0, 0.5, Ease::OutQuint)), |cx, c| {
+                    let red = theme::RED.scale(0.8);
+                    look::slab(c, r, red, 5.0);
+                    for (i, line) in lines.iter().enumerate() {
+                        c.text(
+                            &mut cx.fonts,
+                            Face::Regular,
+                            line,
+                            vec2(r.x + 50.0, r.y + 116.0 + 42.0 * i as f32),
+                            32.0,
+                            Align::Left,
+                            theme::TEXT,
+                        );
+                    }
+                    look::banner(
+                        c,
+                        &mut cx.fonts,
+                        "THIS SONG CANNOT BE PLAYED",
+                        vec2(r.x + 34.0, r.y + 30.0),
+                        t.ease(0.15, 0.32, Ease::OutCubic),
+                        red,
+                    );
+                });
+                look::hints(cx, c, &[("BACK", theme::RED, "Esc")]);
+                return;
+            }
+            _ => {}
+        }
+        if let (Some(d), State::Playing) = (self.dive, &self.state)
+            && d < DIVE
+        {
+            let k = d / DIVE;
+            c.stage = Some(cx.street.dive(k));
+            c.scope(|c| {
+                c.fade((1.0 - k * 2.4).max(0.0));
+                self.draw_card(cx, c, 1.0 + 0.6 * k * k);
+            });
+            return;
+        }
+        if cx.settings.backdrop {
+            c.stage = Some(self.night.at(self.view, NIGHT * (1.0 - 0.6 * self.highway.shade())));
+        }
+        self.highway.draw(c, &mut cx.fonts, &self.session, self.view);
+        self.hud.draw(c, &mut cx.fonts, matches!(self.state, State::Paused { .. }));
+        match self.mode {
+            Mode::Player => {}
+            Mode::Demo => _ = theme::tag(c, &mut cx.fonts, "DEMO", vec2(1660.0, 1110.0), 34.0),
+            Mode::Replay => _ = theme::tag(c, &mut cx.fonts, "REPLAY", vec2(1640.0, 1110.0), 34.0),
+        }
+        if let Some(d) = self.dive.filter(|d| *d >= DIVE) {
+            // Fade in from the dark groove while its walls still rush past.
+            let k = ((d - DIVE) / SURFACE).clamp(0.0, 1.0);
+            c.rect(c.bounds(), 0.0, rgba(0, (1.0 - k) * (1.0 - k)));
+            for i in 0..5 {
+                let out = (k * 1.5 + i as f32 * 0.17).fract();
+                let r = 120.0 + 1500.0 * out * out;
+                c.arc(
+                    vec2(960.0, 520.0),
+                    r,
+                    3.0 + 26.0 * out,
+                    0.0,
+                    1.0,
+                    Paint::from(rgba(0xffd8b0, 0.16 * (1.0 - k) * out)).additive(),
+                );
+            }
+        }
+        match &self.state {
+            State::Paused { list, t, why } => self.draw_pause(cx, c, list, t, *why),
+            State::CountIn(left) => {
+                let n = (left / 0.6).ceil().max(1.0);
+                let k = 1.0 - (left / 0.6).fract();
+                c.scope(|c| {
+                    let s = 1.0 + 0.5 * (1.0 - Ease::OutBack.at(k * 2.5));
+                    c.scale_at(vec2(960.0, 640.0), s, s).fade((1.0 - k) * 2.0);
+                    c.text(
+                        &mut cx.fonts,
+                        Face::Bold,
+                        &format!("{n:.0}"),
+                        vec2(960.0, 700.0),
+                        190.0,
+                        Align::Center,
+                        Paint::from(rgb(0xf0eee6)).shadow(4.0, 8.0, 14.0, rgba(0, 0.9)),
+                    );
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use djc_core::{Chart, Note, NoteKind, PPQ, Phase, ScratchDir, TempoMap};
+
+    /// A performance on the real deck, in real time.
+    struct Rig {
+        cx: Cx,
+        play: Play,
+        /// Readings of the platter, 10 ms apart.
+        platter: Vec<i32>,
+        next: f64,
+    }
+
+    impl Rig {
+        fn send(&mut self, kind: Kind) {
+            self.play.input(&mut self.cx, &Event { time: host_time(), source: Source::Pad(0), kind });
+        }
+        fn button(&mut self, button: Button, down: bool) {
+            self.send(Kind::Button { button, down });
+        }
+        /// Runs until a song time, or while a condition holds.
+        fn run(&mut self, on: impl Fn(&Play) -> bool) {
+            let limit = host_time() + 10.0;
+            while on(&self.play) {
+                assert!(host_time() < limit, "stuck at {:.2}", self.play.view);
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                if host_time() >= self.next && !self.platter.is_empty() {
+                    self.next = host_time() + 0.010;
+                    let raw = self.platter.remove(0);
+                    self.send(Kind::Platter { raw, dt: 0.0 });
+                }
+                self.cx.audio.update();
+                self.play.update(&mut self.cx, 0.003);
+            }
+        }
+        fn until(&mut self, t: f64) {
+            self.run(|p| p.session.time() < t);
+        }
+    }
+
+    #[test]
+    fn the_platter_scratches_slowly_and_throws_the_song_back() {
+        let root = std::env::temp_dir().join(format!("djclone-platter-{}", std::process::id()));
+        let song = crate::capture::sampler_song(&root.join("songs")).unwrap();
+        let mut cx = Cx::new(&root, true).unwrap();
+        let mut play = Play::new(&mut cx, &song, Difficulty::Hard, Mode::Player).unwrap();
+        // 120 BPM: two taps from 0.25 s, then a slow pull from 1 s to 2 s.
+        let tap = |i| Note { tick: PPQ / 2 + i * PPQ / 2, lane: Lane::Red, kind: NoteKind::Tap };
+        let kind = NoteKind::SlowScratch { len: 2 * PPQ, dir: ScratchDir::Down };
+        let mut notes: Vec<Note> = (0..2).map(tap).collect();
+        notes.push(Note { tick: 2 * PPQ, lane: Lane::Blue, kind });
+        notes.push(Note { tick: 40 * PPQ, ..notes[0] });
+        play.chart = Arc::new(Chart { notes, ..Default::default() }.compile(&TempoMap::constant(120.0, 0.0)).unwrap());
+        play.highway = Highway::new(play.chart.clone());
+        let rules = Rules { rewind_streak: 2, rewind_beats: 4.0, ..Rules::for_difficulty(Difficulty::Hard) };
+        play.session = Session::new(play.chart.clone(), rules);
+        play.music = Some(Arc::new(crate::app::load_music(&song, 48_000).recv().unwrap().unwrap()));
+        play.start(&mut cx, 0.3);
+        let mut r = Rig { cx, play, platter: vec![], next: 0.0 };
+
+        for t in [0.25, 0.5] {
+            r.until(t);
+            r.button(Button::Red, true);
+            r.button(Button::Red, false);
+        }
+        assert_eq!(r.play.session.rewinds(), 1, "{:?}", r.play.session.stats());
+
+        // Pulled slowly, which reads as 0 and -2 in turn.
+        r.until(0.9);
+        r.button(Button::Blue, true);
+        r.platter = [0, -2].repeat(200);
+        r.until(1.5);
+        assert!(r.play.scratched[2] && r.play.gains[2] == 1.0);
+        let speed = r.play.hand.speed(host_time());
+        assert!((-1.7..-0.4).contains(&speed), "{speed}");
+        r.until(1.9);
+        // Going on fast is still the scratch.
+        r.platter = [-4, -6].repeat(6);
+        r.until(2.2);
+        r.button(Button::Blue, false);
+        assert_eq!(r.play.session.note(2).phase, Phase::Hit);
+        assert_eq!(r.play.session.rewinds(), 1);
+        assert!(!r.play.scratched[2], "let go");
+
+        // Thrown back.
+        r.until(2.5);
+        assert!(r.play.spin.is_none());
+        r.platter = [0, -2, -4, -6, -4, -6, -4, -6, -6, -4, -6, -4, -6, -4, -6, -4, -6, -4, -6, -4, -6, -4, 0].to_vec();
+        r.run(|p| p.spin.is_none());
+        let from = host_time();
+        let back = r.play.session.time();
+        assert!((0.55..1.2).contains(&back), "two seconds back: {back}");
+        r.run(|p| p.spin.is_some());
+        let took = host_time() - from;
+        assert!((0.4..1.4).contains(&took), "{took}");
+        assert_eq!(r.play.session.rewinds(), 0);
+        r.until(back + 0.3);
+        assert!((r.cx.audio.clock().rate() - 1.0).abs() < 1e-6);
+
+        // Only one was earned.
+        r.platter = [-6; 30].to_vec();
+        r.until(back + 0.7);
+        assert!(r.play.spin.is_none());
+
+        // The recording comes to the same result, with the slow pull, the rewind and all.
+        let replay = std::mem::take(&mut r.play.recorder).finish();
+        let mut again = Session::new(r.play.chart.clone(), r.play.session.rules.clone());
+        r.play.session.advance(r.play.chart.end + 1.0);
+        replay.run(&mut again);
+        assert_eq!(again.stats(), r.play.session.stats());
+        assert_eq!(again.rewinds(), 0);
+        drop(r);
+        _ = std::fs::remove_dir_all(root);
+    }
+}

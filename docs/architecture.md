@@ -1,0 +1,95 @@
+# Architecture
+
+| Crate | Contents | Depends on |
+| --- | --- | --- |
+| `djc-core` | Charts, tempo, judging, scoring | |
+| `djc-platform` | Windows: clock, file dialog, clipboard, Recycle Bin, child processes, downloads | |
+| `djc-audio` | Output, mixer, effects, scratching, song clock, time stretching, FLAC writer | core, platform |
+| `djc-input` | Turntable (XInput, and WinUSB for PS3 mode) and keyboard, on their own threads | core, platform |
+| `djc-song` | Song folders and zip files, library, saved scores | core |
+| `djc-analysis` | Beat, key, loudness, band splitting, waveforms | core, audio |
+| `djc-edit` | Editor document: project file, undo, publishing | core, song |
+| `djc-jobs` | Runs the [external tools](external-tools.md) and downloads them | platform, audio, analysis |
+| `djc-mix` | Live playback, rendering and export of a mix | core, song, audio, analysis, edit |
+| `djc-ui` | Draw list, layout, text, mouse and keyboard focus | |
+| `djc-gfx` | wgpu renderer for `djc-ui` canvases, the 3D menu scene, transitions | ui |
+| `djc-game` | Window, screens, highway, editor UI | all of the above |
+| `djc-tools` | Demo songs, importer, checker, packaging | core, song, audio, analysis |
+
+`assets/` has everything the game loads at runtime. `tools/menu_sounds.py` generates the sounds and the menu music in `sounds/`, and `cargo run -p djc-tools -- sounds` packs them into `assets/sounds.bin`. Only the pack is in the repository, as the license of the recordings does not allow sharing them as audio files. `tools/loading_art.py` generates the picture of the loading screen.
+
+## Timing
+
+The sound card is the clock. `djc-audio` pairs the playback position with the system clock and smooths the pairs, and `SongClock::at(host_time)` converts any timestamp to song time.
+
+The input thread timestamps every change (1000 Hz polling for XInput and keyboard; PS3 reports arrive at about 100 Hz and are stamped on arrival). Judging uses these timestamps, so frame rate does not affect hits. `cargo run -p djc-input --example monitor` prints the events.
+
+`Renderer::begin` waits for the display before input and clock are read, with at most one frame queued.
+
+`audio_offset` compensates for latency that WASAPI does not report, such as Bluetooth, and shifts judging and picture. `video_offset` shifts only the picture, on top of that. `screens/calibrate.rs` measures both: how late the player presses to a click, and to silent notes drawn without either offset.
+
+## Judging
+
+`Session` takes timestamped `Input`s and `advance(time)` and returns `Event`s. It is deterministic; the bot and the tests drive the same code. All windows and points are in `Rules`, measured from footage of the original game.
+
+- **Crossfader:** may be off by `Rules::fade_window` around a change. After that the streak is lost and the lane is cut until it is back. Euphoria plays the crossfader automatically.
+- **Spikes:** the crossfader has to arrive on the other side within `Rules::spike_window`, or half the distance to the next move, once for each spike. Coming back late only counts as a wrong crossfader.
+- **Scratches:** green and blue only. One stroke per step while the button is held, with `scratch_slack` on both sides. A slow scratch is judged the same way, in quarters of a beat, so steady motion fills all of them.
+- **Platter:** `djc_input::Hand` smooths the coarse readings, ignores the flicker of a deck at rest and notices when the platter is thrown back for a rewind. `djc-audio/src/scratch.rs` turns its speed into sound: every stroke starts on the last clap or snare of the song, because a held note only slides up and down, and its loudness follows that of the lane. When the record is let go, the lane gets up to speed and joins the song again. `cargo run -p djc-audio --example scratches` writes scratches of any song to a WAV file.
+- **Lanes:** `Session::lane_state` is waiting, playing or cut. The highway only displays it. A cut lane comes back after `Rules::recovery`.
+- **Effects dial:** the endless encoder is unwrapped to an amount that starts at 0 in every zone. `Rules::dial_hold` is how long turning counts after it stops.
+- **Flipped deck:** `Calibration::flipped` mirrors platter and crossfader on input, `Canvas::mirror` the picture. Nothing in between knows about it.
+
+- **Replays:** `Recorder` sits between the player and the `Session`, `Playback` between a `Replay` and the `Session`. Both advance it through the same code, in slices that end at multiples of 5 ms, so a replay comes to exactly the same score at any frame rate. Inputs are rounded to milliseconds before they are judged. A turning platter is recorded only when it starts, turns around or stops. Whatever a player does must go through the `Recorder`, never straight to the `Session`. Before a replay is shown, `Play::watch` runs it at once and compares the score. The file format is in `djc-song/src/replays.rs`; raise its version when old files can no longer be read.
+
+Not implemented: the bonus the original pays at the end of a freestyle zone.
+
+To add an effect, extend `djc_core::Effect` and `Rack::run` in `djc-audio/src/effect.rs`.
+
+## Rendering
+
+A `Canvas` is one ordered list of shapes, for text, UI and the highway alike. `canvas.wgsl` evaluates them as distance fields, so there is no MSAA.
+
+Screens use 1920 x 1200 units. 16:10 to 16:9 is filled by stretching slightly; other ratios get extra space. `cx.stretch` undoes the stretch for things that must stay round.
+
+The camera in `highway/camera.rs` is fitted to footage of the original, and a test checks the receptor positions.
+
+The 3D scene behind the menus is described by `djc-ui/src/stage.rs` and drawn in `djc-gfx/src/stage/`: shadow map, scene, TAA, motion blur and post processing. Models are generated in code. `djc-game/src/street.rs` moves the camera between a `Spot` per screen.
+
+Mural, logo and posters (`art.wgsl`) and the baked light (`stage/bake.rs`) are cached in `assets/art`. `version.txt` holds a hash of their sources; when it does not match, they are generated again at startup, which takes under a minute. Commit the result.
+
+## Screens
+
+A `Screen` implements `nav`, `input`, `update` and `draw`, and returns a `Go` (stay, push, replace, pop, quit). `App` owns the stack and picks the transition from `djc-gfx/src/shift.wgsl`.
+
+`main.rs` opens the window first. `loading.rs` then loads the graphics on one thread and everything else on another, while Windows draws the loading screen. Shaders take most of that time: keep constant loops short and call the lighting functions once, as the compiler writes out every copy.
+
+To add one: put it in `screens/`, export it from `screens/mod.rs`, push it from somewhere, and add it to `capture.rs` so it can be rendered without a window.
+
+Controls in `widgets.rs` are immediate mode and belong in `Screen::draw`. The turntable and game keys come from the input thread instead of the window; a screen with text fields returns `true` from `raw` so that typing does not trigger them.
+
+## Editor
+
+`Document` holds a `Project` and its undo history. All changes go through `Document::edit`. Charts are in `Arc`s, so an undo step is a full copy of the project. `project.json` belongs to the editor; `song.json` and the charts are written from it, `song.json` last.
+
+`Autoplay` runs the game's own `Session`, `Highway` and `Hud`, so Compose and View look like the game.
+
+A `Mix` is rows of clips positioned in ticks, both on the timeline and in their source, so changing a tempo does not move anything off the beat. `Materials` in `djc-mix` loads the recordings and fits them to the tempo (resampled at once, pitch-preserving a moment later), `plan` turns a mix into a `Plan`, and the audio thread plays that directly. Saving renders the same plan to files.
+
+Player crossfades are stored in the chart, automatic ones in the mix.
+
+Jobs run in a Windows job object so that no child process outlives the game.
+
+## Releases
+
+`cargo run -p djc-tools -- dist` builds the game, adds the licenses of all libraries and makes the zip. It remaps local paths out of the binary and fails if the user name, computer name or a local path is still in any file. See [releasing.md](releasing.md).
+
+## Profiling
+
+```powershell
+$env:RUST_LOG = "warn,djc=debug"; cargo run --release -- --demo SONG_ID
+```
+
+writes frame times and audio state to `userdata/log.txt` every few seconds. Release builds have no console, debug builds log there instead.
+
+`--capture captures speed` measures drawing. `DJC_GRAPHICS` picks a graphics card by part of its name.
