@@ -31,7 +31,9 @@ impl Editor {
         let place = format!("Bar {}   {:.1} BPM", bar_beat(&tempo, at), tempo.bpm_at(at));
         text(c, cx, 184.0, BOTTOM + 84.0, 21.0, look::DUST, &place);
         self.draw_strip(cx, c);
-        self.draw_snap(cx, c);
+        if self.assist.is_none() {
+            self.draw_snap(cx, c);
+        }
     }
 
     fn draw_strip(&mut self, cx: &mut Cx, c: &mut Canvas) {
@@ -59,17 +61,15 @@ impl Editor {
             text(c, cx, r.x + 20.0, r.y + 40.0, 22.0, look::DUST, "Loading sound…");
         }
         // Notes and the preview start.
-        if let Some((_, auto)) = &self.auto {
+        if let Some(chart) = self.chart() {
+            let tempo = self.tempo();
             let mut last = f32::MIN;
+            let notes = chart.notes.iter().map(|n| (tempo.seconds(n.tick), tempo.seconds(n.tick + n.kind.len())));
             // Skip notes outside the ends of the mix.
-            for n in auto.chart().notes.iter().filter(|n| n.start > -1e-6 && n.start < length) {
-                let x = x_of(n.start);
-                if x - last >= 2.0 || n.end - n.start > 0.5 {
-                    c.rect(
-                        Rect::new(x, r.bottom() - 10.5, (x_of(n.end) - x).max(1.5), 7.0),
-                        0.0,
-                        look::ACID.fade(0.75),
-                    );
+            for (start, end) in notes.filter(|n| n.0 > -1e-6 && n.0 < length) {
+                let x = x_of(start);
+                if x - last >= 2.0 || end - start > 0.5 {
+                    c.rect(Rect::new(x, r.bottom() - 10.5, (x_of(end) - x).max(1.5), 7.0), 0.0, look::ACID.fade(0.75));
                     last = x;
                 }
             }

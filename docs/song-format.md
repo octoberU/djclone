@@ -87,6 +87,7 @@ Time is in ticks: 480 to a quarter note, so 120 is a sixteenth.
 | `scratch` | Green and blue only, as red is a sample. Hold the button and move the platter once every `step`. `dir` is `any`, `up` (away from you) or `down`. |
 | `slow_scratch` | Green and blue only. Hold the button and keep the platter moving slowly until the end. `dir` is `up` or `down`. |
 | `free_scratch` | Green and blue only. Hold the button and scratch freely for a bonus. |
+| `freestyle` | Red only. Every tap within `len` plays the sample at its start again, for a few points. Taps are optional. Put the sample on the red track where the zone begins; the rest of the track is not heard inside. |
 | `fader` | From `tick` on, the crossfader belongs at `left`, `center` or `right`. Songs start at center. |
 | `spikes` | Quick crossfades, best in rows: at `tick` the crossfader goes over to `pos` and straight back to where `fader` has it. Can be left out. |
 | `euphoria` | Hit every note inside to earn one bar of euphoria. |

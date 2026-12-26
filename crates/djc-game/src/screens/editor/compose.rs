@@ -107,6 +107,16 @@ impl Compose {
     }
 }
 
+/// Draws in highway canvas coordinates.
+pub(super) fn on_stage(c: &mut Canvas, draw: impl FnOnce(&mut Canvas)) {
+    c.scope(|c| {
+        c.clip(SHOWN);
+        c.translate(ORIGIN.x, ORIGIN.y);
+        c.scale_at(Vec2::ZERO, SCALE, SCALE);
+        draw(c);
+    });
+}
+
 /// Screen to highway canvas coordinates.
 fn onto_highway(p: Vec2) -> Vec2 {
     (p - ORIGIN) / SCALE
@@ -157,6 +167,9 @@ impl Editor {
             );
             return;
         }
+        if self.assist.is_some() {
+            return self.draw_assist(cx, c);
+        }
         self.compose.tip = None;
         self.compose_keys(cx);
         let Some(chart) = self.chart() else { return };
@@ -184,6 +197,7 @@ impl Editor {
         self.draw_highway(cx, c, &chart, &tempo, proposal.as_ref(), hand.is_some_and(|h| h.0 != Phase::Hover));
         self.draw_note_strip(cx, c, &chart, &tempo, proposal.as_ref());
         self.draw_toolbar(cx, c);
+        self.draw_help(cx, c);
         self.draw_mistakes(cx, c, &tempo);
         if let Some(p) = &proposal {
             draw_words(cx, c, p);
@@ -279,10 +293,7 @@ impl Editor {
         if cx.settings.backdrop {
             c.stage = Some(auto.wall());
         }
-        c.scope(|c| {
-            c.clip(SHOWN);
-            c.translate(ORIGIN.x, ORIGIN.y);
-            c.scale_at(Vec2::ZERO, SCALE, SCALE);
+        on_stage(c, |c| {
             auto.draw(c, &mut cx.fonts, now);
             self.draw_snap_lines(c, highway, tempo);
             let outline = |c: &mut Canvas, part: &Chart, color: Color| {
@@ -489,12 +500,15 @@ impl Editor {
         if desk.typing() {
             return;
         }
-        for (i, kind) in Kind::ALL.into_iter().enumerate() {
-            if cx.desk.take(Key::Char(char::from(b'1' + i as u8)), Mods::NONE) {
+        for kind in Kind::ALL {
+            if cx.desk.take(Key::Char(kind.key()), Mods::NONE) {
                 self.compose.choose(kind);
             }
         }
         self.toolbar_keys(cx);
+        if cx.desk.take(Key::Char('a'), Mods::NONE) {
+            self.start_assist(cx);
+        }
         if !self.compose.selection.is_empty() {
             let mut take = |key| cx.desk.take_repeating(key, Mods::NONE) as i32;
             let (time, lanes) = (take(Key::Right) - take(Key::Left), take(Key::Down) - take(Key::Up));

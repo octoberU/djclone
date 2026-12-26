@@ -15,6 +15,14 @@ pub fn perfect_run(chart: &Compiled) -> Vec<Input> {
     }
     let mut platter = 1;
     for (i, n) in chart.notes.iter().enumerate() {
+        if n.kind.is_free() {
+            for (k, &tap) in n.steps.iter().enumerate() {
+                let next = n.steps.get(k + 1).copied().unwrap_or(n.end);
+                out.push(Input { time: tap, action: Action::Down(n.lane) });
+                out.push(Input { time: tap + (next - tap).min(0.12) * 0.7, action: Action::Up(n.lane) });
+            }
+            continue;
+        }
         let next = chart.notes[i + 1..].iter().find(|m| m.lane == n.lane).map_or(f64::INFINITY, |m| m.start);
         let scratch = n.kind.dir().is_some();
         let up = match n.kind {

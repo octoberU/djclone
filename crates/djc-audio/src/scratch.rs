@@ -29,6 +29,9 @@ const TIRED: f32 = 0.28;
 const TIRING: f32 = 0.2;
 const RECOVERY: f32 = 1.2;
 
+/// Score of a clear hit. The best ones of a few seconds of music are at about 1, and rarely below 0.3.
+const CLEAR: f32 = 0.25;
+
 const SLOTS: usize = 128;
 
 /// The music around the needle, in frames of the output.
@@ -163,6 +166,11 @@ impl Ear {
         self.past = [self.past[1], Some(now)];
     }
 
+    /// Whether it knows a hit that is good enough.
+    pub fn sure(&self) -> bool {
+        self.best().is_some_and(|h| h.score > CLEAR)
+    }
+
     /// The best hit. One that has just begun is better than none.
     fn best(&self) -> Option<Hit> {
         self.best.or(self.next)
@@ -178,7 +186,7 @@ impl Needle {
     }
 
     /// Music under the needle at a frame.
-    fn read(&self, groove: &Groove, at: f64, speed: f32) -> [f32; 2] {
+    pub fn read(&self, groove: &Groove, at: f64, speed: f32) -> [f32; 2] {
         let v = speed.clamp(1.0, FASTEST);
         let next = self.0.partition_point(|n| n.0 < v).max(1);
         let ((low, a), (high, b)) = (&self.0[next - 1], &self.0[next]);

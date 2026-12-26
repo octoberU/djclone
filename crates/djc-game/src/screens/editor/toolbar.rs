@@ -11,7 +11,7 @@ use djc_edit::notes::{self, Clip, Edit, Mistake, Stroke};
 use djc_ui::{Align, Canvas, Color, Face, Fonts, Key, Mods, Paint, Rect, ShapeKind, Vec2, icon, rgb, rgba, vec2};
 
 const AT: Rect = Rect::new(30.0, MAIN.y + 18.0, 206.0, 690.0);
-const TOOL: f32 = 45.0;
+const TOOL: f32 = 40.0;
 const OPTIONS: f32 = 210.0;
 /// Wider, for the names of the effects.
 const EFFECT_OPTIONS: f32 = 290.0;
@@ -61,7 +61,7 @@ impl Editor {
         let options = matches!(self.compose.kind, Kind::Scratch | Kind::Crossfade | Kind::Spike | Kind::Effects)
             || self.selected_scratch().is_some()
             || self.selected_zone().is_some();
-        for (i, kind) in Kind::ALL.into_iter().enumerate() {
+        for kind in Kind::ALL {
             let r = Rect::new(x, y, AT.w - 16.0, TOOL);
             let on = kind == self.compose.kind;
             if button(c, cx, ("tool", kind), r, "", if on { Look::On } else { Look::Plain }) {
@@ -72,7 +72,7 @@ impl Editor {
             c.text(
                 &mut cx.fonts,
                 Face::Regular,
-                &format!("{}", i + 1),
+                &kind.key().to_string(),
                 vec2(r.right() - 6.0, r.y + 16.0),
                 15.0,
                 Align::Right,
@@ -108,6 +108,24 @@ impl Editor {
         }
         self.draw_options(cx, c, AT.right() + 10.0, beside);
         self.draw_zoom(cx, c);
+    }
+
+    /// The way into assisted mapping, below the tools.
+    pub(super) fn draw_help(&mut self, cx: &mut Cx, c: &mut Canvas) {
+        let r = Rect::new(AT.x, AT.bottom() + 14.0, AT.w, 60.0);
+        if button(c, cx, "assist", r, "ASSIST", Look::Main) {
+            self.start_assist(cx);
+        }
+        c.text(
+            &mut cx.fonts,
+            Face::Regular,
+            "A",
+            vec2(r.right() - 14.0, r.y + 18.0),
+            15.0,
+            Align::Right,
+            rgba(0xffffff, 0.8),
+        );
+        self.tip(cx, r, "Assisted mapping (A)");
     }
 
     /// Buttons that step the playhead, as the wheel does.
@@ -423,6 +441,7 @@ fn tool_icon(c: &mut Canvas, fonts: &mut Fonts, kind: Kind, at: Vec2) {
         Kind::Scratch => {
             sample(c, fonts, Lane::Blue, NoteKind::Scratch { len: PPQ, step: PPQ / 2, dir: ScratchDir::Any })
         }
+        Kind::Freestyle => sample(c, fonts, Lane::Red, NoteKind::Freestyle { len: PPQ }),
         Kind::FreeScratch => sample(c, fonts, Lane::Green, NoteKind::FreeScratch { len: PPQ }),
         Kind::Crossfade => {
             c.rect(Rect::centered(at, 42.0, 8.0), 4.0, Paint::from(look::WELL).stroke(1.5, rgb(0x9a9a9a)));

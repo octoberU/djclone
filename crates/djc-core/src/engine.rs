@@ -1,7 +1,7 @@
 //! Judging and scoring. Feed [`Input`]s in time order, call [`Session::advance`] every frame, then drain the
 //! [`Event`]s. All times are song seconds.
 
-use crate::chart::{Compiled, CompiledSpike, FaderPos, Lane, NoteKind, ScratchDir};
+use crate::chart::{Compiled, CompiledNote, CompiledSpike, FaderPos, Lane, NoteKind, ScratchDir};
 use crate::effect::Dial;
 use crate::rules::Rules;
 use std::sync::Arc;
@@ -47,6 +47,12 @@ pub enum Event {
         index: usize,
         lane: Lane,
         step: usize,
+        points: u32,
+    },
+    /// A tap in a freestyle. Its sample plays from the start again.
+    Freestyle {
+        index: usize,
+        lane: Lane,
         points: u32,
     },
     FadeHit {
@@ -301,7 +307,8 @@ impl Session {
     /// `full` is [`Self::perfect_score`], which is too slow to compute on every jump.
     pub fn joining(chart: Arc<Compiled>, rules: Rules, at: f64, full: u32) -> Self {
         let mut s = Self::with_max(chart.clone(), rules, full);
-        for (n, state) in chart.notes.iter().zip(&mut s.notes).filter(|(n, _)| n.start < at) {
+        let over = |n: &CompiledNote| n.start < at && !(n.kind.is_free() && n.end > at);
+        for (n, state) in chart.notes.iter().zip(&mut s.notes).filter(|(n, _)| over(n)) {
             state.phase = Phase::Hit;
             state.steps.fill(true);
             s.lane_started[n.lane.index()] = true;
@@ -324,7 +331,8 @@ impl Session {
 
     /// Score of a flawless run without euphoria, effects or rewinds. Plays the whole song, so it is slow.
     pub fn perfect_score(chart: &Arc<Compiled>, rules: &Rules) -> u32 {
-        let mut s = Self::with_max(chart.clone(), rules.clone(), u32::MAX);
+        // Nobody has to tap in a freestyle.
+        let mut s = Self::with_max(chart.clone(), Rules { freestyle_points: 0, ..rules.clone() }, u32::MAX);
         for i in crate::bot::perfect_run(chart).into_iter().filter(|i| !matches!(i.action, Action::Dial(_))) {
             s.input(i);
         }
@@ -435,10 +443,11 @@ impl Session {
 
     pub fn stats(&self) -> Stats {
         let hit = |p: Phase| matches!(p, Phase::Hit | Phase::Active) as u32;
+        let counted = || self.chart.notes.iter().zip(&self.notes).filter(|n| !n.0.kind.is_free());
         Stats {
             score: self.score,
-            notes_hit: self.notes.iter().map(|n| hit(n.phase)).sum(),
-            notes_total: self.notes.len() as u32,
+            notes_hit: counted().map(|n| hit(n.1.phase)).sum(),
+            notes_total: counted().count() as u32,
             fades_hit: self.fades.iter().chain(&self.spikes).map(|&p| hit(p)).sum(),
             fades_total: (self.fades.len() + self.spikes.len()) as u32,
             perfects: self.notes.iter().filter(|n| n.perfect).count() as u32,
@@ -530,6 +539,13 @@ impl Session {
             let (start, end, lane, kind) = (n.start, n.end, n.lane, n.kind);
             match (self.notes[i].phase, kind) {
                 (Phase::Hit | Phase::Missed, _) => {}
+                (_, NoteKind::Freestyle { .. }) => {
+                    self.notes[i].phase = match t {
+                        t if t >= end => Phase::Hit,
+                        t if t >= start => Phase::Active,
+                        _ => Phase::Pending,
+                    };
+                }
                 (_, NoteKind::Scratch { .. } | NoteKind::SlowScratch { .. }) => {
                     if t > end + self.rules.scratch_slack {
                         let s = &self.notes[i].steps;
@@ -816,12 +832,21 @@ impl Session {
             return;
         }
         let mut forgiven = false;
+        let mut free = None;
         for i in 0..self.notes.len() {
             let n = &self.chart.notes[i];
             if n.start > t + 0.5 {
                 break;
             }
             if n.lane != lane {
+                continue;
+            }
+            if n.kind.is_free() {
+                // The last tap of many may come late. A note beside it is worth more.
+                forgiven |= t >= n.start - 0.5 && t <= n.end + 0.3;
+                if t >= n.start - self.rules.tap_window && t < n.end {
+                    free = Some(i);
+                }
                 continue;
             }
             let judged = n.kind.dir().is_some();
@@ -840,6 +865,12 @@ impl Session {
             // Pressing early for a scratch, or again during a sustain, is not a mistake.
             let lead = if n.kind.scratches() { 0.5 } else { 0.0 };
             forgiven |= !matches!(n.kind, NoteKind::Tap) && t >= n.start - lead && t <= n.end + 0.15;
+        }
+        if let Some(index) = free {
+            self.sound(lane);
+            let points = self.award(self.rules.freestyle_points);
+            self.events.push(Event::Freestyle { index, lane, points });
+            return;
         }
         // Whoever goes on right after a rewind may press a note that counts already.
         forgiven |= t < self.landed + 2.0 * self.rules.tap_window;
@@ -879,7 +910,7 @@ impl Session {
                         continue;
                     }
                     // Can be joined again.
-                    NoteKind::FreeScratch { .. } => continue,
+                    NoteKind::FreeScratch { .. } | NoteKind::Freestyle { .. } => continue,
                     _ => {}
                 }
                 let end = n.end;
@@ -1035,7 +1066,7 @@ impl Session {
         self.rewinds -= 1;
         for (n, s) in self.chart.notes.iter().zip(&mut self.notes) {
             // Notes that started before the landing point stay as they were.
-            if n.start > to + self.rules.tap_window {
+            if n.start > to + self.rules.tap_window || (n.kind.is_free() && n.end > to) {
                 *s = NoteState {
                     phase: Phase::Pending,
                     steps: vec![false; s.steps.len()],

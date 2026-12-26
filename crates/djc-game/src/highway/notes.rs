@@ -200,14 +200,19 @@ pub fn slow_scratch(c: &mut Canvas, r: f32, (start, stop): (f32, f32), dir: Scra
     shaft(c, 10.0, turn(9.0), overlap + turn(9.0), inside);
 }
 
-/// The outlined channel of a zone.
+/// The outlined channel of a scratch.
 fn channel(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, active: bool) {
     // The light of the receptor reaches a little way in.
-    let (fill, glow) = if active {
-        (Paint::vertical(skin.body.scale(0.4).fade(0.6), skin.body.scale(0.85).fade(0.6)), 26.0)
+    let fill = if active {
+        Paint::vertical(skin.body.scale(0.4).fade(0.6), skin.body.scale(0.85).fade(0.6))
     } else {
-        (Paint::from(skin.body.scale(0.5).fade(0.55)), 15.0)
+        Paint::from(skin.body.scale(0.5).fade(0.55))
     };
+    zone(c, r, angles, skin, active, fill);
+}
+
+fn zone(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, active: bool, fill: Paint) {
+    let glow = if active { 26.0 } else { 15.0 };
     sector(
         c,
         r,
@@ -263,7 +268,7 @@ pub fn free_scratch(
 ) {
     let end = turn(52.0);
     let near = if active { camera::NEAR - 0.02 } else { angles.0 - end - turn(14.0) };
-    channel(c, r, (near, angles.1), skin, active);
+    zone(c, r, (near, angles.1), skin, active, dark(skin, if active { 0.4 } else { 0.0 }));
     let a = angles.0;
     if !active {
         tile(c, r, (a - end, a + end), skin);
@@ -281,6 +286,26 @@ pub fn free_scratch(
     for (i, s) in shake.into_iter().enumerate() {
         icon_at(c, fonts, r - mm(s.x), a + turn(s.y), Paint::from(rgb(0xffffff).fade(1.0 - 0.25 * i as f32)));
     }
+}
+
+/// Darkens the record inside a zone for free play, down to a hint of the lane's color. `lit` is 1 right after something
+/// was played.
+fn dark(skin: Skin, lit: f32) -> Paint {
+    // The light of the receptor reaches a little way in.
+    let near = skin.body.scale(0.09 + 0.24 * lit);
+    Paint::vertical(skin.body.scale(0.06).fade(0.92), near.fade(0.92))
+}
+
+/// A wide band to tap in as one likes, from below the knob to its round end.
+pub fn freestyle(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, lit: f32) {
+    const HALF: f32 = 64.0;
+    const ROUND: f32 = HALF * 0.8;
+    sector(c, r, angles, 0.0, HALF, ROUND, &dark(skin, lit).glow(12.0 + 10.0 * lit, skin.light.fade(0.4 + 0.4 * lit)));
+    // The edges are bright lines.
+    let line = skin.line.mix(rgb(0xffffff), 0.35 + 0.4 * lit);
+    let edge = |half: f32| Paint::from(rgba(0, 0.0)).stroke(half, if half > 5.0 { skin.rim } else { line });
+    sector(c, r, angles, mm(2.0), HALF, ROUND, &edge(8.0));
+    sector(c, r, angles, mm(2.0), HALF - 2.0, ROUND - 2.0, &edge(3.6));
 }
 
 /// The slot a crossfader knob slides in, or the round seat of the red knob.

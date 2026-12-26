@@ -8,6 +8,7 @@ mod document;
 mod files;
 mod list;
 pub mod mix;
+pub mod moves;
 pub mod notes;
 mod problems;
 mod project;

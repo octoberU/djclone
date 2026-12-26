@@ -7,9 +7,10 @@ use crate::widgets::card;
 use crate::{look, theme};
 use djc_analysis::{Timing, Waveform};
 use djc_audio::{Clip, Music};
-use djc_edit::mix::Mix;
+use djc_edit::mix::{Mix, Sound as Part};
+use djc_edit::moves::stems;
 use djc_edit::{Document, Project, Saved, Source, Timed, Vocals};
-use djc_mix::{Bake, Ears, Export, Materials, State, StemFiles, Want, bake, is_baked, plan, wanted};
+use djc_mix::{Bake, Ears, Export, Materials, State, StemFiles, Want, bake, is_baked, plan, wanted, wanted_with};
 use djc_ui::{Canvas, Rect, rgba};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -41,6 +42,8 @@ pub struct Sound {
     made: Option<Made>,
     /// Seconds until the overview is drawn.
     overview: Option<f32>,
+    /// Revision of the project that it shows.
+    drawn: Option<u64>,
     drawing: Option<Receiver<Waves>>,
     saving: Option<(Saving, Option<Leave>)>,
 }
@@ -71,6 +74,7 @@ impl Sound {
             wants: vec![],
             made: None,
             overview: None,
+            drawn: None,
             drawing: None,
             saving: None,
         })
@@ -105,6 +109,14 @@ impl Sound {
             _ => Some(format!("the stems of {} are missing", SONGS[song.min(1)])),
         }
     }
+    pub fn has_stems(&self, song: usize) -> bool {
+        self.stems.get(song).is_some_and(Option::is_some)
+    }
+    #[cfg(test)]
+    pub fn forget_stems(&mut self) {
+        self.stems.iter_mut().for_each(|s| *s = None);
+        self.work.iter_mut().for_each(|w| w.stems = Step::Off);
+    }
     pub fn writing(&self) -> bool {
         matches!(self.saving, Some((Saving::Writing(_), _)))
     }
@@ -115,13 +127,17 @@ impl Editor {
         self.hear_news(cx);
         let Some(sound) = &mut self.sound else { return };
         let project = self.doc.project();
-        let Some(mix) = &project.mix else { return };
+        let Some(own) = &project.mix else { return };
+        // While mapping with help, what is tried out.
+        let mix = self.assist.as_ref().and_then(|a| a.mix()).unwrap_or(own);
         // Most edits are notes, which do not affect the sound.
         let same = sound
             .made
             .as_ref()
             .is_some_and(|m| m.gain == project.song.gain && m.sources == project.sources && m.mix == *mix);
-        sound.wants = wanted(project, self.doc.dir(), &sound.stems);
+        // Its moves are made from every stem, so all of them have to be there.
+        let more = self.assist.is_some().then(|| stems().map(Part::Song));
+        sound.wants = wanted_with(project, self.doc.dir(), &sound.stems, more.into_iter().flatten());
         let fresh = if cx.offline {
             sound.materials.finish(&sound.wants);
             false
@@ -136,14 +152,19 @@ impl Editor {
                     stems: Default::default(),
                     gain: project.song.gain,
                     live: Some(Arc::new(heard)),
-                    around: None,
+                    around: self.transport.around(),
                 };
                 self.transport.replace(cx, Arc::new(music), &project.song.tempo, project.song.length);
             } else {
                 self.transport.reshape(cx, &project.song.tempo, project.song.length);
             }
             sound.made = Some(Made { mix: mix.clone(), sources: project.sources.clone(), gain: project.song.gain });
-            sound.overview = Some(if cx.offline { 0.0 } else { SETTLED });
+            // What is only tried out is not in the picture of the song.
+            let now = Some(self.doc.revision());
+            if fresh || sound.drawn != now {
+                sound.overview = Some(if cx.offline { 0.0 } else { SETTLED });
+                sound.drawn = now;
+            }
         }
         self.draw_overview(cx, dt);
         self.go_on_saving(cx);
@@ -266,8 +287,10 @@ impl Editor {
                 return;
             }
             let Some(mix) = &project.mix else { return };
-            let plan = plan(mix, &sound.wants, &sound.materials, Ears::Game);
-            sound.saving = Some((Saving::Writing(bake(self.doc.dir(), mix, &sound.wants, plan)), then));
+            // Without the sounds that are only loaded to try something out.
+            let wants = wanted(project, self.doc.dir(), &sound.stems);
+            let plan = plan(mix, &wants, &sound.materials, Ears::Game);
+            sound.saving = Some((Saving::Writing(bake(self.doc.dir(), mix, &wants, plan)), then));
         }
         let Some((Saving::Writing(bake), _)) = &sound.saving else { return };
         let Some(result) = (if cx.offline { Some(bake.wait()) } else { bake.poll() }) else { return };

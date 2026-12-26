@@ -14,7 +14,8 @@ use djc_edit::Document;
 use djc_gfx::Renderer;
 use djc_input::{Button, Event, Kind, Source};
 use djc_song::{ChartRef, SONG_VERSION, Song, SongFile, Stems, Track, write_json};
-use djc_ui::{Canvas, Color, Key, Mods, MouseButton, Press, Print, Rect, ShapeKind, Stage, rgb, vec2, vec3};
+use djc_ui::anim::Ease;
+use djc_ui::{Canvas, Color, Key, Mods, MouseButton, Paint, Press, Print, Rect, ShapeKind, Stage, rgb, vec2, vec3};
 use std::io::Write;
 use std::path::Path;
 
@@ -46,12 +47,13 @@ fn sampler() -> Chart {
     // Enough notes after the interesting part to fill the star meter at a normal pace.
     notes.extend(
         (36..260)
-            .filter(|b| ![43, 46].contains(b) && !(50..56).contains(b))
+            .filter(|b| ![43, 46, 56, 59].contains(b) && !(50..56).contains(b))
             .map(|b| n(b as f64, [Green, Blue, Red][b % 3], NoteKind::Tap)),
     );
     notes.extend([
         n(51.0, Green, NoteKind::SlowScratch { len: at(2.0), dir: ScratchDir::Up }),
         n(54.0, Blue, NoteKind::SlowScratch { len: at(1.5), dir: ScratchDir::Down }),
+        n(56.0, Red, NoteKind::Freestyle { len: at(4.0) }),
     ]);
     let f = |beat: f64, pos| FaderChange { tick: at(beat), pos };
     use FaderPos::{Center, Left, Right};
@@ -219,6 +221,15 @@ fn shots(cx: &mut Cx, out: &Path, names: &[String]) -> anyhow::Result<Vec<Shot>>
                 editor.show_mix(cx, guide, timing, curves);
                 add(name, 1.0, Box::new(editor));
             }
+        }
+        // Assisted mapping. `assist-3-2-45` is the third section with its second choice, at 45 %.
+        for name in names.iter().filter(|n| n.starts_with("assist")) {
+            let mut numbers = name.split('-').skip(1).map(|n| n.parse::<usize>().unwrap_or(0));
+            let mut next = |or: usize| numbers.next().unwrap_or(or);
+            let (spot, slot, part) = (next(1).max(1) - 1, next(1).checked_sub(1), next(20) as f64 / 100.0);
+            let mut editor = Editor::new(cx, Document::open(&dir)?).at(cx, Tab::Compose, 0.0);
+            editor.show_assist(cx, spot, slot, part);
+            add(name, 0.5, Box::new(editor));
         }
         if wanted("mix-key") {
             let mut doc = Document::open(&dir)?;
@@ -471,6 +482,51 @@ impl Screen for Flight {
         cx.street.needle(self.0 > 14.1);
         let dive = (self.0 - 16.6) / DIVE;
         c.stage = Some(if dive > 0.0 { cx.street.dive(dive.min(1.0)) } else { cx.street.at(spot) });
+    }
+}
+
+/// The editor used by a hand that follows a script, for `film-assist`.
+struct Scripted {
+    editor: Editor,
+    /// Where the pointer is at which second.
+    path: Vec<(f32, f32, f32)>,
+    clicks: Vec<f32>,
+    keys: Vec<(f32, Key, Mods)>,
+    t: f32,
+}
+
+impl Screen for Scripted {
+    fn raw(&self) -> bool {
+        true
+    }
+    fn desktop(&self) -> bool {
+        true
+    }
+    fn update(&mut self, cx: &mut Cx, dt: f32) -> Go {
+        let was = self.t;
+        self.t += dt;
+        let now = was..self.t;
+        let i = self.path.partition_point(|p| p.0 <= was).clamp(1, self.path.len() - 1);
+        let (a, b) = (self.path[i - 1], self.path[i]);
+        // The hand sets off late and arrives in time.
+        let k = Ease::InOutCubic.at(1.0 - (b.0 - was) / (b.0 - a.0).clamp(0.01, 0.45));
+        cx.desk.moved(vec2(a.1, a.2).lerp(vec2(b.1, b.2), k));
+        if self.clicks.iter().any(|t| now.contains(t)) {
+            cx.desk.button(MouseButton::Left, true);
+            cx.desk.button(MouseButton::Left, false);
+        }
+        for &(_, key, mods) in self.keys.iter().filter(|k| now.contains(&k.0)) {
+            cx.desk.key(Press { key, mods, repeat: false });
+        }
+        self.editor.update(cx, dt)
+    }
+    fn draw(&mut self, cx: &mut Cx, c: &mut Canvas) {
+        cx.desk.begin_frame();
+        self.editor.draw(cx, c);
+        cx.desk.end_frame(1.0 / 60.0);
+        let p = cx.desk.pointer;
+        let pressed = self.clicks.iter().any(|t| (0.0..0.15).contains(&(self.t - t)));
+        c.circle(p, if pressed { 15.0 } else { 10.0 }, Paint::from(Color::WHITE.fade(0.85)).stroke(3.0, rgb(0x0c080b)));
     }
 }
 
@@ -768,6 +824,25 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
         play.press(rewind, djc_core::Action::Rewind);
         app.show(Box::new(play));
         film(out, name, &mut renderer, &mut app, &mut canvas, length as f32, |_, _| vec![])?;
+    }
+    // Assisted mapping with the first song that has two recordings, from its start on.
+    if names.iter().any(|n| n == "film-assist") {
+        let two = |d: &Path| Document::open(d).is_ok_and(|d| d.project().sources.len() > 1);
+        let dir = app.cx.library.songs.iter().map(|s| s.dir.clone()).find(|d| two(d)).context("there is no mix")?;
+        // As a player sees it, with everything loaded in the background.
+        app.cx.offline = false;
+        let mut editor = Editor::new(&mut app.cx, Document::open(&dir)?);
+        editor = editor.at(&mut app.cx, Tab::Compose, 0.0);
+        let key = |t, c| (t, Key::Char(c), Mods::NONE);
+        app.show(Box::new(Scripted {
+            editor,
+            path: vec![(0.0, 960.0, 700.0), (2.0, 1670.0, 380.0), (9.4, 1670.0, 720.0), (99.0, 1670.0, 720.0)],
+            clicks: vec![17.0],
+            keys: vec![key(0.6, 'a'), key(20.5, 'p')],
+            t: 0.0,
+        }));
+        film(out, "film-assist", &mut renderer, &mut app, &mut canvas, 32.0, |_, _| vec![])?;
+        app.cx.offline = true;
     }
     // From the title through the menus into a song.
     if names.iter().any(|n| n == "film-menus") {

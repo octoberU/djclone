@@ -35,12 +35,14 @@ The input thread timestamps every change (1000 Hz polling for XInput and keyboar
 - **Crossfader:** may be off by `Rules::fade_window` around a change. After that the streak is lost and the lane is cut until it is back. Euphoria plays the crossfader automatically.
 - **Spikes:** the crossfader has to arrive on the other side within `Rules::spike_window`, or half the distance to the next move, once for each spike. Coming back late only counts as a wrong crossfader.
 - **Scratches:** green and blue only. One stroke per step while the button is held, with `scratch_slack` on both sides. A slow scratch is judged the same way, in quarters of a beat, so steady motion fills all of them.
-- **Platter:** `djc_input::Hand` smooths the coarse readings, ignores the flicker of a deck at rest and notices when the platter is thrown back for a rewind. `djc-audio/src/scratch.rs` turns its speed into sound: every stroke starts on the last clap or snare of the song, because a held note only slides up and down, and its loudness follows that of the lane. When the record is let go, the lane gets up to speed and joins the song again. `cargo run -p djc-audio --example scratches` writes scratches of any song to a WAV file.
+- **Platter:** `djc_input::Hand` smooths the coarse readings, ignores the flicker of a deck at rest and notices when the platter is thrown back for a rewind. `djc-audio/src/scratch.rs` turns its speed into sound: every stroke starts on the last clap or snare of the song, because a held note only slides up and down, and its loudness follows that of the lane. What is on red is left out if something else can be scratched, as samples belong to their notes. When the record is let go, the lane gets up to speed and joins the song again. `cargo run -p djc-audio --example scratches` writes scratches of any song to a WAV file.
 - **Lanes:** `Session::lane_state` is waiting, playing or cut. The highway only displays it. A cut lane comes back after `Rules::recovery`.
 - **Effects dial:** the endless encoder is unwrapped to an amount that starts at 0 in every zone. `Rules::dial_hold` is how long turning counts after it stops.
 - **Flipped deck:** `Calibration::flipped` mirrors platter and crossfader on input, `Canvas::mirror` the picture. Nothing in between knows about it.
 
 - **Replays:** `Recorder` sits between the player and the `Session`, `Playback` between a `Replay` and the `Session`. Both advance it through the same code, in slices that end at multiples of 5 ms, so a replay comes to exactly the same score at any frame rate. Inputs are rounded to milliseconds before they are judged. A turning platter is recorded only when it starts, turns around or stops. Whatever a player does must go through the `Recorder`, never straight to the `Session`. Before a replay is shown, `Play::watch` runs it at once and compares the score. The file format is in `djc-song/src/replays.rs`; raise its version when old files can no longer be read.
+
+- **Freestyles:** `NoteKind::Freestyle` on red pays `Rules::freestyle_points` for every tap, as in footage of the original. It is no note to `Stats`, phrases and the streak, so it can be left out. `djc-audio/src/pad.rs` keeps the lane silent inside and plays it from the start of the zone with every tap, so the sample needs no file of its own. The bot's taps are sent ahead (`djc-game/src/pads.rs`) to land on the beat.
 
 Not implemented: the bonus the original pays at the end of a freestyle zone.
 
@@ -79,6 +81,18 @@ A `Mix` is rows of clips positioned in ticks, both on the timeline and in their 
 Player crossfades are stored in the chart, automatic ones in the mix.
 
 Jobs run in a Windows job object so that no child process outlives the game.
+
+### Assisted mapping
+
+Offers moves for sections of four bars: notes for every difficulty, together with the cuts, samples and scratches that make them audible. The user picks, nothing is placed by itself.
+
+- **Listening:** `djc_mix::listen` measures every 16th of all eight stems (`djc_analysis::Steps`) into an `Ear`.
+- **Choosing:** `Board` (`djc-edit/src/moves`) finds the sections, how full each one is and which pieces make good samples, and sorts the moves by how well they suit a section. It is made again after every edit, so nothing about it is saved. `Board::placed` recognizes a move by its notes.
+- **Making:** a `Move` fills a `Take` with pieces of the songs and things to do, both in 16ths. `Take::level` is what one difficulty plays of it. It leaves out notes that would play silence. Red has samples only, and every difficulty has a red note for each of them; the easier ones hold one over several. Green and blue have nothing but their song, also under a scratch.
+- **Placing:** `Made::place` replaces what is in the section, as one edit. Clips get the lane they need by themselves, so the rows keep theirs.
+- **Trying out:** `editor/assist` plays and shows a changed copy of the mix and the chart instead of the project. `Music::around` makes the loop, and the jump to another section on the next beat. It may only be changed once the sound card has made the last jump, see `ahead_of_sound`.
+
+`cargo run -p djc-mix --example moves` lists all this for a song and writes the moves to WAV files. `--capture OUT film-assist` films a short session, `--capture OUT assist-3-2-45` takes a picture of the third section with its second choice.
 
 ## Releases
 

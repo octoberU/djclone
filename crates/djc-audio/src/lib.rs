@@ -12,6 +12,7 @@ pub mod flac;
 pub mod mixer;
 mod null;
 mod pack;
+mod pad;
 mod plan;
 mod scratch;
 mod sinc;

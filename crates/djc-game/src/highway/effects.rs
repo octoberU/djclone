@@ -135,6 +135,15 @@ impl Effects {
         self.dots(at, 12, color);
     }
 
+    /// One of many quick taps.
+    pub fn tap(&mut self, at: Vec2, radius: f32, color: Color) {
+        self.flashes.push(Flash { at, color, size: 66.0, age: 0.0, life: 0.18 });
+        let seed = self.seed();
+        self.waves.push(Wave { radius, color, seed, age: 0.12 });
+        self.arcs(at, 3, 80.0, color);
+        self.dots(at, 6, color);
+    }
+
     /// One stroke of a scratch.
     pub fn stroke(&mut self, at: Vec2, radius: f32, side: f32, color: Color) {
         self.flashes.push(Flash { at, color, size: 88.0, age: 0.0, life: 0.20 });

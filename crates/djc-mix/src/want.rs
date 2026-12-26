@@ -62,11 +62,21 @@ impl Hasher for Fnv {
 
 /// Every sound used by a clip, once. Stems that are not separated yet are left out.
 pub fn wanted(project: &Project, dir: &Path, stems: &StemFiles) -> Vec<Want> {
+    wanted_with(project, dir, stems, [])
+}
+
+/// The same with sounds that no clip uses yet.
+pub fn wanted_with(
+    project: &Project,
+    dir: &Path,
+    stems: &StemFiles,
+    more: impl IntoIterator<Item = Sound>,
+) -> Vec<Want> {
     let Some(mix) = &project.mix else { return vec![] };
     let mut sounds: Vec<Sound> = vec![];
-    for c in mix.clips() {
-        if !sounds.contains(&c.sound) {
-            sounds.push(c.sound);
+    for sound in mix.clips().map(|c| c.sound).chain(more) {
+        if !sounds.contains(&sound) {
+            sounds.push(sound);
         }
     }
     let want = |sound: Sound| {

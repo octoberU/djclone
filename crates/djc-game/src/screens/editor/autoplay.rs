@@ -23,6 +23,8 @@ pub struct Autoplay {
     at: f64,
     knob: Knob,
     night: Night,
+    /// Sparks and light outlast a jump, for loops.
+    pub smooth: bool,
 }
 
 /// Longer steps count as a jump even while playing. Seconds.
@@ -54,7 +56,14 @@ impl Autoplay {
             chart,
             rules,
             full,
+            smooth: false,
         }
+    }
+
+    /// Replaces the one shown before without ending its animations.
+    pub fn take_over(&mut self, old: Self) {
+        self.highway.take_over(old.highway);
+        self.smooth = true;
     }
 
     /// Moves to a song time. While `playing`, everything passed on the way happens as in the game and is returned.
@@ -102,7 +111,11 @@ impl Autoplay {
         }
         self.session.advance(t);
         self.session.drain_events();
-        self.highway.jump(&self.session);
+        if self.smooth {
+            self.highway.go_on(&self.session)
+        } else {
+            self.highway.jump(&self.session)
+        }
         self.hud = Hud::new(SongTag { tracks: self.tracks.clone() });
         self.hud.flipped = self.highway.flipped;
         self.at = t;
@@ -122,6 +135,9 @@ impl Autoplay {
     }
     pub fn highway(&self) -> &Highway {
         &self.highway
+    }
+    pub fn highway_mut(&mut self) -> &mut Highway {
+        &mut self.highway
     }
 
     pub fn face(&mut self, speed: f32, flipped: bool) {

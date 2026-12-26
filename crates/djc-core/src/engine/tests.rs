@@ -713,3 +713,49 @@ fn charts_and_tempos_that_would_hang_the_game_are_refused() {
     assert!(TempoMap::constant(120.0, 1e9).validate().is_err());
     assert!(TempoMap::constant(120.0, -30.0).validate().is_ok());
 }
+
+#[test]
+fn a_freestyle_pays_for_every_tap_and_may_be_left_out() {
+    // From 1 s to 3 s, with a tap right after it at 3 s and one at 4 s.
+    let zone = note(2.0, Lane::Red, NoteKind::Freestyle { len: 4 * PPQ });
+    let chart = Chart {
+        notes: vec![zone, note(6.0, Lane::Red, NoteKind::Tap), note(8.0, Lane::Red, NoteKind::Tap)],
+        euphoria: vec![Span { tick: 0, len: 10 * PPQ }],
+        ..Default::default()
+    };
+    let press = |s: &mut Session, t: f64| {
+        s.input(at(t, Action::Down(Lane::Red)));
+        s.input(at(t + 0.02, Action::Up(Lane::Red)));
+    };
+    let mut s = session(chart.clone());
+    // One a little early, and many as fast as possible.
+    let taps: Vec<f64> = [0.95].into_iter().chain((0..20).map(|i| 1.2 + i as f64 * 0.07)).collect();
+    taps.iter().for_each(|&t| press(&mut s, t));
+    assert_eq!((s.score(), s.streak()), (21 * 10, 0));
+    let heard = events(&mut s);
+    assert_eq!(heard.iter().filter(|e| matches!(e, Event::Freestyle { index: 0, points: 10, .. })).count(), 21);
+    assert_eq!(s.note(0).phase, Phase::Active);
+    // The note beside it counts for more, and one tap too many does not hurt.
+    press(&mut s, 2.95);
+    assert_eq!((s.note(1).phase, s.streak()), (Phase::Hit, 1));
+    press(&mut s, 3.2);
+    press(&mut s, 4.0);
+    s.advance(6.0);
+    let stats = s.stats();
+    assert!(stats.full_combo() && stats.notes_total == 2 && s.streak() == 2 && s.finished());
+
+    // Nobody has to tap, also for the phrase and the stars.
+    let mut s = session(chart.clone());
+    [3.0, 4.0].into_iter().for_each(|t| press(&mut s, t));
+    s.advance(6.0);
+    assert!(s.stats().full_combo() && s.bars() == 1 && s.stats().stars == 5);
+    assert!(!events(&mut s).iter().any(|e| matches!(e, Event::NoteMissed { .. } | Event::StreakLost { .. })));
+
+    // Started in the middle of it, and tapped by the bot to the end.
+    let compiled = Arc::new(chart.compile(&TempoMap::constant(120.0, 0.0)).unwrap());
+    let mut s = Session::joining(compiled.clone(), Rules::default(), 2.0, u32::MAX);
+    perfect_run(&compiled).into_iter().filter(|i| i.time > 2.0).for_each(|i| s.input(i));
+    s.advance(6.0);
+    let taps = events(&mut s).iter().filter(|e| matches!(e, Event::Freestyle { .. })).count();
+    assert!((2..=4).contains(&taps) && s.stats().full_combo(), "{taps}");
+}

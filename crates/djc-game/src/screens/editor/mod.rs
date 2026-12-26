@@ -1,6 +1,7 @@
 //! Song editor: the project, a shared playhead and the four tabs.
 
 mod art;
+mod assist;
 mod autoplay;
 mod compose;
 mod difficulties;
@@ -18,6 +19,8 @@ mod transport;
 mod view;
 
 use crate::app::{Cx, Go, Loading, Screen, load_stems};
+use crate::highway::Trial;
+use crate::pads::Pads;
 use crate::rub::Rub;
 use crate::screens::work::SongWork;
 use crate::widgets::{Look, button, choice, dialog};
@@ -25,6 +28,7 @@ use crate::{look, theme};
 use autoplay::Autoplay;
 use djc_analysis::Waveform;
 use djc_core::{Chart, Difficulty, TempoMap};
+use djc_edit::moves::Ear;
 use djc_edit::{Document, Problem};
 use djc_ui::{Align, Canvas, Color, Face, Key, Mods, Paint, Rect, rgb, rgba, vec2};
 use std::sync::Arc;
@@ -92,11 +96,17 @@ pub struct Editor {
     auto: Option<(Shown, Autoplay)>,
     /// Scratch movement in View.
     rub: Rub,
+    pads: Pads,
     /// Hit sounds in View. Compose has its own switch.
     view_hits: bool,
     problems: (u64, Vec<Problem>),
     mix: mix::MixTab,
     compose: compose::Compose,
+    assist: Option<assist::Assist>,
+    /// What both songs do, once assisted mapping has listened to them.
+    ear: Option<(assist::Basis, Arc<Ear>)>,
+    /// Notes on the highway that are only tried out.
+    trial: Option<Trial>,
     /// The difficulty list is open.
     picking: bool,
     toast: Option<Toast>,
@@ -144,10 +154,14 @@ impl Editor {
             drawing_waves: None,
             auto: None,
             rub: Rub::default(),
+            pads: Pads::default(),
             view_hits: true,
             problems: (u64::MAX, vec![]),
             mix: Default::default(),
             compose: Default::default(),
+            assist: None,
+            ear: None,
+            trial: None,
             picking: false,
             toast,
             asking: None,
@@ -184,6 +198,7 @@ impl Editor {
         }
         self.transport.pause(cx);
         self.rub.follow(&mut cx.audio, None);
+        self.pads.follow(&mut cx.audio, None, 0.0, |t| t);
         self.remember_place(cx);
         self.go = match how {
             Leave::Back => Go::Pop,
@@ -193,9 +208,13 @@ impl Editor {
 
     fn undo(&mut self, cx: &mut Cx, back: bool) {
         cx.desk.set_focus(None);
+        let before = self.assist.is_some().then(|| self.doc.project().clone());
         let what = if back { self.doc.undo() } else { self.doc.redo() };
         if let Some(what) = what {
             self.tell(format!("{}: {what}", if back { "Undone" } else { "Redone" }), look::DUST);
+            if let Some(before) = before {
+                self.follow_undo(cx, &before);
+            }
         }
     }
 
@@ -208,7 +227,9 @@ impl Editor {
         {
             self.difficulty = d;
         }
-        let chart = p.charts.get(&self.difficulty).map(|s| s.chart.clone());
+        // While mapping with help, what is tried out.
+        let tried = self.assist.as_ref().and_then(|a| a.chart());
+        let chart = p.charts.get(&self.difficulty).map(|s| tried.unwrap_or_else(|| s.chart.clone()));
         let fresh = |s: &Shown| {
             s.difficulty == self.difficulty
                 && s.scored == scored
@@ -228,7 +249,10 @@ impl Editor {
         match played.compile(&p.song.tempo) {
             Ok(compiled) => {
                 let tracks = p.song.tracks.iter().map(|t| (t.artist.clone(), t.title.clone())).collect();
-                let auto = Autoplay::new(Arc::new(compiled), self.difficulty, tracks, p.song.length, scored);
+                let mut auto = Autoplay::new(Arc::new(compiled), self.difficulty, tracks, p.song.length, scored);
+                if let Some((_, old)) = self.auto.take().filter(|_| self.assist.is_some()) {
+                    auto.take_over(old);
+                }
                 self.auto = Some((
                     Shown {
                         chart,
@@ -471,12 +495,15 @@ impl Screen for Editor {
 
     fn update(&mut self, cx: &mut Cx, dt: f32) -> Go {
         self.load(cx);
+        self.update_assist(cx, dt);
         self.update_sound(cx, dt);
         self.update_export(cx);
         self.update_timing(cx);
         self.transport.update(cx);
+        self.land(cx);
         self.refresh();
         if let Some((_, auto)) = &mut self.auto {
+            auto.highway_mut().trial = self.trial.filter(|_| self.assist.is_some());
             auto.face(cx.settings.lane_speed, cx.settings.input.flipped);
             let events = auto.go(self.transport.at(), dt, self.transport.playing());
             // Only View plays the game sounds.
@@ -492,8 +519,16 @@ impl Screen for Editor {
                 auto.follow_dial(cx);
             }
         }
-        let viewed = self.auto.as_ref().filter(|_| self.tab == Tab::View && self.transport.playing());
-        self.rub.follow(&mut cx.audio, viewed.map(|(_, auto)| auto.session()));
+        let played = self.auto.as_ref().filter(|_| self.transport.playing()).map(|(_, auto)| auto);
+        let scratched = played.filter(|_| self.tab == Tab::View || self.assist.is_some());
+        self.rub.follow(&mut cx.audio, scratched.map(|auto| auto.session()));
+        // The next lap of a loop is shown after it, but plays where the loop begins.
+        let around = self.transport.around().filter(|a| a.0 < a.1);
+        let place = |t: f64| around.filter(|a| t >= a.1 - 1e-6).map_or(t, |(from, to)| t - to + from);
+        match played {
+            Some(auto) => self.pads.play(&mut cx.audio, auto.chart(), self.transport.at(), place),
+            None => self.pads.follow(&mut cx.audio, None, 0.0, place),
+        }
         self.play_hits(cx);
         if let Some(t) = &mut self.toast {
             t.left -= dt;
@@ -511,7 +546,8 @@ impl Screen for Editor {
             self.problems = (self.revision, self.doc.project().problems());
         }
         self.autosaved += dt;
-        if self.autosaved > AUTOSAVE && !self.transport.playing() {
+        // With help, the song hardly ever stops.
+        if self.autosaved > AUTOSAVE && (!self.transport.playing() || self.assist.is_some()) {
             self.autosaved = 0.0;
             if let Err(e) = self.doc.autosave() {
                 self.tell(format!("Automatic save failed: {e}"), theme::RED);

@@ -156,6 +156,14 @@ impl AudioEngine {
     pub fn scratch(&mut self, stem: usize, speed: Option<f32>) {
         self.send(Command::Scratch { stem, speed });
     }
+    /// Between these song times the red lane is silent, and every tap plays it from the start.
+    pub fn freestyle(&mut self, zone: Option<(f64, f64)>) {
+        self.send(Command::Freestyle(zone));
+    }
+    /// A tap in the freestyle when the song gets to a time, or now.
+    pub fn tap(&mut self, at: Option<f64>) {
+        self.send(Command::Tap(at));
+    }
     /// Sets the effect for the dial, or removes it.
     pub fn effect(&mut self, setup: Option<EffectSetup>) {
         self.send(Command::Effect(setup));

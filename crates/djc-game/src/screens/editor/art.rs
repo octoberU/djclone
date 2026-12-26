@@ -53,6 +53,10 @@ pub fn note(c: &mut Canvas, fonts: &mut Fonts, n: &Note, white: bool, x_of: impl
             c.line(vec2(tail, y), vec2(tip - way * head * 0.8, y), 3.0, Color::WHITE);
             point(c, vec2(tip - way * head, y), vec2(tip, y), 1.6 * head, Color::WHITE);
         }
+        NoteKind::Freestyle { .. } => {
+            let band = Rect::new(a, y - r, (b - a).max(2.0), 2.0 * r);
+            c.rect(band, r * 0.8, Paint::from(body.scale(0.45)).stroke(2.4, line.mix(Color::WHITE, 0.45)));
+        }
         NoteKind::FreeScratch { .. } => {
             channel(c, r * 0.72);
             c.rect(Rect::centered(vec2(a, y), 2.0 * r, 2.0 * r), r * 0.35, Paint::from(body).stroke(2.0, Color::WHITE));

@@ -158,7 +158,7 @@ pub struct Row {
 }
 
 impl Row {
-    fn new(of: Option<Voice>, lane: Route, clips: Vec<Clip>) -> Self {
+    pub(crate) fn new(of: Option<Voice>, lane: Route, clips: Vec<Clip>) -> Self {
         Self {
             id: 0,
             of,

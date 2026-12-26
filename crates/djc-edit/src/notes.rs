@@ -53,6 +53,8 @@ impl Phrase {
 pub enum Mistake {
     /// Red is the sample lane and cannot be scratched.
     RedScratch,
+    /// Only red plays samples.
+    NoSample,
     Overlap,
     /// Only red taps can be played during a scratch.
     Busy,
@@ -70,6 +72,7 @@ impl Mistake {
     pub fn words(self) -> &'static str {
         match self {
             Mistake::RedScratch => "Red cannot be scratched",
+            Mistake::NoSample => "Freestyle is for red",
             Mistake::Overlap => "Overlaps a note in this lane",
             Mistake::Busy => "Only red taps go with a scratch",
             Mistake::Silent => "The crossfader silences this lane",
@@ -121,7 +124,7 @@ fn clash(a: &Note, b: &Note) -> Option<Mistake> {
     if a.lane == b.lane {
         return Some(Mistake::Overlap);
     }
-    let red_tap = |n: &Note| n.lane == Lane::Red && n.kind == NoteKind::Tap;
+    let red_tap = |n: &Note| n.lane == Lane::Red && (n.kind == NoteKind::Tap || n.kind.is_free());
     ((a.kind.scratches() || b.kind.scratches()) && !red_tap(a) && !red_tap(b)).then_some(Mistake::Busy)
 }
 
@@ -129,7 +132,10 @@ fn alone(n: &Note) -> Option<Mistake> {
     if n.tick < 0 || end(n) > MAX_TICK {
         return Some(Mistake::Outside);
     }
-    (n.lane == Lane::Red && n.kind.scratches()).then_some(Mistake::RedScratch)
+    match n.kind {
+        NoteKind::Freestyle { .. } => (n.lane != Lane::Red).then_some(Mistake::NoSample),
+        _ => (n.lane == Lane::Red && n.kind.scratches()).then_some(Mistake::RedScratch),
+    }
 }
 
 pub fn fader_at(chart: &Chart, tick: Tick) -> FaderPos {
@@ -405,6 +411,7 @@ pub fn resize(chart: &Chart, i: Item, start: bool, to: Tick) -> Result<Edit, Ref
             NoteKind::Tap => NoteKind::Tap,
             NoteKind::Hold { .. } => NoteKind::Hold { len },
             NoteKind::FreeScratch { .. } => NoteKind::FreeScratch { len },
+            NoteKind::Freestyle { .. } => NoteKind::Freestyle { len },
             NoteKind::SlowScratch { dir, .. } => NoteKind::SlowScratch { len, dir },
             NoteKind::Scratch { step, dir, .. } => NoteKind::Scratch { len: strokes(len, step) * step, step, dir },
         };
@@ -687,6 +694,8 @@ mod tests {
             (scratch(1800, Blue, 240), Err(Mistake::Busy)),
             (scratch(4800, Red, 240), Err(Mistake::RedScratch)),
             (Note { tick: 4800, lane: Red, kind: NoteKind::FreeScratch { len: 480 } }, Err(Mistake::RedScratch)),
+            (Note { tick: 960, lane: Red, kind: NoteKind::Freestyle { len: 960 } }, Ok(())),
+            (Note { tick: 4800, lane: Green, kind: NoteKind::Freestyle { len: 480 } }, Err(Mistake::NoSample)),
             (tap(-1, Red), Err(Mistake::Outside)),
             (hold(MAX_TICK - 5, Red, 100), Err(Mistake::Outside)),
         ] {

@@ -11,7 +11,7 @@ pub mod zones;
 
 use camera::{FAR, NEAR, PLAY_ANGLE, TURN_RATE, UNIT};
 use djc_core::{Compiled, CompiledNote, CompiledSpike, Event, FaderPos, Lane, LaneState, NoteKind, Phase, Session};
-use djc_ui::anim::Spring;
+use djc_ui::anim::{Ease, Spring};
 use djc_ui::{Beam, Canvas, Color, Fonts, Paint, ShapeKind, Vec2, rgb, vec2};
 use draw::{ALONG, along};
 use effects::{Dice, Effects};
@@ -105,6 +105,26 @@ pub struct Highway {
     crawl: f32,
     meter: meter::Meter,
     clock: f32,
+    /// Notes that are only being tried out.
+    pub trial: Option<Trial>,
+    /// Lanes have their colors even before their first note.
+    awake: bool,
+}
+
+/// Notes from a song time on are shown a little see-through, and appear one after the other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Trial {
+    pub from: f64,
+    /// Seconds since they were chosen.
+    pub age: f32,
+}
+
+impl Trial {
+    /// Size and strength of a note that is `ahead` seconds away.
+    fn look(&self, ahead: f64) -> (f32, f32) {
+        let k = ((self.age - 0.09 * ahead.max(0.0) as f32) / 0.24).clamp(0.0, 1.0);
+        (0.3 + 0.7 * Ease::OutBack.at(k), 0.82 * k)
+    }
 }
 
 impl Highway {
@@ -129,6 +149,36 @@ impl Highway {
             crawl: 0.0,
             meter: Default::default(),
             clock: 0.0,
+            trial: None,
+            awake: false,
+        }
+    }
+
+    /// Goes on with the animations of the highway that was shown before.
+    pub fn take_over(&mut self, old: Self) {
+        (self.fx, self.slide, self.press, self.tone, self.clock) = (old.fx, old.slide, old.press, old.tone, old.clock);
+        self.trial = old.trial;
+        self.awake = true;
+    }
+
+    /// Follows a jump to another part of the song without ending any animation.
+    pub fn go_on(&mut self, session: &Session) {
+        for lane in LANES {
+            let (tone, state) = (&mut self.tone[lane.index()], session.lane_state(lane));
+            *tone = Tone {
+                pulse: tone.pulse,
+                ..Tone::of(if state == LaneState::Cut { state } else { LaneState::Playing })
+            };
+        }
+    }
+
+    /// Sparks on every lane and light that runs up the record.
+    pub fn cheer(&mut self) {
+        for lane in LANES {
+            let at = self.receptor(lane);
+            self.fx.hit(at, self.knob_radius(lane), palette::vivid(lane));
+            self.fx.arcs(at, 5, 300.0, palette::vivid(lane));
+            self.tone[lane.index()].pulse = 0.0;
         }
     }
 
@@ -265,6 +315,10 @@ impl Highway {
                 self.fx.hit(at, r, color(index));
                 self.tone[lane.index()].pulse = 0.0;
             }
+            Event::Freestyle { index, lane, .. } => {
+                self.fx.tap(self.receptor(lane), self.knob_radius(lane), color(index));
+                self.tone[lane.index()].pulse = 0.0;
+            }
             Event::ScratchStep { index, lane, .. } => {
                 let (at, r) = (self.receptor(lane), self.knob_radius(lane));
                 self.fx.stroke(at, r, away(lane), color(index));
@@ -335,7 +389,10 @@ impl Highway {
             self.press[i].target = session.held(lane) as u8 as f32;
             self.press[i].tick(dt);
             // Looks cut as well while the player's crossfader silences it.
-            let state = session.lane_state(lane);
+            let state = match session.lane_state(lane) {
+                LaneState::Waiting if self.awake => LaneState::Playing,
+                state => state,
+            };
             let silent = session.mix_lost() && !session.fader().lane_audible(lane);
             let state = if silent && state == LaneState::Playing { LaneState::Cut } else { state };
             let away = track::radius(lane, session.fader()) != track::radius(lane, self.chart.fader_at(session.time()));
@@ -414,6 +471,7 @@ impl Highway {
         self.surface(c, now);
         self.fire(c);
         self.ticks(c, now);
+        self.freestyles(c, session, now);
         LANES.iter().for_each(|&l| notes::pocket(c, l));
         // Lanes whose knob is not where the chart wants it.
         let away = LANES.map(|l| track::radius(l, self.fader(session)) != track::radius(l, self.chart.fader_at(now)));
@@ -600,6 +658,23 @@ impl Highway {
         let (joints, still) = self.joints(lane, now);
         let list = if joints.is_empty() { std::slice::from_ref(&still) } else { &joints[..] };
         let angle = |v: f32| PLAY_ANGLE + v / ALONG;
+        // Nothing of the lane is seen in a freestyle.
+        let hidden: Vec<(f32, f32)> = if lane == Lane::Red { self.free(now).map(|f| f.1).collect() } else { vec![] };
+        let draw_lane = |c: &mut Canvas, part: (f32, f32), ends: bool, beam: &Beam, paint: &Paint| {
+            let mut from = part.0;
+            for &(a, b) in &hidden {
+                if a > from {
+                    draw::lane(c, home, (from, part.1.min(a)), ends && from == near, beam, paint);
+                }
+                from = from.max(b.min(part.1));
+                if a <= part.0 && b >= part.1 {
+                    return;
+                }
+            }
+            if from < part.1 {
+                draw::lane(c, home, (from, part.1), ends && from == near, beam, paint);
+            }
+        };
         let mut from = near;
         for (i, j) in list.iter().enumerate() {
             let to = list.get(i + 1).map_or(FAR, |n| angle((j.at + n.at) / 2.0).min(FAR));
@@ -614,7 +689,7 @@ impl Highway {
             ] {
                 if !lit {
                     let beam = Beam { joint: [x, x, 0.0, 0.0], lit: (-ENDLESS, ENDLESS), shake, ..Default::default() };
-                    draw::lane(c, home, (a, b), ends, &beam, &paint_beam(Paint::from(color), color));
+                    draw_lane(c, (a, b), ends, &beam, &paint_beam(Paint::from(color), color));
                 }
             }
             let beam = j.beam(shake, (pulse < 3000.0).then_some((pulse, 90.0)));
@@ -627,7 +702,7 @@ impl Highway {
                 let part = (from.max(start), to.min(end));
                 let zone = zones.iter().find(|z| z.0 <= part.0 && part.0 < z.1).map(|z| (along(z.0), along(z.1)));
                 let paint = paint_beam(Paint::from(look.band).glow(0.0, look.light), look.core);
-                draw::lane(c, home, part, ends && near == PLAY_ANGLE, &Beam { open: zone, ..beam }, &paint);
+                draw_lane(c, part, ends && near == PLAY_ANGLE, &Beam { open: zone, ..beam }, &paint);
             }
             from = to;
         }
@@ -639,11 +714,45 @@ impl Highway {
         let to = all.partition_point(|n| n.start < now + self.ahead());
         for (index, n) in all[from..to].iter().enumerate().map(|(i, n)| (i + from, n)).rev() {
             let state = session.note(index);
-            if state.phase == Phase::Hit || self.angle(n.end, now) < NEAR - 0.03 {
+            if n.kind.is_free() || state.phase == Phase::Hit || self.angle(n.end, now) < NEAR - 0.03 {
                 continue;
             }
             let look = NoteLook { white: n.phrase.is_some_and(|p| session.phrase_alive(p)), phase: state.phase };
-            self.note(c, fonts, n, &look, now);
+            let Some(trial) = self.trial.filter(|t| n.start >= t.from - 1e-6) else {
+                self.note(c, fonts, n, &look, now);
+                continue;
+            };
+            let (size, strength) = trial.look(n.start - now);
+            if strength > 0.0 {
+                let r = track::radius(n.lane, self.chart.fader_at(n.start));
+                let at = camera::screen(r, self.angle(n.start, now).max(PLAY_ANGLE), 0.0);
+                c.scope(|c| {
+                    c.scale_at(at, size, size).fade(strength);
+                    self.note(c, fonts, n, &look, now);
+                });
+            }
+        }
+    }
+
+    /// The freestyles in sight. They lie under the knobs and go on behind them.
+    fn free(&self, now: f64) -> impl Iterator<Item = (&CompiledNote, (f32, f32))> {
+        let seen = self.chart.notes.iter().take_while(move |n| n.start < now + self.ahead());
+        let free =
+            seen.filter(|n| n.kind.is_free()).map(move |n| (n, (self.angle(n.start, now), self.angle(n.end, now))));
+        free.filter(|(_, (_, end))| *end > NEAR - 0.03)
+    }
+
+    fn freestyles(&self, c: &mut Canvas, session: &Session, now: f64) {
+        for (n, angles) in self.free(now) {
+            // Lights up with every tap.
+            let playing = angles.0 <= PLAY_ANGLE && angles.1 > PLAY_ANGLE && session.time() > n.start - 0.2;
+            let lit = if playing { (-5.0 * self.tone[n.lane.index()].pulse).exp() } else { 0.0 };
+            let skin = Skin::new(n.lane, false, false).bleach(self.euphoria);
+            let shown = self.trial.filter(|t| n.start >= t.from - 1e-6).map_or(1.0, |t| t.look(n.start - now).1);
+            c.scope(|c| {
+                c.fade(shown);
+                notes::freestyle(c, track::radius(n.lane, FaderPos::Center), angles, skin, lit);
+            });
         }
     }
 
@@ -667,6 +776,7 @@ impl Highway {
                 a = PLAY_ANGLE;
             }
             match n.kind {
+                NoteKind::Freestyle { .. } => notes::freestyle(c, r, (a, b), skin, 0.0),
                 NoteKind::Hold { .. } => notes::hold(c, r, (a, b), skin, active),
                 NoteKind::FreeScratch { .. } => {
                     let mut dice = Dice::new((self.clock * 40.0) as u32 + 1);

@@ -333,11 +333,19 @@ fn copies_repeat_and_mirror() {
 }
 
 #[test]
+fn a_freestyle_always_goes_on_red() {
+    let mut r = Rig::new("freestyle");
+    r.tool('0');
+    r.drag(r.flat(0, Row::Green), r.flat(1920, Row::Green));
+    assert_eq!(r.notes(), [(0, Red, Freestyle { len: 1920 })]);
+}
+
+#[test]
 fn everything_has_a_button() {
     let mut r = Rig::new("buttons");
     // Tools from top to bottom.
     for (i, kind) in Kind::ALL.into_iter().enumerate() {
-        r.click(vec2(130.0, 118.0 + i as f32 * 51.0));
+        r.click(vec2(130.0, 115.0 + i as f32 * 46.0));
         assert_eq!(r.ed.compose.kind, kind);
     }
     r.tool('2');

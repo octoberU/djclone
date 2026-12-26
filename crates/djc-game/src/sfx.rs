@@ -42,6 +42,8 @@ pub struct Sfx {
     pub start: Arc<Clip>,
     /// Another poster comes up.
     pub page: Arc<Clip>,
+    /// A move is put into a song.
+    pub thud: Arc<Clip>,
 }
 
 /// Seconds until the drum roll ends.
@@ -219,7 +221,7 @@ impl Sfx {
         })
     }
 
-    fn named(&mut self) -> [(&'static str, &mut Arc<Clip>); 25] {
+    fn named(&mut self) -> [(&'static str, &mut Arc<Clip>); 26] {
         [
             ("tick", &mut self.tick),
             ("confirm", &mut self.confirm),
@@ -246,6 +248,7 @@ impl Sfx {
             ("boom", &mut self.boom),
             ("start", &mut self.start),
             ("page", &mut self.page),
+            ("thud", &mut self.thud),
         ]
     }
 
@@ -331,6 +334,13 @@ impl Sfx {
             body += (noise.next() - body) * 0.55;
             let v = (body * decay(since, 34.0) * 0.55 + (TAU * 190.0 * since).sin() * decay(since, 48.0) * 0.45) * hand;
             [v * (0.16 + 0.55 * k * k); 2]
+        });
+        // Short and round, because it is heard over the music and often.
+        let mut noise = Noise(43);
+        let thud = render(rate, 0.32, |t| {
+            let kick = (TAU * (52.0 * t + 95.0 / 34.0 * (1.0 - (-t * 34.0).exp()))).sin() * decay(t, 13.0) * 0.72;
+            let snap = noise.next() * decay(t, 130.0) * 0.16 + (TAU * 1240.0 * t).sin() * decay(t, 70.0) * 0.07;
+            [kick + snap; 2]
         });
         let mut noise = [Noise(41), Noise(42)];
         let mut last = [0.0; 2];
@@ -464,6 +474,7 @@ impl Sfx {
             tear: level(tear, 0.42),
             scratch: level(scratch, 0.50),
             needle: level(needle, 0.55),
+            thud: level(thud, 0.75),
         }
     }
 

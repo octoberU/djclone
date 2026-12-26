@@ -5,6 +5,7 @@ mod crossfade;
 mod effects;
 mod euphoria;
 mod free_scratch;
+mod freestyle;
 mod hold;
 mod scratch;
 mod select;
@@ -243,11 +244,12 @@ pub enum Kind {
     Spike,
     Euphoria,
     Effects,
+    Freestyle,
 }
 
 impl Kind {
     /// In the order of the number keys.
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 10] = [
         Kind::Select,
         Kind::Tap,
         Kind::Hold,
@@ -257,10 +259,17 @@ impl Kind {
         Kind::Spike,
         Kind::Euphoria,
         Kind::Effects,
+        Kind::Freestyle,
     ];
 
+    /// The number key that chooses it.
+    pub fn key(self) -> char {
+        char::from(b'0' + (self as u8 + 1) % 10)
+    }
+
     pub fn name(self) -> &'static str {
-        ["Select", "Tap", "Hold", "Scratch", "Free scratch", "Crossfade", "Spike", "Euphoria", "Effects"][self as usize]
+        ["Select", "Tap", "Hold", "Scratch", "Free scratch", "Crossfade", "Spike", "Euphoria", "Effects", "Freestyle"]
+            [self as usize]
     }
 
     pub fn tip(self) -> &'static str {
@@ -280,6 +289,7 @@ impl Kind {
                 "Click a side to flick the fader over and straight back. Drag for a quick row of them at the beat snap."
             }
             Kind::Euphoria => "Drag over bars. Hitting every note inside earns euphoria.",
+            Kind::Freestyle => "Drag. Every tap replays the red sample.",
             Kind::Effects => "Drag over bars where turning the effects dial changes the sound and doubles the points.",
         }
     }
@@ -295,6 +305,7 @@ impl Kind {
             Kind::Spike => &spike::Spike,
             Kind::Euphoria => &euphoria::Euphoria,
             Kind::Effects => &effects::Effects,
+            Kind::Freestyle => &freestyle::Freestyle,
         }
     }
 }

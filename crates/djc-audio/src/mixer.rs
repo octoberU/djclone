@@ -2,11 +2,14 @@
 
 use crate::Clip;
 use crate::effect::{EffectSetup, Rack};
+use crate::pad::Pad;
 use crate::plan::{CHUNK, Lanes, Memory, Plan, SILENT};
 use crate::scratch::{Ear, Groove, Needle, Scratch};
 use std::sync::Arc;
 
 pub const STEM_COUNT: usize = 4;
+/// The lane of the samples.
+const RED: usize = 1;
 /// Stems 0 to 2 are the green, red and blue lanes. This one belongs to no lane and always plays.
 pub const STEM_BACKING: usize = 3;
 const MAX_VOICES: usize = 48;
@@ -18,7 +21,7 @@ pub struct Music {
     pub gain: f32,
     /// A mix that is rendered while it plays, instead of finished stems.
     pub live: Option<Arc<Plan>>,
-    /// Loop: jumps back from the second time to the first. Seconds.
+    /// Loop: jumps from the second time to the first. Seconds. If that is later, it skips what is in between once.
     pub around: Option<(f64, f64)>,
 }
 
@@ -67,6 +70,10 @@ pub enum Command {
         stem: usize,
         speed: Option<f32>,
     },
+    /// Between these song times the red lane is a sampler: silent until a tap plays it from the start.
+    Freestyle(Option<(f64, f64)>),
+    /// A tap in it when the song gets to a time, or now.
+    Tap(Option<f64>),
     /// Changes the effect. The dial starts at 0.
     Effect(Option<EffectSetup>),
     /// Amount of the effect, -1 to 1.
@@ -266,6 +273,9 @@ pub struct Mixer {
     /// Level of every lane in each groove.
     under: [[f32; STEM_COUNT]; 3],
     ear: Ear,
+    /// Hears everything but the red lane.
+    ear_off_red: Ear,
+    pad: Pad,
     needle: Needle,
     rack: Rack,
     voices: Vec<Voice>,
@@ -287,6 +297,8 @@ impl Mixer {
             spun: std::array::from_fn(|_| Groove::new()),
             under: [[0.0; STEM_COUNT]; 3],
             ear: Ear::new(),
+            ear_off_red: Ear::new(),
+            pad: Pad::new(),
             needle: Needle::new(),
             rack: Rack::new(),
             voices: Vec::with_capacity(MAX_VOICES),
@@ -345,7 +357,10 @@ impl Mixer {
                 self.stem_gain = [Ramp::new(1.0); STEM_COUNT];
                 self.rack.jump();
                 self.scratch.iter_mut().for_each(Scratch::cut);
-                self.ear = Ear::new();
+                (self.ear, self.ear_off_red) = (Ear::new(), Ear::new());
+                self.pad.set(None, self.rate as f32);
+                self.pad.cut();
+                self.pad.forget();
                 self.grooves.iter_mut().chain(&mut self.spun).for_each(Groove::forget);
             }
             Command::Stop { fade } => {
@@ -368,6 +383,7 @@ impl Mixer {
                 Some(d) => {
                     let old = std::mem::replace(&mut d.music, music);
                     d.memory[1] = d.memory[0];
+                    self.pad.forget();
                     self.grooves.iter_mut().chain(&mut self.spun).for_each(Groove::forget);
                     if let Some((older, _)) = d.old.replace((old, 1.0)) {
                         Self::discard(&mut self.trash, Trash::Music(older));
@@ -384,7 +400,9 @@ impl Mixer {
                 if let Some(d) = &mut self.deck {
                     d.pos = t;
                     d.spin = None;
+                    self.pad.cut();
                     self.ear.jump();
+                    self.ear_off_red.jump();
                 }
             }
             Command::SpinBack { to, seconds, beat } => {
@@ -397,7 +415,9 @@ impl Mixer {
                     }
                     d.spin = Some(Spin { from: d.pos, to, seconds, time: 0.0, speed: 0.0 });
                     self.scratch.iter_mut().for_each(Scratch::release);
+                    self.pad.cut();
                     self.ear.jump();
+                    self.ear_off_red.jump();
                 }
             }
             Command::StemGain { stem, gain } => {
@@ -413,6 +433,8 @@ impl Mixer {
                     }
                 }
             }
+            Command::Freestyle(zone) => self.pad.set(zone, self.rate as f32),
+            Command::Tap(at) => self.pad.tap(at, self.rate as f32),
             Command::Effect(setup) => self.rack.set(setup),
             Command::Dial(v) => self.rack.turn(v),
             Command::Sfx { clip, gain, pan, pitch } => {
@@ -459,16 +481,21 @@ impl Mixer {
                     for (lane, (sc, groove)) in self.scratch.iter_mut().zip(&mut self.grooves).enumerate() {
                         sc.rest((count as f64 * dt) as f32);
                         if sc.heard() {
+                            let mut ear = &self.ear;
                             if sc.starts() {
                                 // All that is heard now, and always the lane itself.
                                 self.under[lane] = self.stem_gain.each_ref().map(|g| g.now);
                                 self.under[lane][lane] = 1.0;
+                                // Samples belong to the red notes, not under a hand on another lane. But the
+                                // drums can be there, with nothing else to scratch.
+                                if lane != RED && self.ear_off_red.sure() {
+                                    ear = &self.ear_off_red;
+                                    self.under[lane][RED] = 0.0;
+                                }
                                 groove.forget();
                             }
                             let gains = self.under[lane];
-                            sc.prepare(groove, &self.ear, self.rate as f64, count, |k, out| {
-                                d.cut(gains, k, self.rate, out)
-                            });
+                            sc.prepare(groove, ear, self.rate as f64, count, |k, out| d.cut(gains, k, self.rate, out));
                         }
                         if sc.spins() {
                             let mut alone = [0.0; STEM_COUNT];
@@ -478,6 +505,9 @@ impl Mixer {
                             });
                         }
                     }
+                    let mut alone = [0.0; STEM_COUNT];
+                    alone[RED] = 1.0;
+                    self.pad.prepare(d.pos, count, self.rate as f32, |k, out| d.cut(alone, k, self.rate, out));
                     if let Some((old, _)) = d.old.take_if(|o| o.1 <= 0.0) {
                         Self::discard(&mut self.trash, Trash::Music(old));
                     }
@@ -492,13 +522,19 @@ impl Mixer {
                 // Stems with and without the effect are summed separately.
                 let through = self.rack.stems().unwrap_or_default();
                 let mut sums = [[0f32; 2]; 2];
-                let mut all = [0f32; 2];
+                let (mut all, mut off_red) = ([0f32; 2], [0f32; 2]);
                 for (i, (gain, through)) in gains.into_iter().zip(through).enumerate() {
                     let mut s = match &d.music.live {
                         Some(_) => d.lanes[i][n % CHUNK],
                         None => d.music.stems[i].as_ref().map_or([0.0; 2], |c| c.sample(d.pos * c.rate as f64)),
                     };
+                    if i == RED {
+                        s = self.pad.next(s, d.pos, &self.needle, self.rate as f32, ramp);
+                    }
                     all = [all[0] + s[0] * gain, all[1] + s[1] * gain];
+                    if i != RED {
+                        off_red = [off_red[0] + s[0] * gain, off_red[1] + s[1] * gain];
+                    }
                     if let Some(sc) = self.scratch.get_mut(i) {
                         sc.listen(s, self.rate as f32);
                         s = sc.follow(s, d.pos, &self.spun[i], &self.needle, self.rate as f32);
@@ -511,6 +547,7 @@ impl Mixer {
                 }
                 if d.spin.is_none() && d.brake.is_none() {
                     self.ear.hear(all, d.pos, self.rate as f32);
+                    self.ear_off_red.hear(off_red, d.pos, self.rate as f32);
                 }
                 let [clean, wet] = sums;
                 let wet = if d.spin.is_some() { wet } else { self.rack.run(wet, d.pos, self.rate as f32) };
@@ -528,6 +565,7 @@ impl Mixer {
                         d.pos += dt * speed;
                         if let Some((from, to)) = d.music.around
                             && d.pos >= to
+                            && (from < to || d.pos < from)
                         {
                             d.pos -= to - from;
                         }
@@ -609,6 +647,24 @@ mod tests {
         assert!((out[58][0] - 10.0 * 1e-5).abs() < 1e-7, "{}", out[58][0]);
         let b = m.render(&mut out, 1100).unwrap();
         assert!((b.song - (100.0 / 48_000.0 - 0.001)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn loops_go_back_or_skip_ahead() {
+        for (around, from, want) in [((0.1, 0.5), 0.499, 0.1), ((0.5, 0.1), 0.099, 0.5)] {
+            let (mut m, mut tx, _t) = rig();
+            let song = Music { around: Some(around), ..(*music(0, ruler(48_000))).clone() };
+            assert!(tx.push(Command::Play { id: 1, music: Arc::new(song), at: from, fade: 0.0 }).is_ok());
+            let mut out = [[0f32; 2]; 480];
+            m.render(&mut out, 0);
+            // 48 frames to the jump, give or take one.
+            for (frame, song) in
+                [(47, from + 47.0 / 48_000.0), (49, want + 1.0 / 48_000.0), (479, want + 431.0 / 48_000.0)]
+            {
+                let want = (song * 48_000.0) as f32 * 1e-5;
+                assert!((out[frame][0] - want).abs() < 2e-5, "{around:?}, frame {frame}: {} {want}", out[frame][0]);
+            }
+        }
     }
 
     #[test]
@@ -899,8 +955,11 @@ mod tests {
     }
     /// A short beat every half second on top of a tone.
     fn beats() -> Arc<Clip> {
+        beats_over(0.1)
+    }
+    fn beats_over(level: f32) -> Arc<Clip> {
         let noise = noise();
-        let mut clip = (*tone(700.0, 0.1)).clone();
+        let mut clip = (*tone(700.0, level)).clone();
         for (i, f) in clip.frames.iter_mut().enumerate() {
             let t = (i % 24_000) as f32 / 48_000.0;
             *f = f.map(|v| v + noise[i % noise.len()] * 0.5 * (-t * 30.0).exp());
@@ -910,6 +969,80 @@ mod tests {
     /// Back and forth, eight strokes a second.
     fn rubbing(i: usize) -> Option<f32> {
         Some(if (i / 12).is_multiple_of(2) { 1.8 } else { -1.5 })
+    }
+
+    #[test]
+    fn a_freestyle_plays_its_start_with_every_tap() {
+        // On red: a rising tone from 1.0 to 1.2 s, and another one from 2 s on. The zone is from 1 to 2 s.
+        let mut clip = (*tone(1000.0, 0.3)).clone();
+        for (i, f) in clip.frames.iter_mut().enumerate() {
+            let t = i as f32 / 48_000.0;
+            let level = if (1.0..1.2).contains(&t) { t - 0.9 } else { (t >= 2.0) as u8 as f32 };
+            *f = f.map(|v| v * level);
+        }
+        let clip = Arc::new(clip);
+        for of in [|c| music(RED, c), |c| live_mix(c, RED)] as [fn(Arc<Clip>) -> Arc<Music>; 2] {
+            // Blocks of 10 ms from 0.8 s on. `taps` are the block they are sent in, and for when.
+            let play = |taps: &[(usize, Option<f64>)]| {
+                let (mut m, mut tx, _t) = rig();
+                assert!(tx.push(Command::Play { id: 1, music: of(clip.clone()), at: 0.8, fade: 0.0 }).is_ok());
+                assert!(tx.push(Command::Freestyle(Some((1.0, 2.0)))).is_ok());
+                let (mut all, mut out) = (vec![], [[0f32; 2]; 480]);
+                for i in 0..150 {
+                    taps.iter().filter(|t| t.0 == i).for_each(|t| assert!(tx.push(Command::Tap(t.1)).is_ok()));
+                    m.render(&mut out, i as u64 * 480);
+                    all.extend(out.iter().map(|o| o[0]));
+                }
+                all
+            };
+            let part = |s: &[f32], from: f64, to: f64| {
+                power(&s[((from - 0.8) * 48e3).round() as usize..((to - 0.8) * 48e3).round() as usize])
+            };
+            let song = play(&[]);
+            assert!(part(&song, 0.8, 2.0) < 1e-4, "nothing without a tap: {}", part(&song, 0.8, 2.0));
+            assert!(part(&song, 2.0, 2.2) > 0.2, "then the song goes on");
+
+            // On the beat although it is sent early, now, and one that ends the one before.
+            let heard = play(&[(30, Some(1.25)), (70, None), (78, None)]);
+            assert!(part(&heard, 1.0, 1.24) < 1e-4 && part(&heard, 1.46, 1.49) < 1e-4);
+            let first = heard.iter().position(|v| v.abs() > 0.004).unwrap() as f64 / 48e3 + 0.8;
+            assert!((first - 1.25).abs() < 0.003, "{first}");
+            let whole = part(&heard, 1.25, 1.45);
+            assert!((whole - part(&clip.frames.iter().map(|f| f[0]).collect::<Vec<_>>(), 1.8, 2.0)).abs() < 0.004);
+            // The tone rises, so it is quieter again after another tap.
+            let (before, after) = (part(&heard, 1.56, 1.578), part(&heard, 1.59, 1.61));
+            assert!(after < before * 0.75, "{before} {after}");
+            // The song after the zone starts with a kink of its own.
+            let zone = &heard[..(1.15 * 48e3) as usize];
+            assert!(roughest(zone) < 0.015, "no clicks: {}", roughest(zone));
+        }
+    }
+
+    #[test]
+    fn a_sample_on_red_is_not_scratched_but_drums_are() {
+        // On every beat, for a tenth of a second: a tone on red, and with it a drum on the backing or not.
+        let blip = |hz: f32, level: f32| {
+            let mut clip = (*tone(hz, level)).clone();
+            clip.frames.iter_mut().enumerate().filter(|(i, _)| i % 24_000 >= 4800).for_each(|(_, f)| *f = [0.0; 2]);
+            Arc::new(clip)
+        };
+        let heard = |drums: usize| {
+            let mut m = (*music(0, tone(300.0, 0.1))).clone();
+            m.stems[RED] = Some(blip(1000.0, 0.4));
+            let mut both = (*beats_over(0.0)).clone();
+            if drums == RED {
+                both.frames
+                    .iter_mut()
+                    .zip(&blip(1000.0, 0.4).frames)
+                    .for_each(|(a, b)| *a = [a[0] + b[0], a[1] + b[1]]);
+            }
+            m.stems[drums] = Some(Arc::new(both));
+            // Between two beats, so red itself is silent. A push at half the speed.
+            let all = perform(Arc::new(m), 0.5, 80, |i| (i >= 67).then_some(Some(0.5)));
+            strength(&all[67 * 480 + 480..67 * 480 + 4800], 500.0)
+        };
+        let (sample, drums) = (heard(3), heard(RED));
+        assert!(sample < drums * 0.1 && drums > 0.02, "{sample} {drums}");
     }
 
     #[test]

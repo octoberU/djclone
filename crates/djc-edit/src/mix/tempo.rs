@@ -119,7 +119,7 @@ fn scale_chart(chart: &mut Chart, k: f64) {
         scale(&mut n.tick);
         match &mut n.kind {
             Tap => {}
-            Hold { len } | SlowScratch { len, .. } | FreeScratch { len } => scale(len),
+            Hold { len } | SlowScratch { len, .. } | FreeScratch { len } | Freestyle { len } => scale(len),
             Scratch { len, step, .. } => [len, step].into_iter().for_each(scale),
         }
     }

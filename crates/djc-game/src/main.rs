@@ -9,6 +9,7 @@ mod hud;
 mod knob;
 mod loading;
 mod look;
+mod pads;
 mod rub;
 mod screens;
 mod settings;

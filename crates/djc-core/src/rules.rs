@@ -20,6 +20,8 @@ pub struct Rules {
     /// For each quarter of a beat of a slow scratch.
     pub slow_step_points: u32,
     pub hold_points_per_beat: u32,
+    /// For each tap in a freestyle.
+    pub freestyle_points: u32,
     /// While the crossfader is on a side and the chart wants it there.
     pub side_points_per_beat: u32,
     /// While the dial turns in an effect zone, on top of doubling everything.
@@ -59,6 +61,7 @@ impl Default for Rules {
             scratch_step_points: 25,
             slow_step_points: 10,
             hold_points_per_beat: 40,
+            freestyle_points: 10,
             side_points_per_beat: 40,
             dial_points_per_beat: 70,
             hot_start: (15, 2000),

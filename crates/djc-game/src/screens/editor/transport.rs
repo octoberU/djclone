@@ -16,6 +16,8 @@ pub struct Transport {
     playing: bool,
     pub music: Option<Arc<Music>>,
     pub length: f64,
+    /// Jumps from the second time to the first. If that is later, it skips what is in between.
+    around: Option<(f64, f64)>,
     /// Index into [`SNAPS`].
     pub snap: usize,
     gains: [f32; 4],
@@ -25,7 +27,7 @@ pub struct Transport {
 
 impl Transport {
     pub fn new(tempo: TempoMap, length: f64) -> Self {
-        Self { at: 0.0, playing: false, music: None, length, snap: 3, gains: [1.0; 4], tempo }
+        Self { at: 0.0, playing: false, music: None, length, around: None, snap: 3, gains: [1.0; 4], tempo }
     }
 
     pub fn at(&self) -> f64 {
@@ -61,6 +63,24 @@ impl Transport {
         self.at = to.clamp(0.0, self.length);
         if self.playing {
             self.play(cx);
+        }
+    }
+
+    pub fn around(&self) -> Option<(f64, f64)> {
+        self.around
+    }
+
+    /// Starts, moves or ends a loop without a gap.
+    pub fn go_around(&mut self, cx: &mut Cx, around: Option<(f64, f64)>) {
+        if self.around == around {
+            return;
+        }
+        self.around = around;
+        if let Some(m) = &mut self.music {
+            *m = Arc::new(Music { around, ..(**m).clone() });
+            if self.playing {
+                cx.audio.swap(m.clone());
+            }
         }
     }
 
@@ -113,12 +133,37 @@ impl Transport {
             return;
         }
         let offset = (cx.settings.video_offset - cx.settings.audio_offset) as f64 / 1000.0;
-        // What will be heard when this frame is shown. Never backwards: the clock still settles a little after a start.
-        self.at = self.at.max(cx.audio.clock().at(host_time() + cx.frame_time.min(0.03) as f64) + offset);
+        // What will be heard when this frame is shown.
+        let heard = cx.audio.clock().at(host_time() + cx.frame_time.min(0.03) as f64) + offset;
+        self.at = follow(self.at, heard, self.around);
         if self.at >= self.length {
             self.at = self.length;
             self.pause(cx);
         }
+    }
+}
+
+/// Where the playhead is once `heard` is played. Never backwards, because the clock still settles a little after a start,
+/// except where a loop starts again.
+fn follow(at: f64, heard: f64, around: Option<(f64, f64)>) -> f64 {
+    let Some((from, to)) = around else { return at.max(heard) };
+    let half = (to - from).abs() / 2.0;
+    if from < to {
+        // The clock runs a little ahead or behind, so it may not have jumped yet, or be before the start.
+        let t = if heard >= to {
+            heard - (to - from)
+        } else if heard >= from {
+            heard
+        } else if at > from + half {
+            heard + (to - from)
+        } else {
+            from
+        };
+        if t < at - half { t } else { at.max(t) }
+    } else if heard >= to && heard < from {
+        at.max(if heard < to + half { heard + (from - to) } else { from })
+    } else {
+        at.max(heard)
     }
 }
 
@@ -169,6 +214,32 @@ mod tests {
             t = step(&m, t, 3, -1);
         }
         near(t, 0.2);
+    }
+
+    #[test]
+    fn a_loop_is_followed_by_a_clock_that_is_a_little_off() {
+        for off in [-0.02, 0.0, 0.02] {
+            let around = Some((10.0, 18.0));
+            let (mut at, mut seen) = (10.0, vec![]);
+            for i in 0..2000 {
+                let t = i as f64 * 0.01;
+                at = follow(at, 10.0 + t % 8.0 + off, around);
+                assert!((10.0..18.0 + 1e-9).contains(&at), "{at}");
+                seen.push(at);
+            }
+            let jumps = seen.windows(2).filter(|w| w[1] < w[0]).count();
+            assert_eq!(jumps, 2, "{off}");
+            assert!(seen.windows(2).all(|w| w[1] - w[0] < 0.06), "{off}");
+            // On to a later part: from 12.5 to 18.
+            let (mut at, mut last) = (12.0, 12.0);
+            for i in 0..100 {
+                let t = 12.0 + i as f64 * 0.01;
+                at = follow(at, if t < 12.5 { t } else { t + 5.5 } + off, Some((18.0, 12.5)));
+                assert!(at >= last && !(12.56..18.0 - 1e-9).contains(&at), "{off}: {at}");
+                last = at;
+            }
+            assert!((last - 18.49 - off).abs() < 1e-6, "{last}");
+        }
     }
 
     #[test]

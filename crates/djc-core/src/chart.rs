@@ -77,6 +77,10 @@ pub enum NoteKind {
     FreeScratch {
         len: Tick,
     },
+    /// Red only. Every tap inside plays the sample at its start again. None are needed.
+    Freestyle {
+        len: Tick,
+    },
 }
 
 /// A slow scratch is judged in parts of this length.
@@ -93,7 +97,8 @@ impl NoteKind {
             NoteKind::Hold { len }
             | NoteKind::Scratch { len, .. }
             | NoteKind::SlowScratch { len, .. }
-            | NoteKind::FreeScratch { len } => len,
+            | NoteKind::FreeScratch { len }
+            | NoteKind::Freestyle { len } => len,
         }
     }
     /// Which way the platter must move. `None` if it is not judged.
@@ -109,6 +114,10 @@ impl NoteKind {
     }
     pub fn is_empty(self) -> bool {
         self.len() == 0
+    }
+    /// Whether it may be left out: it gives points, but does not count as a note.
+    pub fn is_free(self) -> bool {
+        matches!(self, NoteKind::Freestyle { .. })
     }
 }
 
@@ -269,12 +278,18 @@ impl Chart {
             .notes
             .iter()
             .map(|n| {
-                let steps = match n.kind.dir() {
-                    Some(_) => {
+                let steps = match n.kind {
+                    NoteKind::Scratch { .. } | NoteKind::SlowScratch { .. } => {
                         let (len, count) = (n.kind.len() as f64, steps_of(n.kind));
                         (0..=count).map(|i| tempo.seconds_f(n.tick as f64 + i as f64 * len / count as f64)).collect()
                     }
-                    None => vec![],
+                    // Long, long, short, the rhythm of many samples.
+                    NoteKind::Freestyle { len } => {
+                        let taps =
+                            (0..len).step_by(2 * PPQ as usize).flat_map(|t| [t, t + 3 * PPQ / 4, t + 3 * PPQ / 2]);
+                        taps.filter(|&t| t < len).map(|t| sec(n.tick + t)).collect()
+                    }
+                    _ => vec![],
                 };
                 CompiledNote {
                     start: sec(n.tick),
@@ -283,7 +298,8 @@ impl Chart {
                     kind: n.kind,
                     beats: n.kind.len() as f64 / PPQ as f64,
                     steps,
-                    phrase: phrase_of(n.tick),
+                    // Nothing in a freestyle can go wrong.
+                    phrase: phrase_of(n.tick).filter(|_| !n.kind.is_free()),
                 }
             })
             .collect::<Vec<_>>();
@@ -351,7 +367,8 @@ pub struct CompiledNote {
     pub lane: Lane,
     pub kind: NoteKind,
     pub beats: f64,
-    /// Scratch step boundaries: one more than there are steps. Empty for other kinds.
+    /// Scratch step boundaries: one more than there are steps. For a freestyle, when the bot taps. Empty for other
+    /// kinds.
     pub steps: Vec<f64>,
     pub phrase: Option<usize>,
 }

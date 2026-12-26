@@ -6,6 +6,7 @@ use crate::highway::Highway;
 use crate::hud::{Hud, SongTag};
 use crate::knob::Knob;
 use crate::look::{self, Hang};
+use crate::pads::Pads;
 use crate::rub::{self, Rub};
 use crate::street::{DIVE, NIGHT, Night, Spot};
 use crate::theme;
@@ -96,6 +97,7 @@ pub struct Play {
     scratched: [bool; 3],
     /// Scratch movement for the bot.
     rub: Rub,
+    pads: Pads,
     knob: Knob,
     intro: Timeline,
     /// Seconds since the camera dive started.
@@ -141,6 +143,7 @@ impl Play {
             gains: [1.0; 4],
             scratched: [false; 3],
             rub: Rub::default(),
+            pads: Pads::default(),
             knob: Knob::default(),
             intro: Timeline::default(),
             view: -LEAD_IN,
@@ -202,6 +205,7 @@ impl Play {
         self.gains = [1.0; 4];
         self.knob = Knob::default();
         self.rub = Rub::default();
+        self.pads = Pads::default();
         self.scratched = [false; 3];
         for stem in 0..3 {
             cx.audio.scratch(stem, None);
@@ -299,6 +303,7 @@ impl Play {
             self.hud.event(e);
             cx.play_event(e);
             match *e {
+                Judged::Freestyle { .. } if self.mode != Mode::Demo => cx.audio.tap(None),
                 Judged::Rewound { to, .. } => {
                     let offset = cx.settings.audio_offset as f64 / 1000.0;
                     let tempo = &self.chart.tempo;
@@ -330,6 +335,11 @@ impl Play {
         match self.mode {
             Mode::Demo | Mode::Replay => self.rub.follow(&mut cx.audio, Some(&self.session)),
             Mode::Player => self.rub(cx),
+        }
+        let now = self.session.time();
+        match self.mode {
+            Mode::Demo => self.pads.play(&mut cx.audio, &self.chart, now, |t| t),
+            _ => self.pads.follow(&mut cx.audio, Some(&self.chart), now, |t| t),
         }
     }
 
