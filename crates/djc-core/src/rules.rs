@@ -22,6 +22,8 @@ pub struct Rules {
     pub hold_points_per_beat: u32,
     /// For each tap in a freestyle.
     pub freestyle_points: u32,
+    /// For each cut where the crossfader is free. They are paid together at the end of the zone.
+    pub free_fade_points: u32,
     /// While the crossfader is on a side and the chart wants it there.
     pub side_points_per_beat: u32,
     /// While the dial turns in an effect zone, on top of doubling everything.
@@ -62,6 +64,7 @@ impl Default for Rules {
             slow_step_points: 10,
             hold_points_per_beat: 40,
             freestyle_points: 10,
+            free_fade_points: 150,
             side_points_per_beat: 40,
             dial_points_per_beat: 70,
             hot_start: (15, 2000),

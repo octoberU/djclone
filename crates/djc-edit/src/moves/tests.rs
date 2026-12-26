@@ -2,7 +2,7 @@ use super::*;
 use crate::mix::{BAR, Clip, Mix, Part, Route, Sound};
 use crate::notes::{fader_at, mistakes};
 use crate::{Project, Sheet, Source};
-use djc_core::{Difficulty, FaderPos, Lane, Note, NoteKind, TempoMap};
+use djc_core::{Difficulty, FaderPos, Lane, Note, NoteKind, Span, TempoMap};
 use std::sync::Arc;
 
 /// Something that sounds a bit like music: `on` says how loud a 16th is.
@@ -395,5 +395,53 @@ fn a_tape_goes_around() {
             assert_eq!(part(&t, 17 * BAR, 21 * BAR), part(c, 12 * BAR, 16 * BAR), "{}", next.name());
             assert!(t.notes.iter().all(|n| n.tick + n.kind.len() <= 21 * BAR));
         }
+    }
+}
+
+#[test]
+fn a_free_mix_suggests_the_song_that_sings() {
+    let p = project();
+    let b = board(&p);
+    // Song A sings in the first half of every bar, song B in the second. No peak here.
+    let spot = b.spots.iter().position(|s| s.energy < 2).unwrap();
+    let made = b.make(spot, Move::Mix, [0; 2]);
+    let from = made.span.0;
+    for d in [Difficulty::Medium, Difficulty::Hard, Difficulty::Expert] {
+        let c = made.chart(d);
+        assert_eq!(c.free_fader, [Span { tick: from + BAR, len: 2 * BAR }]);
+        let at = |bar: i32, beat: i32| fader_at(c, from + bar * BAR + beat * 480);
+        let bar = |bar| [0, 1, 2, 3].map(|beat| at(bar, beat));
+        let turns = [FaderPos::Left, FaderPos::Left, FaderPos::Right, FaderPos::Right];
+        assert_eq!((bar(1), bar(2), at(3, 0)), (turns, turns, FaderPos::Center), "{}", d.name());
+        assert!(c.notes.iter().all(|n| !c.free_at(n.tick)));
+    }
+    let easy = made.chart(Difficulty::Easy);
+    assert!(easy.free_fader.is_empty() && easy.fader.iter().all(|f| f.pos == FaderPos::Center));
+    assert_eq!(easy.notes.len(), 4, "a note for every bar");
+    // Both songs run through the whole zone.
+    for lane in [Route::Green, Route::Blue] {
+        assert!((16..48).all(|k| made.puts.iter().any(|p| p.lane == lane && (p.at..p.at + p.len).contains(&k))));
+    }
+    // It goes away again with the next move.
+    let mut p = p.clone();
+    made.place(&mut p);
+    assert_eq!(b.placed(spot, &p.charts[&Difficulty::Hard].chart, Difficulty::Hard, None), Some(Move::Mix));
+    b.make(spot, Move::Ride, [0; 2]).place(&mut p);
+    assert!(p.charts[&Difficulty::Hard].chart.free_fader.is_empty());
+}
+
+#[test]
+fn a_free_mix_without_voices_takes_turns_anyway() {
+    let p = project();
+    let mut ear = ear();
+    for song in &mut ear.0 {
+        song[2] = stem(0, 1024, |_| 0.0);
+    }
+    let b = Board::new(&p, Arc::new(ear), 0).unwrap();
+    for spot in 0..b.spots.len() {
+        let made = b.make(spot, Move::Mix, [0; 2]);
+        let c = made.chart(Difficulty::Hard);
+        let hints = c.fader.iter().filter(|f| c.free_at(f.tick)).count();
+        assert!((5..=9).contains(&hints), "{hints} in section {spot}");
     }
 }

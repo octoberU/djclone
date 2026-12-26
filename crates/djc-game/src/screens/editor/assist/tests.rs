@@ -140,7 +140,7 @@ fn it_opens_with_a_key_and_plays_a_first_idea() {
     r.press_key('a');
     (0..4).for_each(|_| r.frame());
     let a = r.a();
-    assert_eq!((a.count.len(), a.choices.len(), a.page().len()), (4, 15, 8));
+    assert_eq!((a.count.len(), a.choices.len(), a.page().len()), (4, 16, 8));
     assert_eq!(r.section(), (0, Some(a.choices[0])));
     assert_eq!(r.ed.transport.around(), Some((r.seconds(0), r.seconds(SECTION))));
     assert!(r.ed.transport.playing());
@@ -216,7 +216,7 @@ fn it_works_without_the_mouse() {
     assert_eq!(r.section(), (0, None));
     // The rest of the moves.
     r.press_key('m');
-    assert_eq!(r.a().page().len(), 7);
+    assert_eq!(r.a().page().len(), 8);
     let late = r.a().page()[5];
     r.press_key('6');
     r.press_key('6');

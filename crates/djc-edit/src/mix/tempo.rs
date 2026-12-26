@@ -128,6 +128,7 @@ fn scale_chart(chart: &mut Chart, k: f64) {
         .euphoria
         .iter_mut()
         .chain(chart.effects.iter_mut().map(|e| &mut e.span))
+        .chain(&mut chart.free_fader)
         .for_each(|s| [&mut s.tick, &mut s.len].into_iter().for_each(scale));
 }
 

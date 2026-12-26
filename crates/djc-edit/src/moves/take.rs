@@ -24,6 +24,9 @@ pub enum Act {
     Scratch(i32, ScratchDir),
     Fade(FaderPos),
     Spike(FaderPos),
+    /// The crossfader is free, and where it might go meanwhile.
+    Mixing,
+    Hint(FaderPos),
     Effect(Effect),
 }
 
@@ -166,6 +169,49 @@ impl<'a> Take<'a> {
         self.puts.push(Put { voice, lane: Route::Red, at, len: 3, from: from * STEP, gain: 1.1, sample: true });
         self.add(Act::Freestyle, at, R, len, 0, 3);
     }
+    /// Both songs at once, for the player to choose from. The hints follow the one that sings.
+    pub fn mix(&mut self, at: i32, len: i32) {
+        self.play(G, at, len);
+        self.play(B, at, len);
+        self.open(at, 1, None);
+        self.add(Act::Mixing, at, G, len, 1, 3);
+        let mut before = None;
+        for (at, lane) in self.singers(at, len) {
+            if before != Some(lane) {
+                self.add(Act::Hint(lane.map_or(FaderPos::Center, side)), at, G, 0, 1, 3);
+            }
+            before = Some(lane);
+        }
+    }
+
+    /// Which song should be heard alone, for every beat. Both if they sing together.
+    fn singers(&self, at: i32, len: i32) -> Vec<(i32, Option<Lane>)> {
+        let voice =
+            |lane: Lane, k: i32| (k..k + 4).map(|k| self.loud(self.voice(lane, Part::Vocals), k)).sum::<f32>() / 4.0;
+        let beats = || (at..at + len).step_by(4);
+        let found: Vec<_> = beats()
+            .map(|k| {
+                let (a, b) = (voice(G, k), voice(B, k));
+                let alone = a.max(b) > 0.15 && a.min(b) < a.max(b) * 0.5;
+                (k, alone.then_some(if a > b { G } else { B }))
+            })
+            .collect();
+        let turns = found.windows(2).filter(|w| w[0].1 != w[1].1).count();
+        let mut out = if turns >= 2 {
+            found
+        } else {
+            // Nobody takes turns here, so they do it by themselves: every two beats, and faster to the end.
+            let turn = |i: i32| if i < len / 8 { i / 2 % 2 } else { i % 2 };
+            beats().enumerate().map(|(i, k)| (k, Some([G, B][turn(i as i32) as usize]))).collect()
+        };
+        if self.e == 2 {
+            let last = at + len - 4;
+            out.retain(|b| b.0 < last);
+            out.extend([(last, Some(G)), (last + 2, Some(B))]);
+        }
+        out
+    }
+
     /// The same for a long one, which is held.
     pub fn held_sample(&mut self, at: i32, len: i32, which: usize) {
         if let Some((voice, from)) = self.board.long(which) {
@@ -350,6 +396,7 @@ fn tidy(all: &[Todo], fades: Vec<(i32, FaderPos)>) -> Vec<Todo> {
         _ => false,
     });
     out.extend(spikes);
+    out.extend(all.iter().filter(|t| matches!(t.act, Act::Mixing | Act::Hint(_))));
     let mut free = 0;
     for z in all.iter().filter(|t| matches!(t.act, Act::Effect(_))) {
         if z.at >= free {
@@ -378,7 +425,11 @@ pub fn chart(todo: &[Todo], start: Tick, end: Tick) -> Chart {
             // The finger needs a moment to come up.
             Act::Hold => NoteKind::Hold { len: len - STEP / 4 },
             Act::Scratch(step, dir) => NoteKind::Scratch { len, step: (step * STEP).min(len), dir },
-            Act::Fade(pos) => {
+            Act::Mixing => {
+                c.free_fader.push(Span { tick, len: len.min(end - tick) });
+                continue;
+            }
+            Act::Fade(pos) | Act::Hint(pos) => {
                 c.fader.push(FaderChange { tick, pos });
                 continue;
             }
@@ -398,6 +449,14 @@ pub fn chart(todo: &[Todo], start: Tick, end: Tick) -> Chart {
     }
     c.notes.sort_by_key(|n| (n.tick, n.lane.index()));
     c.fader.sort_by_key(|f| f.tick);
+    // A hint replaces the crossfade that opens its zone.
+    c.fader.dedup_by(|late, early| {
+        let same = late.tick == early.tick;
+        if same {
+            early.pos = late.pos;
+        }
+        same
+    });
     c.spikes.sort_by_key(|f| f.tick);
     c.effects.sort_by_key(|e| e.span.tick);
     c

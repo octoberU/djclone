@@ -36,7 +36,25 @@ pub fn draw(c: &mut Canvas, cx: &mut Cx, r: Rect, chart: &Chart, (from, to): (Ti
             c.rect(Rect::new(a, y_of(lane) - 8.0, b - a, 16.0), 8.0, Paint::from(rgb(0xf08a18).fade(0.45)));
         }
     }
-    for s in &chart.spikes {
+    for s in &chart.free_fader {
+        for lane in [Lane::Green, Lane::Blue] {
+            let r = Rect::new(x_of(s.tick), y_of(lane) - 8.0, x_of(s.tick + s.len) - x_of(s.tick), 16.0);
+            let color = palette::vivid(lane);
+            c.rect(r, 7.0, Paint::from(palette::body(lane).scale(0.5)).stroke(1.8, color.fade(0.9)));
+        }
+    }
+    // Where the crossfader should be pushed out in there.
+    let free = |t: Tick| chart.free_at(t);
+    for w in stops.windows(2).filter(|w| free(w[0])) {
+        let lane = match fader_at(chart, w[0]) {
+            FaderPos::Left => Lane::Green,
+            FaderPos::Center => continue,
+            FaderPos::Right => Lane::Blue,
+        };
+        let r = Rect::new(x_of(w[0]) + 2.0, y_of(lane) - 3.0, x_of(w[1]) - x_of(w[0]) - 4.0, 6.0);
+        c.rect(r, 3.0, palette::beam(lane).core.fade(0.8));
+    }
+    for s in chart.spikes.iter().filter(|s| !free(s.tick)) {
         // A gap in the lane that is cut for a moment.
         let cut = if s.pos == FaderPos::Left { Lane::Blue } else { Lane::Green };
         c.rect(Rect::centered(vec2(x_of(s.tick), y_of(cut)), 7.0, 15.0), 2.0, look::ACID.fade(0.9));

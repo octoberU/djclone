@@ -187,6 +187,27 @@ impl Effects {
         }
     }
 
+    /// Glitter that keeps coming off a knob while its lane is heard.
+    pub fn glitter(&mut self, at: Vec2, color: Color) {
+        for _ in 0..2 {
+            let mut d = self.dice;
+            let p = Particle {
+                look: Look::Dot,
+                at: at + vec2(d.range(-52.0, 52.0), d.range(-30.0, 6.0)),
+                velocity: vec2(d.range(-70.0, 70.0), d.range(-230.0, -40.0)),
+                drag: 3.0,
+                size: d.range(1.8, 4.2),
+                angle: 0.0,
+                spin: 0.0,
+                age: 0.0,
+                life: d.range(0.25, 0.6),
+                color: color.mix(Color::WHITE, d.range(0.2, 0.8)),
+            };
+            self.dice = d;
+            self.add(p);
+        }
+    }
+
     /// The arrows and colored haze of a scratch. `side` is the direction they fly.
     pub fn spray(&mut self, at: Vec2, side: f32, color: Color) {
         for i in 0..5 {

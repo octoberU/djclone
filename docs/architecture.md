@@ -44,7 +44,7 @@ The input thread timestamps every change (1000 Hz polling for XInput and keyboar
 
 - **Freestyles:** `NoteKind::Freestyle` on red pays `Rules::freestyle_points` for every tap, as in footage of the original. It is no note to `Stats`, phrases and the streak, so it can be left out. `djc-audio/src/pad.rs` keeps the lane silent inside and plays it from the start of the zone with every tap, so the sample needs no file of its own. The bot's taps are sent ahead (`djc-game/src/pads.rs`) to land on the beat.
 
-Not implemented: the bonus the original pays at the end of a freestyle zone.
+- **Free crossfader:** in `Chart::free_fader` the player mixes green and blue as they like. The crossfades and spikes inside are not judged (`CompiledFade::free`); the highway shows them as stripes and the bot follows them, as in footage of the original. Every cut puts `Rules::free_fade_points` in a pot, at most one per sixteenth, and the pot is paid at the end. How the original counts could not be measured, only that it pays at the end, and about as much. `Session::mix` is the crossfader that is heard, also in euphoria, which does not take it over here.
 
 To add an effect, extend `djc_core::Effect` and `Rack::run` in `djc-audio/src/effect.rs`.
 

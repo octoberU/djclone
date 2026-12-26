@@ -45,7 +45,11 @@ fn middle(r: Row) -> f32 {
 }
 
 fn phrase_bar(p: Phrase, a: f32, b: f32) -> Rect {
-    let r = row(if p == Phrase::Euphoria { Row::Euphoria } else { Row::Effects });
+    let r = row(match p {
+        Phrase::Euphoria => Row::Euphoria,
+        Phrase::Effects => Row::Effects,
+        Phrase::Mixing => Row::Fader,
+    });
     Rect::new(a, r.y + 2.0, b - a, r.h - 4.0)
 }
 
@@ -265,7 +269,9 @@ impl Strip<'_> {
                 for s in p.of(part).iter().filter(|s| s.tick < to && s.tick + s.len > from) {
                     let (a, b) = (self.x(s.tick), self.x(s.tick + s.len));
                     let color = art::phrase_color(p);
-                    c.rect(phrase_bar(p, a, b), 4.0, Paint::from(color.scale(0.45)).stroke(1.5, color));
+                    // The moves of the crossfader can be seen through it.
+                    let fill = if p == Phrase::Mixing { color.fade(0.16) } else { color.scale(0.45) };
+                    c.rect(phrase_bar(p, a, b), 4.0, Paint::from(fill).stroke(1.5, color));
                 }
             }
             for e in part.effects.iter().filter(|e| e.span.tick < to && e.span.tick + e.span.len > from) {

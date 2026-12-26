@@ -296,16 +296,43 @@ fn dark(skin: Skin, lit: f32) -> Paint {
     Paint::vertical(skin.body.scale(0.06).fade(0.92), near.fade(0.92))
 }
 
-/// A wide band to tap in as one likes, from below the knob to its round end.
-pub fn freestyle(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, lit: f32) {
-    const HALF: f32 = 64.0;
-    const ROUND: f32 = HALF * 0.8;
-    sector(c, r, angles, 0.0, HALF, ROUND, &dark(skin, lit).glow(12.0 + 10.0 * lit, skin.light.fade(0.4 + 0.4 * lit)));
+/// A wide band to play in as one likes, from below the knob to its round end.
+fn band(c: &mut Canvas, r: f32, angles: (f32, f32), (half, round): (f32, f32), skin: Skin, lit: f32) {
+    sector(c, r, angles, 0.0, half, round, &dark(skin, lit).glow(12.0 + 10.0 * lit, skin.light.fade(0.4 + 0.4 * lit)));
     // The edges are bright lines.
     let line = skin.line.mix(rgb(0xffffff), 0.35 + 0.4 * lit);
     let edge = |half: f32| Paint::from(rgba(0, 0.0)).stroke(half, if half > 5.0 { skin.rim } else { line });
-    sector(c, r, angles, mm(2.0), HALF, ROUND, &edge(8.0));
-    sector(c, r, angles, mm(2.0), HALF - 2.0, ROUND - 2.0, &edge(3.6));
+    sector(c, r, angles, mm(2.0), half, round, &edge(8.0));
+    sector(c, r, angles, mm(2.0), half - 2.0, round - 2.0, &edge(3.6));
+}
+
+/// Where every tap plays a sample.
+pub fn freestyle(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, lit: f32) {
+    band(c, r, angles, (64.0, 51.0), skin, lit);
+}
+
+/// Where the crossfader is free: one of two bands, as wide as the slot of its knob.
+pub fn mixing(c: &mut Canvas, lane: Lane, angles: (f32, f32), skin: Skin, lit: f32) {
+    let (r, half) = slot(lane);
+    band(c, r, angles, (half, 40.0), skin, lit);
+}
+
+/// Middle of everywhere a lane can be, and half the width of a band around that.
+pub fn slot(lane: Lane) -> (f32, f32) {
+    let throw = track::throw(lane);
+    (track::radius(lane, FaderPos::Center) + throw / 2.0 / UNIT, throw.abs() / 2.0 + 58.0)
+}
+
+/// A faint stripe where the crossfader should be pushed out.
+pub fn stripe(c: &mut Canvas, lane: Lane, angles: (f32, f32), skin: Skin) {
+    let r = track::radius(lane, FaderPos::Center) + track::throw(lane) / UNIT;
+    // A gap to the next one.
+    let angles = (angles.0 + turn(5.0), angles.1 - turn(5.0));
+    if angles.1 > angles.0 {
+        let paint =
+            Paint::from(skin.line.fade(0.30)).stroke(2.0, skin.line.fade(0.42)).glow(7.0, skin.light.fade(0.22));
+        sector(c, r, angles, mm(1.0), 17.0, 7.0, &paint);
+    }
 }
 
 /// The slot a crossfader knob slides in, or the round seat of the red knob.

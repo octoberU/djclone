@@ -301,6 +301,9 @@ impl Editor {
                     highway.outline(c, n.lane, tempo.seconds(n.tick), tempo.seconds(n.tick + n.kind.len()), now, color);
                 }
                 flicks(chart, &part.spikes, tempo).iter().for_each(|s| highway.flick(c, s, now, Some(color)));
+                for s in &part.free_fader {
+                    highway.outline_mixing(c, tempo.seconds(s.tick), tempo.seconds(s.tick + s.len), now, color);
+                }
             };
             outline(c, &self.compose.wrong, theme::RED);
             outline(c, &notes::part(chart, &self.compose.selection), look::ACID);
@@ -344,7 +347,7 @@ impl Editor {
                     highway.flick(c, &s, now, None);
                 });
             }
-            for phrase in notes::Phrase::ALL {
+            for phrase in [notes::Phrase::Euphoria, notes::Phrase::Effects] {
                 let color = if refused { theme::RED } else { super::art::phrase_color(phrase) };
                 c.scope(|c| {
                     // Faint, to keep the notes inside visible.
@@ -358,6 +361,9 @@ impl Editor {
             }
             if refused {
                 outline(c, &part, theme::RED);
+            } else {
+                let mixing = Chart { free_fader: part.free_fader.clone(), ..Default::default() };
+                outline(c, &mixing, super::art::phrase_color(notes::Phrase::Mixing));
             }
             if let (Ok(Some(edit)), Some(first)) = (&p.change, part.fader.first()) {
                 draw_fade(c, &edit.chart, first.tick, part.fader.get(1).map(|f| f.tick), tempo, highway, now);

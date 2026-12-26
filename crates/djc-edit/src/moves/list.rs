@@ -22,12 +22,13 @@ pub enum Move {
     Stop,
     Shout,
     Free,
+    Mix,
 }
 
 use Move::*;
 
 impl Move {
-    pub const ALL: [Move; 15] = [
+    pub const ALL: [Move; 16] = [
         SwapScratch,
         SamplesAndFader,
         CutAndScratch,
@@ -43,6 +44,7 @@ impl Move {
         Stop,
         Shout,
         Free,
+        Mix,
     ];
 
     pub fn name(self) -> &'static str {
@@ -62,6 +64,7 @@ impl Move {
             Stop => "Stop and scratch",
             Shout => "Shout in the gap",
             Free => "Freestyle",
+            Mix => "Free mix",
         }
     }
 
@@ -83,6 +86,7 @@ impl Move {
             Stop => 1.0,
             Shout => 0.7,
             Free => 1.2,
+            Mix => 0.9,
         }
     }
 
@@ -103,6 +107,7 @@ impl Move {
             Stop => stop(t),
             Shout => shout(t),
             Free => freestyle(t),
+            Mix => free_mix(t),
         }
     }
 }
@@ -385,6 +390,19 @@ fn freestyle(t: &mut Take) {
     t.go(32, B, 1, None);
     t.play_part(B, Other, 32, 16);
     t.free(32, 16, 0);
+    t.open(48, 1, Some(0));
+    land(t);
+}
+
+fn free_mix(t: &mut Take) {
+    t.beat(0, 64);
+    t.go(0, G, 1, Some(0));
+    t.play(G, 0, 16);
+    t.mix(16, 32);
+    // Easy leaves the crossfader alone.
+    for k in [16, 32] {
+        t.add(Act::Tap, k, G, 0, 0, 0);
+    }
     t.open(48, 1, Some(0));
     land(t);
 }

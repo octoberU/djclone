@@ -24,27 +24,32 @@ pub enum Item {
 pub enum Phrase {
     Euphoria,
     Effects,
+    /// Where the crossfader is free.
+    Mixing,
 }
 
 impl Phrase {
-    pub const ALL: [Phrase; 2] = [Phrase::Euphoria, Phrase::Effects];
+    pub const ALL: [Phrase; 3] = [Phrase::Euphoria, Phrase::Effects, Phrase::Mixing];
 
     pub fn of(self, chart: &Chart) -> Vec<Span> {
         match self {
             Phrase::Euphoria => chart.euphoria.clone(),
             Phrase::Effects => chart.effects.iter().map(|e| e.span).collect(),
+            Phrase::Mixing => chart.free_fader.clone(),
         }
     }
     fn of_mut(self, chart: &mut Chart) -> Vec<&mut Span> {
         match self {
             Phrase::Euphoria => chart.euphoria.iter_mut().collect(),
             Phrase::Effects => chart.effects.iter_mut().map(|e| &mut e.span).collect(),
+            Phrase::Mixing => chart.free_fader.iter_mut().collect(),
         }
     }
     fn retain(self, chart: &mut Chart, keep: impl Fn(&Span) -> bool) {
         match self {
             Phrase::Euphoria => chart.euphoria.retain(keep),
             Phrase::Effects => chart.effects.retain(|e| keep(&e.span)),
+            Phrase::Mixing => chart.free_fader.retain(keep),
         }
     }
 }
@@ -58,6 +63,8 @@ pub enum Mistake {
     Overlap,
     /// Only red taps can be played during a scratch.
     Busy,
+    /// Only red can be played where the crossfader is free.
+    Mixed,
     /// The crossfader mutes the lane.
     Silent,
     PhraseOverlap,
@@ -75,6 +82,7 @@ impl Mistake {
             Mistake::NoSample => "Freestyle is for red",
             Mistake::Overlap => "Overlaps a note in this lane",
             Mistake::Busy => "Only red taps go with a scratch",
+            Mistake::Mixed => "Only red goes with a free crossfader",
             Mistake::Silent => "The crossfader silences this lane",
             Mistake::PhraseOverlap => "Overlaps another phrase",
             Mistake::There => "The crossfader is already there",
@@ -147,6 +155,12 @@ fn silent(chart: &Chart, n: &Note) -> bool {
     !fader_at(chart, n.tick).lane_audible(n.lane) || during.into_iter().any(|f| !f.pos.lane_audible(n.lane))
 }
 
+/// The zone with a free crossfader that a green or blue note is in.
+fn mixed(chart: &Chart, n: &Note) -> Option<Item> {
+    let zone = chart.free_fader.iter().find(|s| n.lane != Lane::Red && s.tick < end(n) && n.tick < s.tick + s.len);
+    zone.map(|s| Item::Phrase(Phrase::Mixing, s.tick))
+}
+
 /// All broken rules in a chart. The notes have to be sorted.
 pub fn mistakes(chart: &Chart) -> Vec<Broken> {
     let mut found = vec![];
@@ -155,7 +169,9 @@ pub fn mistakes(chart: &Chart) -> Vec<Broken> {
     for n in &chart.notes {
         let me = item(n);
         found.extend(alone(n).map(|mistake| Broken { item: me, with: None, mistake }));
-        if silent(chart, n) {
+        if let Some(zone) = mixed(chart, n) {
+            found.push(Broken { item: me, with: Some(zone), mistake: Mistake::Mixed });
+        } else if silent(chart, n) {
             found.push(Broken { item: me, with: None, mistake: Mistake::Silent });
         }
         found.extend(
@@ -174,6 +190,7 @@ pub fn mistakes(chart: &Chart) -> Vec<Broken> {
 pub fn fits(chart: &Chart, note: &Note) -> Result<(), Mistake> {
     let wrong = alone(note)
         .or_else(|| chart.notes.iter().find_map(|n| clash(n, note)))
+        .or_else(|| mixed(chart, note).map(|_| Mistake::Mixed))
         .or_else(|| silent(chart, note).then_some(Mistake::Silent));
     wrong.map_or(Ok(()), Err)
 }
@@ -251,6 +268,7 @@ pub fn part(chart: &Chart, items: &[Item]) -> Chart {
         spikes: chart.spikes.iter().filter(|s| chosen.contains(&Item::Spike(s.tick))).copied().collect(),
         euphoria: chart.euphoria.clone(),
         effects: chart.effects.clone(),
+        free_fader: chart.free_fader.clone(),
         ..Default::default()
     };
     for p in Phrase::ALL {
@@ -549,6 +567,15 @@ pub fn mark_effect(chart: &Chart, zone: EffectZone) -> Result<Edit, Refused> {
     mark(chart, Phrase::Effects, zone.span, |c| c.effects.push(zone))
 }
 
+/// Frees the crossfader. Its moves inside become suggestions.
+pub fn mark_mixing(chart: &Chart, span: Span) -> Result<Edit, Refused> {
+    let tried = Chart { free_fader: vec![span], ..Default::default() };
+    if chart.notes.iter().any(|n| mixed(&tried, n).is_some()) {
+        return Err(Refused { why: Mistake::Mixed, tried });
+    }
+    mark(chart, Phrase::Mixing, span, |c| c.free_fader.push(span))
+}
+
 /// Changes effect or lane of the effect zones among the items.
 pub fn retune(chart: &Chart, items: &[Item], effect: Option<Effect>, lane: Option<Option<Lane>>) -> Chart {
     let mut next = chart.clone();
@@ -641,6 +668,10 @@ pub fn paste(chart: &Chart, clip: &Clip, at: Tick) -> (Edit, Option<(usize, Mist
     }
     for &e in &clip.part.effects {
         let marked = mark_effect(&next, EffectZone { span: later(e.span), ..e });
+        take(&mut next, marked);
+    }
+    for &s in &clip.part.free_fader {
+        let marked = mark_mixing(&next, later(s));
         take(&mut next, marked);
     }
     let notes: Vec<Note> = clip.part.notes.iter().map(|n| Note { tick: n.tick + at, ..*n }).collect();
@@ -945,6 +976,30 @@ mod tests {
         // A crossfade in the same place replaces the spike.
         assert_eq!(flicks(&fade(&e.chart, 720, None, Left).chart), [(1200, Left)]);
         e.chart.check().unwrap();
+    }
+
+    #[test]
+    fn a_free_crossfader_is_edited_like_other_phrases() {
+        let span = |tick, len| Span { tick, len };
+        let c = Chart { notes: vec![tap(0, Green), tap(960, Red), tap(3840, Blue)], ..Default::default() };
+        let why = |r: Result<Edit, Refused>| r.err().map(|r| r.why);
+        assert_eq!(why(mark_mixing(&c, span(0, 960))), Some(Mistake::Mixed), "over a green note");
+        assert_eq!(why(mark_mixing(&c, span(-480, 960))), Some(Mistake::Mixed));
+        let e = mark_mixing(&c, span(480, 1920)).unwrap();
+        let zone = Item::Phrase(Phrase::Mixing, 480);
+        assert_eq!((e.items.clone(), &e.chart.free_fader[..]), (vec![zone], &[span(480, 1920)][..]));
+        assert_eq!(why(mark_mixing(&e.chart, span(960, 480))), Some(Mistake::PhraseOverlap));
+        assert_eq!(why(place(&e.chart, tap(960, Blue))), Some(Mistake::Mixed));
+        assert!(place(&e.chart, tap(1440, Red)).is_ok());
+        // Moved and resized, but not over the blue note.
+        assert_eq!(shift(&e.chart, &[zone], 480, 0).unwrap().chart.free_fader, [span(960, 1920)]);
+        assert_eq!(why(shift(&e.chart, &[zone], 1920, 0)), Some(Mistake::Mixed));
+        assert_eq!(why(resize(&e.chart, zone, false, 3900)), Some(Mistake::Mixed));
+        assert_eq!(resize(&e.chart, zone, false, 1440).unwrap().chart.free_fader, [span(480, 960)]);
+        let (clip, _) = copy(&e.chart, &[zone]).unwrap();
+        let (pasted, refused) = paste(&e.chart, &clip, 4800);
+        assert_eq!((pasted.chart.free_fader.len(), refused), (2, None));
+        assert!(remove(&e.chart, &[zone]).free_fader.is_empty());
     }
 
     #[test]

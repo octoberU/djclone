@@ -174,6 +174,9 @@ pub struct Chart {
     /// Quick crossfades: over to `pos` and straight back to where `fader` has it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spikes: Vec<FaderChange>,
+    /// Zones where the player mixes the two songs freely. Moves of the crossfader inside are only a suggestion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub free_fader: Vec<Span>,
     /// Phrases. Hitting everything inside one earns a bar of euphoria.
     #[serde(default)]
     pub euphoria: Vec<Span>,
@@ -183,7 +186,15 @@ pub struct Chart {
 
 impl Default for Chart {
     fn default() -> Self {
-        Self { version: CHART_VERSION, notes: vec![], fader: vec![], spikes: vec![], euphoria: vec![], effects: vec![] }
+        Self {
+            version: CHART_VERSION,
+            notes: vec![],
+            fader: vec![],
+            spikes: vec![],
+            free_fader: vec![],
+            euphoria: vec![],
+            effects: vec![],
+        }
     }
 }
 
@@ -198,6 +209,7 @@ impl Chart {
         let fader = std::mem::take(&mut self.fader);
         self.spikes.retain(|s| at(&fader, s.tick) != s.pos);
         self.fader = fader;
+        self.free_fader.sort_by_key(|s| s.tick);
         self.euphoria.sort_by_key(|s| s.tick);
         self.effects.sort_by_key(|e| e.span.tick);
     }
@@ -217,7 +229,7 @@ impl Chart {
         let too_late = |tick: Tick, len: Tick| tick > MAX_TICK || len > MAX_TICK || tick.saturating_add(len) > MAX_TICK;
         if self.notes.iter().any(|n| too_late(n.tick, n.kind.len()))
             || self.fader.iter().chain(&self.spikes).any(|f| f.tick > MAX_TICK)
-            || self.euphoria.iter().chain(self.effects.iter().map(|e| &e.span)).any(|s| too_late(s.tick, s.len))
+            || self.spans().any(|s| too_late(s.tick, s.len))
         {
             return Err(format!("chart runs past tick {MAX_TICK}"));
         }
@@ -258,7 +270,7 @@ impl Chart {
             return Err(format!("the crossfader has two moves at tick {}", s.tick));
         }
         let effects = self.effects.iter().map(|e| e.span).collect();
-        for (name, spans) in [("euphoria", &self.euphoria), ("effects", &effects)] {
+        for (name, spans) in [("euphoria", &self.euphoria), ("effects", &effects), ("free fader", &self.free_fader)] {
             if spans.iter().any(|s| s.len <= 0 || s.tick < 0)
                 || spans.windows(2).any(|w| w[1].tick < w[0].tick + w[0].len)
             {
@@ -268,12 +280,23 @@ impl Chart {
         Ok(())
     }
 
+    fn spans(&self) -> impl Iterator<Item = &Span> {
+        self.euphoria.iter().chain(self.effects.iter().map(|e| &e.span)).chain(&self.free_fader)
+    }
+
+    /// Whether the player mixes freely at a tick.
+    pub fn free_at(&self, tick: Tick) -> bool {
+        self.free_fader.iter().any(|s| (s.tick..s.tick + s.len).contains(&tick))
+    }
+
     pub fn compile(&self, tempo: &TempoMap) -> Result<Compiled, String> {
         tempo.validate()?;
         self.check()?;
         let sec = |t: Tick| tempo.seconds(t);
         let spans = |v: &[Span]| v.iter().map(|s| (sec(s.tick), sec(s.tick + s.len))).collect::<Vec<_>>();
         let phrase_of = |t: Tick| self.euphoria.iter().position(|s| (s.tick..s.tick + s.len).contains(&t));
+        // Nothing in a freestyle can go wrong.
+        let move_in = |t: Tick| (self.free_at(t), phrase_of(t).filter(|_| !self.free_at(t)));
         let notes = self
             .notes
             .iter()
@@ -298,7 +321,6 @@ impl Chart {
                     kind: n.kind,
                     beats: n.kind.len() as f64 / PPQ as f64,
                     steps,
-                    // Nothing in a freestyle can go wrong.
                     phrase: phrase_of(n.tick).filter(|_| !n.kind.is_free()),
                 }
             })
@@ -306,14 +328,18 @@ impl Chart {
         let fader: Vec<_> = self
             .fader
             .iter()
-            .map(|f| CompiledFade { time: sec(f.tick), pos: f.pos, phrase: phrase_of(f.tick) })
+            .map(|f| {
+                let (free, phrase) = move_in(f.tick);
+                CompiledFade { time: sec(f.tick), pos: f.pos, free, phrase }
+            })
             .collect();
         let mut spikes: Vec<_> = self
             .spikes
             .iter()
             .map(|s| {
                 let (time, from) = (sec(s.tick), at(&self.fader, s.tick));
-                CompiledSpike { time, until: time + SPIKE, from, pos: s.pos, phrase: phrase_of(s.tick) }
+                let (free, phrase) = move_in(s.tick);
+                CompiledSpike { time, until: time + SPIKE, from, pos: s.pos, free, phrase }
             })
             .filter(|s| s.from != s.pos)
             .collect();
@@ -324,7 +350,9 @@ impl Chart {
             let next = next.min(spikes.get(i + 1).map_or(f64::INFINITY, |s: &CompiledSpike| s.time));
             spikes[i].until = spikes[i].until.min(time + (next - time) * 0.5);
         }
-        let end = notes.iter().map(|n: &CompiledNote| n.end).fold(0.0, f64::max);
+        let free_fader = spans(&self.free_fader);
+        let ends = notes.iter().map(|n: &CompiledNote| n.end).chain(free_fader.iter().map(|z| z.1));
+        let end = ends.fold(0.0, f64::max);
         // Shown from its first note to the end of its last, not as wide as it was drawn.
         let mut euphoria = spans(&self.euphoria);
         for (i, span) in euphoria.iter_mut().enumerate() {
@@ -343,7 +371,7 @@ impl Chart {
                 effect: e.effect,
             })
             .collect();
-        Ok(Compiled { notes, fader, spikes, euphoria, effects, end, tempo: tempo.clone() })
+        Ok(Compiled { notes, fader, spikes, free_fader, euphoria, effects, end, tempo: tempo.clone() })
     }
 }
 
@@ -377,6 +405,8 @@ pub struct CompiledNote {
 pub struct CompiledFade {
     pub time: f64,
     pub pos: FaderPos,
+    /// Only suggested, as the player mixes freely here.
+    pub free: bool,
     pub phrase: Option<usize>,
 }
 
@@ -388,6 +418,7 @@ pub struct CompiledSpike {
     /// Where the crossfader comes from and returns to.
     pub from: FaderPos,
     pub pos: FaderPos,
+    pub free: bool,
     pub phrase: Option<usize>,
 }
 
@@ -396,6 +427,7 @@ pub struct Compiled {
     pub notes: Vec<CompiledNote>,
     pub fader: Vec<CompiledFade>,
     pub spikes: Vec<CompiledSpike>,
+    pub free_fader: Vec<(f64, f64)>,
     /// Start of the first note and end of the last note of each phrase.
     pub euphoria: Vec<(f64, f64)>,
     pub effects: Vec<CompiledEffect>,
@@ -414,6 +446,12 @@ impl Compiled {
     pub fn mix_at(&self, t: f64) -> FaderPos {
         let i = self.spikes.partition_point(|s| s.time <= t);
         self.spikes[..i].last().filter(|s| t < s.until).map_or_else(|| self.fader_at(t), |s| s.pos)
+    }
+
+    /// Index of the zone where the player mixes freely.
+    pub fn free_at(&self, t: f64) -> Option<usize> {
+        let i = self.free_fader.partition_point(|z| z.0 <= t).checked_sub(1)?;
+        (t < self.free_fader[i].1).then_some(i)
     }
 
     /// Index of the effect zone.

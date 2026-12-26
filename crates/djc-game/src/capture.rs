@@ -48,6 +48,7 @@ fn sampler() -> Chart {
     notes.extend(
         (36..260)
             .filter(|b| ![43, 46, 56, 59].contains(b) && !(50..56).contains(b))
+            .filter(|b| !(88..96).contains(b) || b % 3 == 2)
             .map(|b| n(b as f64, [Green, Blue, Red][b % 3], NoteKind::Tap)),
     );
     notes.extend([
@@ -57,16 +58,21 @@ fn sampler() -> Chart {
     ]);
     let f = |beat: f64, pos| FaderChange { tick: at(beat), pos };
     use FaderPos::{Center, Left, Right};
-    let fader = vec![f(28.0, Right), f(30.0, Center), f(30.5, Left), f(34.0, Center), f(42.0, Left), f(48.0, Center)];
+    let mut fader =
+        vec![f(28.0, Right), f(30.0, Center), f(30.5, Left), f(34.0, Center), f(42.0, Left), f(48.0, Center)];
+    // Suggestions where the crossfader is free.
+    fader.extend([f(88.5, Left), f(90.0, Center), f(91.0, Right), f(92.0, Left), f(93.0, Center)]);
     let spikes = [37.0, 37.5].map(|b| f(b, Left)).into_iter();
     let spikes = spikes.chain([38.5, 38.75, 39.0, 39.25].map(|b| f(b, Right)));
-    let spikes = spikes.chain([f(44.0, Center), f(44.5, Center), f(46.0, Right)]).collect();
+    let spikes = spikes.chain([f(44.0, Center), f(44.5, Center), f(46.0, Right)]);
+    let spikes = spikes.chain([94.0, 94.5, 95.0].map(|b| f(b, Right))).collect();
     let zone = |beat: f64, lane, effect| EffectZone { span: Span { tick: at(beat), len: at(8.0) }, lane, effect };
     let effects = vec![zone(64.0, None, Effect::BeatRoll), zone(76.0, Some(Blue), Effect::Delay)];
     let mut chart = Chart {
         notes,
         fader,
         spikes,
+        free_fader: vec![Span { tick: at(88.0), len: at(8.0) }],
         euphoria: vec![Span { tick: 24 * PPQ, len: at(3.5) }],
         effects,
         ..Default::default()
@@ -852,12 +858,12 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
         let key = |t, c| (t, Key::Char(c), Mods::NONE);
         app.show(Box::new(Scripted {
             editor,
-            path: vec![(0.0, 960.0, 700.0), (2.0, 1670.0, 380.0), (9.4, 1670.0, 720.0), (99.0, 1670.0, 720.0)],
-            clicks: vec![17.0],
-            keys: vec![key(0.6, 'a'), key(20.5, 'p')],
+            path: vec![(0.0, 960.0, 700.0), (2.0, 1670.0, 205.0), (99.0, 1670.0, 205.0)],
+            clicks: vec![15.5],
+            keys: vec![key(0.6, 'a'), key(18.5, 'p')],
             t: 0.0,
         }));
-        film(out, "film-assist", &mut renderer, &mut app, &mut canvas, 32.0, |_, _| vec![])?;
+        film(out, "film-assist", &mut renderer, &mut app, &mut canvas, 28.0, |_, _| vec![])?;
         app.cx.offline = true;
     }
     // From the title through the menus into a song.

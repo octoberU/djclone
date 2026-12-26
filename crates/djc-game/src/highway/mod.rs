@@ -16,6 +16,7 @@ use djc_ui::{Beam, Canvas, Color, Fonts, Paint, ShapeKind, Vec2, rgb, vec2};
 use draw::{ALONG, along};
 use effects::{Dice, Effects};
 use notes::Skin;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use track::{LANES, Track};
 
@@ -96,6 +97,9 @@ pub struct Highway {
     tone: [Tone; 3],
     /// Seconds until a scratch emits more arrows.
     spray: f32,
+    glitter: f32,
+    /// Where the knobs of green and blue were lately, where the crossfader is free. By song time.
+    trail: VecDeque<(f64, [f32; 2])>,
     /// How far everything is bathed in euphoria, 0 to 1, and how far in a rewind.
     euphoria: f32,
     rewind: f32,
@@ -143,6 +147,8 @@ impl Highway {
             press: [Spring::new(0.0, 14.0, 0.7); 3],
             tone: [Tone::of(LaneState::Waiting); 3],
             spray: 0.0,
+            glitter: 0.0,
+            trail: VecDeque::new(),
             euphoria: 0.0,
             rewind: 0.0,
             spinning_back: false,
@@ -195,8 +201,7 @@ impl Highway {
         for lane in LANES {
             let i = lane.index();
             self.tone[i] = Tone::of(session.lane_state(lane));
-            self.slide[i]
-                .snap((track::radius(lane, self.fader(session)) - track::radius(lane, FaderPos::Center)) * UNIT);
+            self.slide[i].snap((track::radius(lane, session.mix()) - track::radius(lane, FaderPos::Center)) * UNIT);
             self.press[i].snap(session.held(lane) as u8 as f32);
         }
     }
@@ -231,7 +236,11 @@ impl Highway {
         let (r, angle) = camera::unproject(at).filter(|p| (camera::NEAR - 0.03..FAR).contains(&p.1))?;
         let time = now + ((angle - PLAY_ANGLE) / (TURN_RATE * self.speed)) as f64;
         let pos = self.chart.fader_at(time);
-        let away = |l: Lane| (track::radius(l, pos) - r).abs();
+        // Where the crossfader is free, a lane can be anywhere in its slot.
+        let away = |l: Lane| match self.chart.free_at(time) {
+            Some(_) if l != Lane::Red => (notes::slot(l).0 - r).abs() - track::throw(l).abs() / 2.0 / UNIT,
+            _ => (track::radius(l, pos) - r).abs(),
+        };
         let lane = LANES.into_iter().min_by(|&a, &b| away(a).total_cmp(&away(b))).filter(|&l| away(l) < 0.066);
         Some((time, lane))
     }
@@ -266,6 +275,17 @@ impl Highway {
                 24.0,
                 &Paint::from(color.fade(0.12)).stroke(4.0, color).glow(8.0, color.fade(0.4)),
             )
+        });
+    }
+
+    /// Outlines a zone where the crossfader is free.
+    pub fn outline_mixing(&self, c: &mut Canvas, from: f64, to: f64, now: f64, color: Color) {
+        let angles = (self.angle(from, now) - 0.004, self.angle(to, now) + 0.004);
+        let paint = Paint::from(color.fade(0.12)).stroke(4.0, color).glow(8.0, color.fade(0.4));
+        self.facing(c, |c| {
+            for (r, half) in [Lane::Green, Lane::Blue].map(notes::slot) {
+                draw::sector(c, r, angles, 0.0, half + 4.0, 44.0, &paint);
+            }
         });
     }
 
@@ -319,6 +339,25 @@ impl Highway {
                 self.fx.tap(self.receptor(lane), self.knob_radius(lane), color(index));
                 self.tone[lane.index()].pulse = 0.0;
             }
+            Event::FreeFade { pos, .. } => {
+                for lane in [Lane::Green, Lane::Blue].into_iter().filter(|&l| pos.lane_audible(l)) {
+                    let color = if burning { palette::SPARK } else { palette::vivid(lane) };
+                    let at = self.receptor(lane);
+                    self.fx.tap(at, self.knob_radius(lane), color);
+                    self.tone[lane.index()].pulse = 0.0;
+                    if track::radius(lane, pos) != track::radius(lane, FaderPos::Center) {
+                        self.fx.slide(at, away(lane), color);
+                    }
+                }
+            }
+            Event::Mixed { points, .. } if points > 0 => {
+                for lane in [Lane::Green, Lane::Blue] {
+                    let (at, color) = (self.receptor(lane), palette::vivid(lane));
+                    self.fx.hit(at, self.knob_radius(lane), color);
+                    self.fx.arcs(at, 5, 300.0, color);
+                    self.tone[lane.index()].pulse = 0.0;
+                }
+            }
             Event::ScratchStep { index, lane, .. } => {
                 let (at, r) = (self.receptor(lane), self.knob_radius(lane));
                 self.fx.stroke(at, r, away(lane), color(index));
@@ -369,11 +408,6 @@ impl Highway {
         LANES.into_iter().filter(|&l| track::radius(l, s.from) != track::radius(l, s.pos)).collect()
     }
 
-    /// Where the crossfader is shown. Euphoria moves it automatically.
-    fn fader(&self, session: &Session) -> FaderPos {
-        if session.euphoria_active() { self.chart.mix_at(session.time()) } else { session.fader() }
-    }
-
     fn knob_radius(&self, lane: Lane) -> f32 {
         track::radius(lane, FaderPos::Center) + self.slide[lane.index()].value / UNIT
     }
@@ -383,7 +417,7 @@ impl Highway {
         self.fx.update(dt);
         for lane in LANES {
             let i = lane.index();
-            let r = track::radius(lane, self.fader(session)) - track::radius(lane, FaderPos::Center);
+            let r = track::radius(lane, session.mix()) - track::radius(lane, FaderPos::Center);
             self.slide[i].target = r * UNIT;
             self.slide[i].tick(dt);
             self.press[i].target = session.held(lane) as u8 as f32;
@@ -399,6 +433,7 @@ impl Highway {
             self.tone[i].update(dt, state, session.mix_lost() && (away || silent));
         }
         self.scratching(dt, session);
+        self.mixing(dt, session);
         let toward = |v: f32, on: bool, up: f32, down: f32| {
             if on { (v + dt / up).min(1.0) } else { (v - dt / down).max(0.0) }
         };
@@ -432,6 +467,29 @@ impl Highway {
                 None => palette::vivid(lane),
             };
             self.fx.spray(self.receptor(lane), away(lane), color);
+        }
+    }
+
+    /// Remembers the way of the crossfader where it is free, and lets the lanes that are heard glitter.
+    fn mixing(&mut self, dt: f32, session: &Session) {
+        let now = session.time();
+        if self.trail.back().is_some_and(|t| now < t.0) {
+            self.trail.clear();
+        }
+        self.trail.retain(|t| t.0 > now - 0.5);
+        if session.free_fader().is_none() {
+            return;
+        }
+        if self.trail.back().is_none_or(|t| now > t.0) {
+            self.trail.push_back((now, [Lane::Green, Lane::Blue].map(|l| self.knob_radius(l))));
+        }
+        self.glitter -= dt;
+        if self.glitter <= 0.0 {
+            self.glitter = 0.05;
+            for lane in [Lane::Green, Lane::Blue].into_iter().filter(|&l| session.lane_audible(l)) {
+                let color = if self.euphoria > 0.5 { palette::SPARK } else { palette::vivid(lane) };
+                self.fx.glitter(self.receptor(lane), color);
+            }
         }
     }
 
@@ -472,9 +530,12 @@ impl Highway {
         self.fire(c);
         self.ticks(c, now);
         self.freestyles(c, session, now);
+        self.free_mixes(c, session, now);
         LANES.iter().for_each(|&l| notes::pocket(c, l));
         // Lanes whose knob is not where the chart wants it.
-        let away = LANES.map(|l| track::radius(l, self.fader(session)) != track::radius(l, self.chart.fader_at(now)));
+        let free = self.chart.free_at(now).is_some();
+        let away =
+            LANES.map(|l| !free && track::radius(l, session.mix()) != track::radius(l, self.chart.fader_at(now)));
         let wrong = |l: Lane| session.mix_lost() && away[l.index()];
         LANES
             .iter()
@@ -659,7 +720,8 @@ impl Highway {
         let list = if joints.is_empty() { std::slice::from_ref(&still) } else { &joints[..] };
         let angle = |v: f32| PLAY_ANGLE + v / ALONG;
         // Nothing of the lane is seen in a freestyle.
-        let hidden: Vec<(f32, f32)> = if lane == Lane::Red { self.free(now).map(|f| f.1).collect() } else { vec![] };
+        let hidden: Vec<(f32, f32)> =
+            if lane == Lane::Red { self.free(now).map(|f| f.1).collect() } else { self.free_faders(now).collect() };
         let draw_lane = |c: &mut Canvas, part: (f32, f32), ends: bool, beam: &Beam, paint: &Paint| {
             let mut from = part.0;
             for &(a, b) in &hidden {
@@ -753,6 +815,55 @@ impl Highway {
                 c.fade(shown);
                 notes::freestyle(c, track::radius(n.lane, FaderPos::Center), angles, skin, lit);
             });
+        }
+    }
+
+    /// The zones in sight where the crossfader is free.
+    fn free_faders(&self, now: f64) -> impl Iterator<Item = (f32, f32)> {
+        let seen = self.chart.free_fader.iter().take_while(move |z| z.0 < now + self.ahead());
+        seen.map(move |z| (self.angle(z.0, now), self.angle(z.1, now))).filter(|z| z.1 > NEAR - 0.03)
+    }
+
+    fn free_mixes(&self, c: &mut Canvas, session: &Session, now: f64) {
+        for (i, angles) in self.free_faders(now).enumerate() {
+            let playing = angles.0 <= PLAY_ANGLE && angles.1 > PLAY_ANGLE && session.free_fader().is_some();
+            let shown = self.trial.map_or(1.0, |t| t.look(((angles.0 - PLAY_ANGLE) / TURN_RATE / self.speed) as f64).1);
+            c.scope(|c| {
+                c.fade(shown);
+                for lane in [Lane::Green, Lane::Blue] {
+                    let skin = Skin::new(lane, false, false).bleach(self.euphoria);
+                    let on = playing && session.lane_audible(lane);
+                    let lit = if on { 0.25 + 0.75 * (-5.0 * self.tone[lane.index()].pulse).exp() } else { 0.0 };
+                    notes::mixing(c, lane, angles, skin, lit);
+                    let hints = self.track.hints.iter().filter(|h| h.lane == lane && h.from < now + self.ahead());
+                    for h in hints {
+                        let at = (self.angle(h.from, now).max(angles.0), self.angle(h.to, now).min(angles.1));
+                        // Behind the knobs is what the player made of it.
+                        notes::stripe(c, lane, (at.0.max(PLAY_ANGLE), at.1), skin);
+                    }
+                }
+                if i == 0 {
+                    self.draw_trail(c, angles, now);
+                }
+            });
+        }
+    }
+
+    /// The way the crossfader took, behind the knobs.
+    fn draw_trail(&self, c: &mut Canvas, zone: (f32, f32), now: f64) {
+        for (k, lane) in [Lane::Green, Lane::Blue].into_iter().enumerate() {
+            let look = palette::beam(lane).mix(palette::EUPHORIA, self.euphoria);
+            let places = self.trail.iter().map(|t| (self.angle(t.0, now), t.1[k]));
+            let places: Vec<Vec2> = places
+                .filter(|p| p.0 > (NEAR - 0.02).max(zone.0) && p.0 < PLAY_ANGLE.min(zone.1))
+                .map(|p| camera::screen(p.1, p.0, 0.002))
+                .collect();
+            for w in places.windows(2) {
+                c.line(w[0], w[1], 13.0, Paint::from(look.band.fade(0.75)).glow(8.0, look.light));
+            }
+            for w in places.windows(2) {
+                c.line(w[0], w[1], 5.0, Paint::from(look.core));
+            }
         }
     }
 

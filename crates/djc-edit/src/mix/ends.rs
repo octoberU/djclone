@@ -70,6 +70,7 @@ fn between(chart: &Chart, from: Tick, to: Tick) -> Chart {
         s.len > 0
     };
     out.euphoria.retain_mut(fit);
+    out.free_fader.retain_mut(fit);
     out.effects.retain_mut(|e| fit(&mut e.span));
     out
 }

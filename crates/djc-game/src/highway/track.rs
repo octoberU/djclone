@@ -28,6 +28,14 @@ pub struct Stretch {
     pub lit: bool,
 }
 
+/// Where the crossfader should go in a zone where it is free: the lane that it pushes out, and for how long.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hint {
+    pub from: f64,
+    pub to: f64,
+    pub lane: Lane,
+}
+
 /// What a lane does in a quick crossfade: it goes `to` another place and back. If that is the same place, it is only
 /// heard for a moment.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,18 +48,48 @@ pub struct Flick {
 pub struct Track {
     lanes: [Vec<Stretch>; 3],
     flicks: [Vec<Flick>; 3],
+    pub hints: Vec<Hint>,
+}
+
+fn hints(chart: &Compiled) -> Vec<Hint> {
+    let mut out: Vec<Hint> = vec![];
+    for &(from, to) in &chart.free_fader {
+        let moves = chart.fader.iter().map(|f| f.time).chain(chart.spikes.iter().flat_map(|s| [s.time, s.until]));
+        let mut cuts: Vec<f64> = moves.filter(|t| (from..to).contains(t)).chain([from, to]).collect();
+        cuts.sort_by(f64::total_cmp);
+        for w in cuts.windows(2).filter(|w| w[1] > w[0]) {
+            let lane = match chart.mix_at((w[0] + w[1]) / 2.0) {
+                FaderPos::Left => Lane::Green,
+                FaderPos::Center => continue,
+                FaderPos::Right => Lane::Blue,
+            };
+            match out.last_mut() {
+                Some(h) if h.to == w[0] && h.lane == lane && w[0] > from => h.to = w[1],
+                _ => out.push(Hint { from: w[0], to: w[1], lane }),
+            }
+        }
+    }
+    out
 }
 
 impl Track {
     pub fn new(chart: &Compiled) -> Self {
+        // Nothing is seen of the lanes where the crossfader is free. They leave as they came to it, and are where they
+        // go on long before its end.
+        let pos_at = |t: f64| match chart.free_at(t).map(|i| chart.free_fader[i]) {
+            Some((from, to)) if t < (from + to) / 2.0 => chart.fader_at(from - 1e-6),
+            Some((_, to)) => chart.fader_at(to),
+            None => chart.fader_at(t),
+        };
         let lanes = LANES.map(|lane| {
-            let mut cuts: Vec<f64> = chart.fader.iter().map(|f| f.time).collect();
+            let mut cuts: Vec<f64> = chart.fader.iter().filter(|f| !f.free).map(|f| f.time).collect();
+            cuts.extend(chart.free_fader.iter().map(|z| (z.0 + z.1) / 2.0));
             cuts.extend([-1e4, 1e6]);
             cuts.sort_by(f64::total_cmp);
             let mut out: Vec<Stretch> = vec![];
             for w in cuts.windows(2) {
                 let mid = (w[0] + w[1]) / 2.0;
-                let pos = chart.fader_at(mid);
+                let pos = pos_at(mid);
                 let s = Stretch { from: w[0], to: w[1], radius: radius(lane, pos), lit: pos.lane_audible(lane) };
                 match out.last_mut() {
                     Some(l) if (l.radius, l.lit) == (s.radius, s.lit) => l.to = s.to,
@@ -61,14 +99,14 @@ impl Track {
             out
         });
         let flicks = LANES.map(|lane| {
-            let flicks = chart.spikes.iter().map(|s| {
+            let flicks = chart.spikes.iter().filter(|s| !s.free).map(|s| {
                 let (from, to) = (radius(lane, s.from), radius(lane, s.pos));
                 let shown = from != to || (s.pos.lane_audible(lane) && !s.from.lane_audible(lane));
                 shown.then_some(Flick { time: s.time, from, to })
             });
             flicks.flatten().collect()
         });
-        Self { lanes, flicks }
+        Self { lanes, flicks, hints: hints(chart) }
     }
 
     pub fn flicks(&self, lane: Lane, from: f64, to: f64) -> &[Flick] {
@@ -105,6 +143,22 @@ mod tests {
         assert_eq!(t.at(Lane::Blue, 2.6).radius, OUTER[2]);
         assert!(t.at(Lane::Green, 2.2).lit && !t.at(Lane::Green, 2.6).lit);
         assert_eq!(t.window(Lane::Red, 0.0, 10.0).len(), 1);
+    }
+
+    #[test]
+    fn a_free_crossfader_hides_its_moves_and_shows_hints() {
+        let f = |beat, pos| FaderChange { tick: beat * PPQ, pos };
+        let chart = Chart {
+            fader: vec![f(2, FaderPos::Left), f(4, FaderPos::Right), f(6, FaderPos::Left), f(8, FaderPos::Center)],
+            free_fader: vec![djc_core::Span { tick: 4 * PPQ, len: 4 * PPQ }],
+            ..Default::default()
+        };
+        let t = Track::new(&chart.compile(&TempoMap::constant(120.0, 0.0)).unwrap());
+        let hint = |from, to, lane| Hint { from, to, lane };
+        assert_eq!(t.hints, [hint(2.0, 3.0, Lane::Blue), hint(3.0, 4.0, Lane::Green)]);
+        assert_eq!(t.at(Lane::Green, 2.9).radius, OUTER[0], "as before the zone");
+        assert_eq!(t.at(Lane::Green, 3.1).radius, HOME[0], "as after it");
+        assert_eq!(t.window(Lane::Blue, 1.5, 9.0).len(), 2, "only cut and heard again");
     }
 
     #[test]

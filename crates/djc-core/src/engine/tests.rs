@@ -759,3 +759,102 @@ fn a_freestyle_pays_for_every_tap_and_may_be_left_out() {
     let taps = events(&mut s).iter().filter(|e| matches!(e, Event::Freestyle { .. })).count();
     assert!((2..=4).contains(&taps) && s.stats().full_combo(), "{taps}");
 }
+
+/// Two cuts from 1 s to 3 s that are only suggestions, one at its end, and a tap at 1.5 s and 4 s.
+fn free_mix() -> Chart {
+    let f = |beat: i32, pos| FaderChange { tick: beat * PPQ, pos };
+    Chart {
+        notes: vec![note(3.0, Lane::Red, NoteKind::Tap), note(8.0, Lane::Red, NoteKind::Tap)],
+        fader: vec![f(3, FaderPos::Right), f(4, FaderPos::Left), f(6, FaderPos::Center)],
+        spikes: vec![FaderChange { tick: 5 * PPQ, pos: FaderPos::Right }],
+        free_fader: vec![Span { tick: 2 * PPQ, len: 4 * PPQ }],
+        euphoria: vec![Span { tick: 0, len: 10 * PPQ }],
+        ..Default::default()
+    }
+}
+
+fn tap_both(s: &mut Session, from: f64) {
+    for t in [1.5, 4.0].into_iter().filter(|&t| t > from) {
+        s.input(at(t, Action::Down(Lane::Red)));
+        s.input(at(t + 0.02, Action::Up(Lane::Red)));
+    }
+}
+
+#[test]
+fn a_free_crossfader_pays_for_cuts_at_its_end() {
+    let mut s = session(free_mix());
+    let sides = [FaderPos::Left, FaderPos::Center, FaderPos::Right];
+    // Over and back every eighth for a second. The way through the middle is no cut of its own.
+    for k in 0..4 {
+        let t = 1.6 + k as f64 * 0.25;
+        for (i, pos) in [1, if k % 2 == 0 { 0 } else { 2 }].into_iter().enumerate() {
+            s.input(at(t + i as f64 * 0.03, Action::Fader(sides[pos])));
+        }
+        assert_eq!(s.score(), 0, "nothing until the end, and no points for the side");
+        assert!(s.lane_audible(Lane::Green) != s.lane_audible(Lane::Blue));
+    }
+    // As fast as possible only counts once in a sixteenth.
+    (0..25).for_each(|i| s.input(at(2.5 + i as f64 * 0.01, Action::Fader(sides[i % 3]))));
+    let heard = events(&mut s);
+    let cuts = heard.iter().filter(|e| matches!(e, Event::FreeFade { index: 0, points: 150, .. })).count();
+    assert_eq!(cuts, 4 + 3, "{heard:?}");
+    assert!(!heard.iter().any(|e| matches!(e, Event::MixLost | Event::FadeHit { .. } | Event::FadeMissed { .. })));
+    // Back in the middle a moment too late for a fade, which is fine once the zone is over.
+    s.input(at(2.9, Action::Fader(FaderPos::Right)));
+    s.advance(3.0);
+    assert!(events(&mut s).contains(&Event::Mixed { index: 0, points: 8 * 150 }));
+    assert_eq!(s.score(), 8 * 150);
+}
+
+#[test]
+fn a_free_crossfader_may_be_left_alone() {
+    let mut s = session(free_mix());
+    tap_both(&mut s, 0.0);
+    s.advance(6.0);
+    let stats = s.stats();
+    assert_eq!((stats.fades_total, stats.fades_hit), (1, 1), "only the one at the end is judged");
+    assert!(stats.full_combo() && stats.stars == 5 && s.bars() == 1 && s.finished(), "{stats:?}");
+    // Whoever forgets to come back loses the mix, but not at once.
+    let mut chart = free_mix();
+    chart.fader.pop();
+    let mut s = session(chart);
+    s.advance(3.25);
+    assert!(!s.mix_lost(), "it should be on the left since 2 s");
+    s.advance(3.4);
+    assert!(s.mix_lost());
+}
+
+#[test]
+fn the_bot_plays_what_a_free_crossfader_suggests() {
+    let chart = Arc::new(free_mix().compile(&TempoMap::constant(120.0, 0.0)).unwrap());
+    let run = |from: f64| {
+        let mut s = Session::joining(chart.clone(), Rules::default(), from, u32::MAX);
+        perfect_run(&chart).into_iter().filter(|i| i.time >= from).for_each(|i| s.input(i));
+        s.advance(6.0);
+        assert!(s.stats().full_combo());
+        let cuts = events(&mut s).into_iter().filter(|e| matches!(e, Event::FreeFade { .. })).count();
+        (cuts, s.score())
+    };
+    // Right, left, and over and back for the spike.
+    assert_eq!(run(0.0).0, 4);
+    assert_eq!(run(1.7).0, 3, "started in the middle of it");
+    assert_eq!(run(3.1).0, 0);
+}
+
+#[test]
+fn a_free_crossfader_stays_free_in_euphoria_and_after_a_rewind() {
+    let mut s = session(free_mix());
+    s.bars = 1;
+    s.rewinds = 1;
+    s.input(at(0.5, Action::Euphoria));
+    s.input(at(2.2, Action::Fader(FaderPos::Right)));
+    assert!(s.euphoria_active() && s.mix() == FaderPos::Right, "the chart suggests left");
+    s.advance(3.1);
+    assert_eq!((s.mix(), s.score()), (FaderPos::Center, 2 * 150 + 2 * 100), "automatic again, with a fade at the end");
+    s.input(at(3.2, Action::Rewind));
+    assert_eq!(s.time(), 0.0);
+    s.input(at(1.2, Action::Fader(FaderPos::Center)));
+    let before = s.score();
+    s.advance(3.0);
+    assert_eq!(s.score() - before, 4 * 150 + 4 * 100, "paid again, and twice as much");
+}

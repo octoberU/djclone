@@ -72,6 +72,7 @@ impl Hud {
         match e {
             Event::NoteHit { .. } => self.hit = 0.0,
             Event::HotStart { .. } => self.message("HOT START!", false),
+            Event::Mixed { points, .. } if *points > 0 => self.message(format!("+{points}"), false),
             Event::EuphoriaEarned { .. } => self.message("EUPHORIA READY", true),
             Event::EuphoriaStarted => self.message("EUPHORIA!", true),
             Event::StreakLost { streak } if *streak >= 25 => self.message("STREAK LOST", false),

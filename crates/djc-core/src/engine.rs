@@ -71,6 +71,17 @@ pub enum Event {
     SpikeMissed {
         index: usize,
     },
+    /// A cut that counts where the crossfader is free. Its points come at the end.
+    FreeFade {
+        index: usize,
+        pos: FaderPos,
+        points: u32,
+    },
+    /// The end of such a zone, with the points for all of its cuts.
+    Mixed {
+        index: usize,
+        points: u32,
+    },
     /// The crossfader was in the wrong place for too long. The streak stays at zero until it is back.
     MixLost,
     MixFound,
@@ -154,6 +165,15 @@ struct Phrase {
     awarded: bool,
 }
 
+/// What the player has collected in a zone with a free crossfader.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pot {
+    points: u32,
+    /// Tick of the last cut that counted.
+    last: Option<f64>,
+    paid: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats {
     pub score: u32,
@@ -188,6 +208,7 @@ pub struct Session {
     notes: Vec<NoteState>,
     fades: Vec<Phase>,
     spikes: Vec<Phase>,
+    pots: Vec<Pot>,
     phrases: Vec<Phrase>,
     held: [bool; 3],
     fader: FaderPos,
@@ -229,6 +250,8 @@ const EPS: f64 = 1e-6;
 const STROKE_GAP: f64 = 0.04;
 /// Milliseconds judged at once. Slices end at multiples of this, so the result does not depend on the frame rate.
 pub(crate) const SLICE_MS: i32 = 5;
+/// Ticks between two cuts that both count: a sixteenth, played a little unevenly.
+const CUT_GAP: f64 = crate::PPQ as f64 * 0.19;
 const MAX_SLICE: f64 = SLICE_MS as f64 / 1000.0;
 
 /// The next end of a slice.
@@ -270,6 +293,7 @@ impl Session {
             time: f64::NEG_INFINITY,
             fades: vec![Phase::Pending; chart.fader.len()],
             spikes: vec![Phase::Pending; chart.spikes.len()],
+            pots: vec![Pot::default(); chart.free_fader.len()],
             notes,
             phrases,
             held: [false; 3],
@@ -324,6 +348,7 @@ impl Session {
             f.phrase.inspect(|&p| s.phrases[p].done += 1);
         }
         s.phrases.iter_mut().for_each(|p| p.awarded = p.total > 0 && p.done >= p.total);
+        chart.free_fader.iter().zip(&mut s.pots).for_each(|(z, pot)| pot.paid = z.1 <= at);
         s.fader = chart.fader_at(at - EPS);
         s.time = at;
         s
@@ -331,8 +356,9 @@ impl Session {
 
     /// Score of a flawless run without euphoria, effects or rewinds. Plays the whole song, so it is slow.
     pub fn perfect_score(chart: &Arc<Compiled>, rules: &Rules) -> u32 {
-        // Nobody has to tap in a freestyle.
-        let mut s = Self::with_max(chart.clone(), Rules { freestyle_points: 0, ..rules.clone() }, u32::MAX);
+        // Nobody has to do anything in a freestyle.
+        let rules = Rules { freestyle_points: 0, free_fade_points: 0, ..rules.clone() };
+        let mut s = Self::with_max(chart.clone(), rules, u32::MAX);
         for i in crate::bot::perfect_run(chart).into_iter().filter(|i| !matches!(i.action, Action::Dial(_))) {
             s.input(i);
         }
@@ -360,6 +386,18 @@ impl Session {
     }
     pub fn fader(&self) -> FaderPos {
         self.fader
+    }
+    /// Index of the zone where the player mixes freely now.
+    pub fn free_fader(&self) -> Option<usize> {
+        self.chart.free_at(self.time)
+    }
+    /// Euphoria moves the crossfader by itself, except where it is free.
+    fn automatic(&self) -> bool {
+        self.euphoria_active() && self.free_fader().is_none()
+    }
+    /// Where the crossfader is heard and shown.
+    pub fn mix(&self) -> FaderPos {
+        if self.automatic() { self.chart.mix_at(self.time) } else { self.fader }
     }
     pub fn note(&self, index: usize) -> &NoteState {
         &self.notes[index]
@@ -407,8 +445,7 @@ impl Session {
     }
     /// Not cut by a miss or by the crossfader.
     pub fn lane_audible(&self, lane: Lane) -> bool {
-        let pos = if self.euphoria_active() { self.chart.mix_at(self.time) } else { self.fader };
-        self.lane_cut[lane.index()].is_none() && pos.lane_audible(lane)
+        self.lane_cut[lane.index()].is_none() && self.mix().lane_audible(lane)
     }
     pub fn lane_state(&self, lane: Lane) -> LaneState {
         match (self.lane_cut[lane.index()].is_some(), self.lane_started[lane.index()]) {
@@ -444,12 +481,16 @@ impl Session {
     pub fn stats(&self) -> Stats {
         let hit = |p: Phase| matches!(p, Phase::Hit | Phase::Active) as u32;
         let counted = || self.chart.notes.iter().zip(&self.notes).filter(|n| !n.0.kind.is_free());
+        let moves = || {
+            let fades = self.chart.fader.iter().map(|f| f.free).zip(&self.fades);
+            fades.chain(self.chart.spikes.iter().map(|s| s.free).zip(&self.spikes)).filter(|m| !m.0)
+        };
         Stats {
             score: self.score,
             notes_hit: counted().map(|n| hit(n.1.phase)).sum(),
             notes_total: counted().count() as u32,
-            fades_hit: self.fades.iter().chain(&self.spikes).map(|&p| hit(p)).sum(),
-            fades_total: (self.fades.len() + self.spikes.len()) as u32,
+            fades_hit: moves().map(|(_, &p)| hit(p)).sum(),
+            fades_total: moves().count() as u32,
             perfects: self.notes.iter().filter(|n| n.perfect).count() as u32,
             best_streak: self.best_streak,
             stars: self.stars,
@@ -481,6 +522,7 @@ impl Session {
                 if self.fader != pos {
                     self.fader_before = std::mem::replace(&mut self.fader, pos);
                     self.fader_moved = t;
+                    self.cut(t);
                     self.cross_spikes(t);
                 }
                 self.check_fades(t);
@@ -522,6 +564,7 @@ impl Session {
 
     fn step(&mut self, t: f64) {
         self.check_effect(t);
+        self.check_pots(t);
         self.check_spikes(t);
         self.check_fades(t);
         self.check_mix(t);
@@ -630,13 +673,50 @@ impl Session {
         (t - self.rules.spike_window.min(before), t + self.rules.spike_window.min(after))
     }
 
+    /// The crossfader has just moved where it is free. Going on from the middle to the other side is a single cut.
+    fn cut(&mut self, t: f64) {
+        let Some(index) = self.chart.free_at(t) else { return };
+        // Whoever brings a lane in wants to hear it, also after a miss.
+        self.switch_on(self.fader_before, self.fader);
+        let tick = self.chart.tempo.ticks(t);
+        if self.pots[index].last.is_some_and(|last| tick - last < CUT_GAP) {
+            return;
+        }
+        let points = self.rules.free_fade_points * self.multiplier();
+        let pot = &mut self.pots[index];
+        (pot.points, pot.last) = (pot.points + points, Some(tick));
+        self.events.push(Event::FreeFade { index, pos: self.fader, points });
+    }
+
+    /// Pays for the zones that are over.
+    fn check_pots(&mut self, t: f64) {
+        if self.free_fader().is_none() && self.chart.free_at(t).is_some() {
+            [Lane::Green, Lane::Blue].into_iter().for_each(|l| self.sound(l));
+        }
+        for index in 0..self.pots.len() {
+            let (start, end) = self.chart.free_fader[index];
+            if t < start {
+                break;
+            }
+            if t >= end && !std::mem::replace(&mut self.pots[index].paid, true) {
+                let points = self.pots[index].points;
+                self.add(points);
+                self.events.push(Event::Mixed { index, points });
+            }
+        }
+    }
+
     /// Half the time to the crossfader moves around the one at `t`.
     fn room(&self, t: f64) -> (f64, f64) {
         let (fades, spikes) = (&self.chart.fader, &self.chart.spikes);
         let (f, s) = (fades.partition_point(|f| f.time < t), spikes.partition_point(|s| s.time < t));
-        let before = [f.checked_sub(1).map(|i| fades[i].time), s.checked_sub(1).map(|i| spikes[i].time)];
+        let before = [
+            fades[..f].iter().rev().find(|f| !f.free).map(|f| f.time),
+            spikes[..s].iter().rev().find(|s| !s.free).map(|s| s.time),
+        ];
         let (f, s) = (fades.partition_point(|f| f.time <= t), spikes.partition_point(|s| s.time <= t));
-        let after = [fades.get(f).map(|f| f.time), spikes.get(s).map(|s| s.time)];
+        let after =
+            [fades[f..].iter().find(|f| !f.free).map(|f| f.time), spikes[s..].iter().find(|s| !s.free).map(|s| s.time)];
         let nearest = |times: [Option<f64>; 2]| {
             times.into_iter().flatten().map(|o| (o - t).abs() / 2.0).fold(f64::INFINITY, f64::min)
         };
@@ -650,8 +730,8 @@ impl Session {
             if t < open {
                 break;
             }
-            let CompiledSpike { from, pos, .. } = self.chart.spikes[i];
-            let across = self.fader.reached(from, pos) && !self.fader_before.reached(from, pos);
+            let CompiledSpike { from, pos, free, .. } = self.chart.spikes[i];
+            let across = !free && self.fader.reached(from, pos) && !self.fader_before.reached(from, pos);
             if self.spikes[i] == Phase::Pending && t <= close && across {
                 self.hit_spike(i);
                 return;
@@ -672,6 +752,13 @@ impl Session {
     fn check_spikes(&mut self, t: f64) {
         for i in 0..self.spikes.len() {
             if self.spikes[i] != Phase::Pending {
+                continue;
+            }
+            if self.chart.spikes[i].free {
+                if t < self.chart.spikes[i].time {
+                    break;
+                }
+                self.spikes[i] = Phase::Hit;
                 continue;
             }
             let (open, close) = self.spike_window(i);
@@ -709,11 +796,18 @@ impl Session {
             if self.fades[i] != Phase::Pending {
                 continue;
             }
+            let fade = self.chart.fader[i];
+            if fade.free {
+                if t < fade.time {
+                    break;
+                }
+                self.fades[i] = Phase::Hit;
+                continue;
+            }
             let (open, close) = self.fade_window(i);
             if t < open {
                 break;
             }
-            let fade = self.chart.fader[i];
             let auto = self.euphoria_active() && t >= fade.time;
             // After a missed fade the fader may be right for this one without having moved. That does not count.
             let idle = i > 0 && self.fades[i - 1] == Phase::Missed && self.fader_moved < open;
@@ -770,7 +864,9 @@ impl Session {
         let next = self.chart.fader.partition_point(|f| f.time <= t);
         let early =
             self.chart.fader.get(next).is_some_and(|f| f.pos == self.fader && f.time - t <= self.rules.fade_window);
-        if self.fader == wanted || early || self.euphoria_active() || self.on_a_spike(t) {
+        // Free, or just until now.
+        let free = self.chart.free_at(t).or_else(|| self.chart.free_at(t - self.rules.fade_window)).is_some();
+        if self.fader == wanted || early || free || self.euphoria_active() || self.on_a_spike(t) {
             if self.mix_lost && !self.euphoria_active() {
                 self.switch_on(self.fader_before, self.fader);
             }
@@ -787,7 +883,8 @@ impl Session {
     fn keep_mixing(&mut self, t: f64) {
         let wanted = self.chart.fader_at(t);
         let fader = if self.euphoria_active() { wanted } else { self.fader };
-        let side = wanted != FaderPos::Center && fader == wanted && !self.mix_lost;
+        let free = self.chart.free_at(t).is_some();
+        let side = wanted != FaderPos::Center && fader == wanted && !self.mix_lost && !free;
         let rate = side as u32 * self.rules.side_points_per_beat
             + self.effect_turned() as u32 * self.rules.dial_points_per_beat;
         if rate == 0 || t > self.chart.end {
@@ -1086,6 +1183,11 @@ impl Session {
             if f.time > to + self.rules.spike_window {
                 *s = Phase::Pending;
             }
+        }
+        for (z, pot) in self.chart.free_fader.iter().zip(&mut self.pots).filter(|(z, _)| z.1 > to) {
+            // What was collected before the landing point is lost with the rest of it, and all of it can be had again.
+            debug_assert!(z.0 < t || pot.last.is_none());
+            *pot = Pot::default();
         }
         // Earned phrases stay earned. Recount the others.
         for (index, p) in self.phrases.iter_mut().enumerate().filter(|(_, p)| !p.awarded) {

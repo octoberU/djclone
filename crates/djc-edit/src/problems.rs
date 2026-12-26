@@ -2,7 +2,7 @@ use crate::Project;
 use crate::files::Published;
 use crate::mix::{Mix, Route};
 use crate::notes::{Item, Mistake, mistakes};
-use djc_core::{Chart, Difficulty, PPQ, TempoMap, Tick};
+use djc_core::{Chart, Difficulty, PPQ, Span, TempoMap, Tick};
 
 /// A problem to show in the editor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +101,16 @@ impl Project {
                         );
                         found.push(Problem { text, blocks: false, at: Some((*difficulty, ticks)) });
                     }
+                    let alone = |s: &&Span| ![Route::Green, Route::Blue].iter().all(|&l| plays(mix, l, s));
+                    let ticks: Vec<Tick> = chart.free_fader.iter().filter(alone).map(|s| s.tick).collect();
+                    if !ticks.is_empty() {
+                        let text = format!(
+                            "{}: only one song to mix in the freestyle at {}",
+                            difficulty.name(),
+                            times(&song.tempo, &ticks)
+                        );
+                        found.push(Problem { text, blocks: false, at: Some((*difficulty, ticks)) });
+                    }
                 }
             }
         }
@@ -117,9 +127,14 @@ impl Project {
 
 /// Whether something on the red lane begins or goes on within half a beat.
 fn plays_red(mix: &Mix, tick: Tick) -> bool {
+    plays(mix, Route::Red, &Span { tick, len: PPQ / 2 })
+}
+
+/// Whether a lane has something to hear in a span.
+fn plays(mix: &Mix, lane: Route, s: &Span) -> bool {
     let rows = mix.rows.iter().filter(|r| !r.mute);
     let mut clips = rows.flat_map(|r| r.clips.iter().map(|c| (c.lane.unwrap_or(r.lane), c)));
-    clips.any(|(lane, c)| lane == Route::Red && !c.mute && c.at < tick + PPQ / 2 && c.end() > tick)
+    clips.any(|(l, c)| l == lane && !c.mute && c.at < s.tick + s.len && c.end() > s.tick)
 }
 
 /// A problem without a place in a chart.
@@ -166,6 +181,7 @@ fn chart_problems(difficulty: Difficulty, chart: &Chart, tempo: &TempoMap, lengt
     report(false, "scratches in the red lane", places(Mistake::RedScratch));
     report(false, "freestyles outside of the red lane", places(Mistake::NoSample));
     report(false, "other notes during a scratch", places(Mistake::Busy));
+    report(false, "green or blue notes where the crossfader is free", places(Mistake::Mixed));
     if length > 0.0 {
         report(
             false,
@@ -275,6 +291,32 @@ mod tests {
             let found = texts(&p, false).iter().any(|t| t.contains("nothing on red to play in the freestyle at 0:02"));
             assert_eq!(found, !fine, "{at} {row:?} {lane:?}: {:?}", texts(&p, false));
         }
+    }
+
+    #[test]
+    fn a_free_crossfader_needs_both_songs() {
+        use crate::mix::{BAR, Clip, Part, Row, Sound, Voice};
+        let mut p = with(|c| {
+            c.notes = vec![tap(BAR + 480, Lane::Red), tap(2 * BAR, Lane::Green)];
+            c.free_fader = vec![Span { tick: BAR, len: BAR }];
+        });
+        assert_eq!(texts(&p, false), Vec::<String>::new());
+        let row = |song, lane, at| {
+            let clip = Clip::new(Sound::Song(Voice { song, part: Part::Full }), at, BAR, 0);
+            Row::new(None, lane, vec![clip])
+        };
+        for (at, fine) in [(BAR / 2, true), (2 * BAR, false)] {
+            let mut mix = Mix::new(&mut p.sources.clone());
+            mix.rows = vec![row(0, Route::Green, BAR), row(1, Route::Blue, at)];
+            p.mix = Some(mix);
+            let found = texts(&p, false).iter().any(|t| t.contains("only one song to mix in the freestyle at 0:02"));
+            assert_eq!(found, !fine, "{:?}", texts(&p, false));
+        }
+        let p = with(|c| {
+            c.notes = vec![tap(BAR + 480, Lane::Blue)];
+            c.free_fader = vec![Span { tick: BAR, len: BAR }];
+        });
+        assert_eq!(texts(&p, false), ["Hard: green or blue notes where the crossfader is free at 0:02"]);
     }
 
     #[test]
