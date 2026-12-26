@@ -14,16 +14,29 @@ const GRIP: (f32, f32) = (110.0, 260.0);
 /// Travel of a stroke in seconds of music, until one was made.
 const STROKE: f64 = 0.12;
 /// Speeds above this are brought closer to it. A fast hand would otherwise be shrill.
-const EASY: (f32, f32) = (0.8, 0.45);
+const EASY: (f32, f32) = (0.7, 0.35);
 /// Seconds over which a scratch fades when the record is let go, and until the record is back at its speed.
 const LET_GO: f32 = 0.12;
 const SPIN_UP: f32 = 0.40;
 /// Seconds over which the loudness of the song is measured.
-const LONG: f32 = 0.4;
-/// Loudness of a scratch next to its lane. More than 1, as every stroke starts and ends in silence.
-const LEVEL: f32 = 1.0;
+const LONG: f32 = 0.8;
+/// Loudness of a scratch next to its lane.
+const LEVEL: f32 = 0.55;
+/// Seconds in which a stroke fades in, and how far behind the start of the drum hit it begins. The crack of a drum many
+/// times a second is harsh.
+const SOFT: f32 = 0.022;
+const SKIP: f64 = 0.008;
+/// Highest that is heard of a scratch in Hz: at rest, and more for each unit of speed.
+const TOP: (f32, f32) = (900.0, 3_200.0);
+/// How much of the song on the lane stays under the hand, and the highest that is left of it in Hz while the hand moves.
+const STAY: f32 = 0.7;
+const MUFFLED: f32 = 600.0;
+const OPEN: f32 = 18_000.0;
 /// The lowest that is heard of a scratch, in Hz.
 const BASS: f32 = 170.0;
+/// Mean square of a song at full volume without its bass, and how strongly scratches get quieter below that.
+const FULL: f32 = 0.02;
+const HUSH: f32 = 0.4;
 /// How much quieter many strokes in a row get, how much each one adds to that, and the seconds it takes to pass.
 const TIRED: f32 = 0.28;
 const TIRING: f32 = 0.2;
@@ -78,10 +91,9 @@ struct Hit {
     /// Song time.
     at: f64,
     score: f32,
-    /// Energy of its body: all of it, without the bass, and above the voice of a drum. And over how many frames.
+    /// Energy of its body: all of it, and in each range. And over how many frames.
     all: f32,
-    body: f32,
-    bright: f32,
+    body: [f32; 4],
     frames: u32,
 }
 
@@ -89,6 +101,8 @@ struct Hit {
 /// held note only slides up and down under a hand, like a finger on rubber.
 pub(crate) struct Ear {
     split: [f32; 4],
+    /// The same for what is really heard.
+    mix: [f32; 4],
     /// Sums over the current step for each range, and how far it is.
     sums: [f32; 4],
     count: u32,
@@ -97,8 +111,10 @@ pub(crate) struct Ear {
     /// The best one, and one that is still sounding. Scores fade, so that newer ones win.
     best: Option<Hit>,
     next: Option<Hit>,
-    /// Mean square of the song without the bass.
-    loud: f32,
+    /// Mean square of the song in each range.
+    loud: [f32; 4],
+    /// Frames heard so far.
+    heard: f32,
 }
 
 impl Ear {
@@ -108,9 +124,21 @@ impl Ear {
     const STEP: f32 = 0.005;
     const BODY: f32 = 0.10;
     const FRESH: f32 = 4.0;
+    /// Loudness grows with this power of the energy.
+    const SENSE: f32 = 0.3;
 
     pub const fn new() -> Self {
-        Self { split: [0.0; 4], sums: [0.0; 4], count: 0, past: [None; 2], best: None, next: None, loud: 0.0 }
+        Self {
+            split: [0.0; 4],
+            mix: [0.0; 4],
+            sums: [0.0; 4],
+            count: 0,
+            past: [None; 2],
+            best: None,
+            next: None,
+            loud: [0.0; 4],
+            heard: 0.0,
+        }
     }
 
     /// The song continues somewhere else, which sounds like a hit.
@@ -118,26 +146,38 @@ impl Ear {
         (self.past, self.count, self.sums, self.next) = ([None; 2], 0, [0.0; 4], None);
     }
 
+    /// Mean squares of a frame in each range, and of all of it. `low` are the filters.
+    #[inline]
+    fn ranges(low: &mut [f32; 4], s: [f32; 2], rate: f32) -> ([f32; 4], f32) {
+        let x = (s[0] + s[1]) * 0.5;
+        for (low, hz) in low.iter_mut().zip(Self::SPLIT) {
+            *low += (x - *low) * (TAU * hz / rate).min(1.0);
+        }
+        let [a, b, c, d] = *low;
+        ([b - a, c - b, d - c, x - d].map(|v| v * v), x * x)
+    }
+
+    /// The next frame of what the player hears, after effects. A scratch has to fit that.
+    #[inline]
+    pub fn weigh(&mut self, s: [f32; 2], rate: f32) {
+        let (parts, _) = Self::ranges(&mut self.mix, s, rate);
+        let share = self.share(rate);
+        self.heard += 1.0;
+        self.loud.iter_mut().zip(parts).for_each(|(loud, v)| *loud += (v - *loud) * share);
+    }
+
     /// The next frame of the song, at song time `at`.
     #[inline]
     pub fn hear(&mut self, s: [f32; 2], at: f64, rate: f32) {
-        let x = (s[0] + s[1]) * 0.5;
-        for (low, hz) in self.split.iter_mut().zip(Self::SPLIT) {
-            *low += (x - *low) * (TAU * hz / rate).min(1.0);
-        }
-        let [a, b, c, d] = self.split;
-        for (sum, v) in self.sums.iter_mut().zip([b - a, c - b, d - c, x - d]) {
-            *sum += v * v;
-        }
-        self.loud += ((x - a).powi(2) - self.loud) / (LONG * rate);
+        let (parts, whole) = Self::ranges(&mut self.split, s, rate);
+        self.sums.iter_mut().zip(parts).for_each(|(sum, v)| *sum += v);
         if let Some(h) = &mut self.next {
-            h.all += x * x;
-            h.body += (x - a).powi(2);
-            h.bright += (x - b).powi(2);
+            h.all += whole;
+            h.body.iter_mut().zip(parts).for_each(|(sum, v)| *sum += v);
             h.frames += 1;
             if h.frames as f32 >= Self::BODY * rate {
                 // A kick drum is all bass.
-                h.score *= h.bright / h.all.max(1e-9);
+                h.score *= h.body[1..].iter().sum::<f32>() / h.all.max(1e-9);
                 if self.best.is_none_or(|b| h.score > b.score) {
                     self.best = Some(*h);
                 }
@@ -159,8 +199,7 @@ impl Ear {
             // One range may be missing.
             let score = rise[1] * rise.iter().sum::<f32>();
             if score > self.next.map_or(0.05, |h| h.score) {
-                self.next =
-                    Some(Hit { at: at - 2.0 * Self::STEP as f64, score, all: 0.0, body: 0.0, bright: 0.0, frames: 0 });
+                self.next = Some(Hit { at: at - 2.0 * Self::STEP as f64, score, all: 0.0, body: [0.0; 4], frames: 0 });
             }
         }
         self.past = [self.past[1], Some(now)];
@@ -169,6 +208,18 @@ impl Ear {
     /// Whether it knows a hit that is good enough.
     pub fn sure(&self) -> bool {
         self.best().is_some_and(|h| h.score > CLEAR)
+    }
+
+    /// How much a new frame counts in the averages: more at first, so that they are right from the start.
+    #[inline]
+    pub fn share(&self, rate: f32) -> f32 {
+        1.0 / (self.heard + 1.0).min(LONG * rate)
+    }
+
+    /// How loud something seems, from its mean squares in each range. Ears add up the ranges, so a clap that fills all
+    /// of them seems louder than a soft chord with the same energy.
+    fn seems(parts: [f32; 4]) -> f32 {
+        parts.iter().map(|p| p.powf(Self::SENSE)).sum()
     }
 
     /// The best hit. One that has just begun is better than none.
@@ -247,11 +298,19 @@ pub(crate) struct Scratch {
     tired: f32,
     bass: Svf,
     treble: Svf,
+    /// 0 at rest and near 1 while the hand moves, without edges.
+    moves: f32,
+    muffle: Svf,
+    /// How much of the song stays, see [`STAY`].
+    pub stay: f32,
     dull: Svf,
-    /// Mean squares without the bass: of the song on this lane, whose bass is `low`, and of the hit at the cue.
+    /// Mean squares without the bass: of the song on this lane, whose bass is `low`, and of the hit at the cue in
+    /// each range.
     song: f32,
     low: f32,
-    under: Option<f32>,
+    under: Option<[f32; 4]>,
+    /// Loudness of the scratch, from the song as it was before the hand came down.
+    gain: f32,
 }
 
 impl Scratch {
@@ -271,10 +330,14 @@ impl Scratch {
             tired: 0.0,
             bass: Svf::new(),
             treble: Svf::new(),
+            moves: 0.0,
+            muffle: Svf::new(),
+            stay: STAY,
             dull: Svf::new(),
             song: 0.0,
             low: 0.0,
             under: None,
+            gain: 0.0,
         }
     }
 
@@ -285,6 +348,7 @@ impl Scratch {
                 pos: at,
                 fresh: true,
                 spin: self.spin,
+                stay: self.stay,
                 dull: self.dull,
                 tired: self.tired,
                 song: self.song,
@@ -337,9 +401,11 @@ impl Scratch {
         let Some(spin) = &mut self.spin else { return song };
         let v = spin.speed();
         let s = needle.read(groove, (now + spin.ahead()) * rate as f64, v.abs());
+        // The song was heard until now, so it gives way without a click.
+        let come = (spin.done * SPIN_UP / 0.03).min(1.0);
         spin.done += 1.0 / (SPIN_UP * rate);
         // Both are at the same place by now.
-        let k = ((spin.done - 0.94) / 0.06).clamp(0.0, 1.0);
+        let k = ((spin.done - 0.94) / 0.06).clamp(0.0, 1.0).max(1.0 - come);
         if spin.done >= 1.0 {
             self.spin = None;
         }
@@ -370,9 +436,10 @@ impl Scratch {
         if self.fresh {
             self.fresh = false;
             let hit = ear.best();
-            self.cue = hit.map_or(self.pos, |h| h.at);
-            self.under = hit.filter(|h| h.frames > 0).map(|h| h.body / h.frames as f32);
+            self.cue = hit.map_or(self.pos, |h| h.at + SKIP);
+            self.under = hit.filter(|h| h.frames > 0).map(|h| h.body.map(|v| v / h.frames as f32));
             self.pos = self.cue;
+            self.gain = self.fit(ear);
             self.way = 1.0;
             if self.target < 0.0 {
                 self.pos += self.travel;
@@ -380,11 +447,26 @@ impl Scratch {
             }
             self.tired = (self.tired + TIRING).min(1.0);
         }
+        if ear.heard < 0.2 * rate as f32 {
+            // Too little of the song was heard to know how loud it is.
+            self.gain = self.fit(ear);
+        }
         self.stroke();
         let reach = self.hand[0].abs().max(self.hand[1].abs()).max(self.target.abs()) as f64 * count as f64 + 1.0;
         for at in [self.lifted.0 * rate, self.pos * rate].into_iter().skip((self.lifted.1 <= 0.0) as usize) {
             groove.hold(at - reach, at + reach, &mut cut);
         }
+    }
+
+    /// As loud as the song seems, and less on a lane that is only a small part of it.
+    fn fit(&self, ear: &Ear) -> f32 {
+        let all = ear.loud.iter().sum::<f32>().max(1e-9);
+        let song = Ear::seems(ear.loud);
+        let hit = self.under.map_or(song, Ear::seems).max(1e-6);
+        let share = (self.song / all).clamp(0.18, 0.7);
+        // In a quiet part there is nothing to cover a scratch.
+        let quiet = (all / FULL).min(1.0).powf(HUSH).max(0.5);
+        (song / hit).powf(0.5 / Ear::SENSE).min(3.0) * share.sqrt() * quiet * LEVEL
     }
 
     /// Every push starts at the cue, the way a DJ brings the record back to it.
@@ -417,22 +499,14 @@ impl Scratch {
 
     /// Measures the song on this lane. Call for every frame.
     #[inline]
-    pub fn listen(&mut self, song: [f32; 2], rate: f32) {
+    pub fn listen(&mut self, song: [f32; 2], share: f32, rate: f32) {
         let x = (song[0] + song[1]) * 0.5;
         self.low += (x - self.low) * TAU * BASS / rate;
-        self.song += ((x - self.low).powi(2) - self.song) / (LONG * rate);
+        self.song += ((x - self.low).powi(2) - self.song) * share;
     }
 
-    /// The next frame, faded between the song and the hand on it. `ramp` is the step for a fade of 4 ms.
-    pub fn next(
-        &mut self,
-        song: [f32; 2],
-        ear: &Ear,
-        groove: &Groove,
-        needle: &Needle,
-        rate: f32,
-        ramp: f32,
-    ) -> [f32; 2] {
+    /// The next frame: the song with the hand on it. `ramp` is the step for a fade of 4 ms.
+    pub fn next(&mut self, song: [f32; 2], groove: &Groove, needle: &Needle, rate: f32, ramp: f32) -> [f32; 2] {
         self.mix.target = self.active as u8 as f32;
         let mix = self.mix.tick(if self.active { ramp } else { 1.0 / (LET_GO * rate) });
         if let Some(s) = self.spin.filter(|_| !self.active) {
@@ -452,18 +526,18 @@ impl Scratch {
             let k = self.lifted.1;
             s = std::array::from_fn(|c| s[c] + (old[c] - s[c]) * k);
             self.lifted.0 += speed as f64 / hz;
-            self.lifted.1 -= ramp;
+            self.lifted.1 -= 1.0 / (SOFT * rate);
         }
         self.pos += speed as f64 / hz;
 
         // No rumble, and dull when slow.
         let s = self.bass.high(s, BASS, rate);
-        let s = self.treble.low(s, 3_500.0 + 15_000.0 * v, rate);
-        // Neither louder than the lane was, nor lost in the mix.
-        let all = ear.loud;
-        let goal = self.song.clamp(all * 0.18, (all * 0.7).max(all * 0.18));
-        let gain = (goal / self.under.unwrap_or(all).max(1e-9)).sqrt().min(3.0) * LEVEL * (1.0 - TIRED * self.tired);
-        let level = gain * v * v / (v * v + 0.02);
-        std::array::from_fn(|c| song[c] + (s[c] * level - song[c]) * mix)
+        let s = self.treble.low(s, TOP.0 + TOP.1 * v, rate);
+        self.moves += (v * v / (v * v + 0.08) - self.moves) * 2.0 / (SOFT * rate);
+        let level = self.gain * (1.0 - TIRED * self.tired) * self.moves * mix;
+        // The song goes on below, duller with every stroke. That makes room for the scratch, so it can be soft.
+        let song = self.muffle.low(song, OPEN * (MUFFLED / OPEN).powf(self.moves * mix), rate);
+        let stay = 1.0 - (1.0 - self.stay) * mix;
+        std::array::from_fn(|c| song[c] * stay + s[c] * level)
     }
 }

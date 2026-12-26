@@ -536,22 +536,25 @@ impl Mixer {
                         off_red = [off_red[0] + s[0] * gain, off_red[1] + s[1] * gain];
                     }
                     if let Some(sc) = self.scratch.get_mut(i) {
-                        sc.listen(s, self.rate as f32);
+                        sc.listen(s, self.ear.share(self.rate as f32), self.rate as f32);
                         s = sc.follow(s, d.pos, &self.spun[i], &self.needle, self.rate as f32);
                         if sc.heard() {
-                            s = sc.next(s, &self.ear, &self.grooves[i], &self.needle, self.rate as f32, ramp);
+                            s = sc.next(s, &self.grooves[i], &self.needle, self.rate as f32, ramp);
                         }
                     }
                     let sum = &mut sums[through as usize];
                     *sum = [sum[0] + s[0] * gain, sum[1] + s[1] * gain];
                 }
-                if d.spin.is_none() && d.brake.is_none() {
-                    self.ear.hear(all, d.pos, self.rate as f32);
-                    self.ear_off_red.hear(off_red, d.pos, self.rate as f32);
-                }
                 let [clean, wet] = sums;
                 let wet = if d.spin.is_some() { wet } else { self.rack.run(wet, d.pos, self.rate as f32) };
                 let sum = [clean[0] + wet[0], clean[1] + wet[1]];
+                if d.spin.is_none() && d.brake.is_none() {
+                    self.ear.hear(all, d.pos, self.rate as f32);
+                    self.ear_off_red.hear(off_red, d.pos, self.rate as f32);
+                    // Both have to fit what is heard.
+                    self.ear.weigh(sum, self.rate as f32);
+                    self.ear_off_red.weigh(sum, self.rate as f32);
+                }
                 d.spin_level.target = d.spin.as_ref().map_or(1.0, |s| (s.speed.abs() / 0.8).min(0.9) as f32);
                 let g = fade * music * d.music.gain * d.spin_level.tick(ramp);
                 *o = [sum[0] * g, sum[1] * g];
@@ -814,8 +817,19 @@ mod tests {
         Arc::new(Clip { rate: 48_000, frames: (0..240_000).map(|i| [wave(i).sin() * level; 2]).collect() })
     }
     /// Plays the music in blocks, with a command before each. Returns everything heard.
+    /// Like [`play_by_hand`], without the song that stays under the scratch.
     fn perform(music: Arc<Music>, at: f64, blocks: usize, hand: impl Fn(usize) -> Option<Option<f32>>) -> Vec<f32> {
+        play_by_hand(music, at, blocks, 0.0, hand)
+    }
+    fn play_by_hand(
+        music: Arc<Music>,
+        at: f64,
+        blocks: usize,
+        stay: f32,
+        hand: impl Fn(usize) -> Option<Option<f32>>,
+    ) -> Vec<f32> {
         let (mut m, mut tx, _t) = rig();
+        m.scratch.iter_mut().for_each(|s| s.stay = stay);
         assert!(tx.push(Command::Play { id: 1, music, at, fade: 0.0 }).is_ok());
         let (mut all, mut out) = (vec![], [[0f32; 2]; 480]);
         for i in 0..blocks {
@@ -849,14 +863,14 @@ mod tests {
     #[test]
     fn the_pitch_follows_the_hand() {
         for of in [|c| music(0, c), |c| live_mix(c, 0)] as [fn(Arc<Clip>) -> Arc<Music>; 2] {
-            for speed in [0.25, 0.5, 1.6, -0.5, -0.8] {
+            for speed in [0.25, 0.5, 1.6, -0.5, -0.7] {
                 let heard = perform(of(tone(1000.0, 0.3)), 2.0, 60, |i| (i == 5).then_some(Some(speed)));
                 // Fast hands are slowed down.
-                let speed: f32 = if speed > 1.5 { 1.16 } else { speed };
+                let speed: f32 = if speed > 1.5 { 1.015 } else { speed };
                 let p = pitch(&heard[16_000..24_000]);
                 assert!((p - 1000.0 * speed.abs()).abs() <= 4.0, "{speed}: {p}");
                 let level = power(&heard[16_000..24_000]) / power(&heard[..2400]);
-                assert!((0.6..1.7).contains(&level), "{speed}: level {level}");
+                assert!((0.1..1.0).contains(&level), "{speed}: level {level}");
             }
         }
     }
@@ -873,9 +887,9 @@ mod tests {
             .collect();
         let clip = Arc::new(Clip { rate: 48_000, frames: rising });
         for m in [music(0, clip.clone()), live_mix(clip, 0)] {
-            let heard = perform(m, 3.0, 110, |i| (i == 0).then_some(Some(-0.8)));
+            let heard = perform(m, 3.0, 110, |i| (i == 0).then_some(Some(-0.7)));
             let (early, late) = (pitch(&heard[4800..9600]), pitch(&heard[43_200..48_000]));
-            assert!((early - late - 205.0).abs() < 25.0, "{early} {late}");
+            assert!((early - late - 157.0).abs() < 20.0, "{early} {late}");
         }
     }
 
@@ -926,7 +940,7 @@ mod tests {
             let more: Vec<f32> = heard.iter().zip(&song).map(|(a, b)| a - b).collect();
             assert!(power(&more[..4800]) < 1e-9);
             let level = power(&more[4800..]) / power(&song);
-            assert!((0.1..0.8).contains(&level), "{level}");
+            assert!((0.05..0.5).contains(&level), "{level}");
         }
     }
 
@@ -939,9 +953,10 @@ mod tests {
         let mut m = (*music(0, tone(300.0, 0.2))).clone();
         m.stems[3] = Some(Arc::new(drums));
         let heard = perform(Arc::new(m), 0.5, 200, |i| (i >= 100).then(|| rubbing(i - 100)));
-        let bright = |s: &[f32]| s.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum::<f32>() / (s.len() as f32 * power(s));
+        let bright =
+            |s: &[f32]| s.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum::<f32>() / (s.len() as f32 * power(s).powi(2));
         let (note, scratch) = (bright(&heard[40_000..47_000]), bright(&heard[48_000..60_000]));
-        assert!(scratch > note * 20.0, "{note} {scratch}");
+        assert!(scratch > note * 4.0, "{note} {scratch}");
     }
 
     /// From -1 to 1.
@@ -1052,9 +1067,41 @@ mod tests {
             let heard = perform(of(beats()), 0.0, 300, |i| (i >= 101).then(|| rubbing(i - 101)));
             let lane = power(&song[..96_000.min(song.len())]);
             let (first, later) = (power(&heard[48_480..60_000]) / lane, power(&heard[96_000..144_000]) / lane);
-            assert!((0.45..1.1).contains(&first) && (0.3..0.9).contains(&later), "{first} {later}");
+            assert!((0.15..0.6).contains(&first) && (0.08..0.4).contains(&later), "{first} {later}");
             assert!(later < first);
         }
+    }
+
+    #[test]
+    fn the_song_goes_on_under_a_scratch_and_is_muffled() {
+        // A low tone and a high one, and nothing else to scratch.
+        for (hz, least, most) in [(200.0, 0.6, 0.75), (5000.0, 0.0, 0.2)] {
+            let of = || music(0, tone(hz, 0.3));
+            let song = play_by_hand(of(), 1.0, 60, 0.7, |_| None);
+            // Slow strokes, whose own tone is elsewhere.
+            let heard = play_by_hand(of(), 1.0, 60, 0.7, |i| (i == 10).then_some(Some(0.5)));
+            let left = strength(&heard[19_200..28_800], hz) / strength(&song[19_200..28_800], hz);
+            assert!((least..most).contains(&left), "{hz}: {left}");
+            // Held still, all of its tones are there.
+            let still = play_by_hand(of(), 1.0, 60, 0.7, |i| (i == 10).then_some(Some(0.0)));
+            let left = strength(&still[19_200..28_800], hz) / strength(&song[19_200..28_800], hz);
+            assert!((0.6..0.8).contains(&left), "{hz} at rest: {left}");
+        }
+    }
+
+    #[test]
+    fn a_quiet_song_is_scratched_more_softly() {
+        let at = |level: f32| {
+            let mut clip = (*beats()).clone();
+            clip.frames.iter_mut().for_each(|f| *f = f.map(|v| v * level));
+            let m = music(0, Arc::new(clip));
+            let song = perform(m.clone(), 0.0, 200, |_| None);
+            let heard = perform(m, 0.0, 200, |i| (i >= 101).then(|| rubbing(i - 101)));
+            power(&heard[48_480..96_000]) / power(&song[..48_000])
+        };
+        let (loud, soft, faint) = (at(2.5), at(0.3), at(0.03));
+        assert!(soft < loud * 0.7, "{loud} {soft}");
+        assert!(faint > soft * 0.3, "it does not disappear: {soft} {faint}");
     }
 
     #[test]
@@ -1062,11 +1109,12 @@ mod tests {
         // The hand comes down 50 ms after the beat at 1 s, which is a burst of noise.
         const DOWN: usize = 15;
         for of in [|c| music(0, c), |c| live_mix(c, 0)] as [fn(Arc<Clip>) -> Arc<Music>; 2] {
-            let heard = perform(of(beats()), 0.9, 115, |i| (i >= DOWN).then(|| rubbing(i - DOWN)));
+            let heard = perform(of(beats_over(0.0)), 0.9, 115, |i| (i >= DOWN).then(|| rubbing(i - DOWN)));
             for push in [0, 24, 48, 72] {
                 let from = (DOWN + push) * 480;
-                let (start, end) = (power(&heard[from..from + 1440]), power(&heard[from + 3600..from + 5040]));
-                assert!(start > end * 1.15, "push at {push}: {start} {end}");
+                // It fades in for 20 ms.
+                let (start, end) = (power(&heard[from + 720..from + 2160]), power(&heard[from + 3600..from + 5040]));
+                assert!(start > end * 1.5, "push at {push}: {start} {end}");
             }
         }
     }
