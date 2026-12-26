@@ -1,5 +1,5 @@
 //! Runs the external tools that find beats and separate stems, in the background, and downloads them if they are
-//! missing. Results are cached by a hash of the audio file. Nothing is sent anywhere.
+//! missing. Results are cached by a hash of the audio file. Nothing is sent anywhere. Also updates the game.
 
 mod fetch;
 mod job;
@@ -8,6 +8,7 @@ mod run;
 mod setup;
 mod stems;
 mod timing;
+pub mod update;
 
 pub use job::{Job, Progress};
 pub use kit::Kit;

@@ -19,6 +19,7 @@ enum Item {
     AudioOffset,
     VideoOffset,
     LaneSpeed,
+    Updates,
     Fullscreen,
     Street,
     Backdrop,
@@ -34,7 +35,7 @@ enum Item {
 
 use Item::*;
 const SECTIONS: [(&str, &[Item]); 6] = [
-    ("Player", &[Name, LaneSpeed]),
+    ("Player", &[Name, LaneSpeed, Updates]),
     ("Sound", &[Master, Music, Sfx, Tune, Output]),
     ("Timing", &[Calibrate, AudioOffset, VideoOffset]),
     ("Display", &[Fullscreen, Street, Backdrop, Sync, Chip, Fps]),
@@ -74,7 +75,7 @@ impl SettingsScreen {
 
     /// Without the items that would interrupt a paused song.
     pub fn during_song() -> Self {
-        Self::with(|i| !matches!(i, Output | Tune | Calibrate | Name | Tools))
+        Self::with(|i| !matches!(i, Output | Tune | Calibrate | Name | Updates | Tools))
     }
 
     fn with(keep: impl Fn(Item) -> bool) -> Self {
@@ -146,6 +147,7 @@ impl SettingsScreen {
             Backdrop => s.backdrop ^= true,
             Chip => s.fastest_chip = !s.fastest_chip,
             Fps => s.show_fps = !s.show_fps,
+            Updates => s.updates ^= true,
             Flipped => s.input.flipped ^= true,
             InvertPlatter => s.input.calibration.invert_platter ^= true,
             InvertFader => s.input.calibration.invert_fader ^= true,
@@ -159,6 +161,7 @@ impl SettingsScreen {
         match self.item() {
             Master | Music | Sfx => cx.apply_volumes(),
             Output => cx.reopen_audio(),
+            Updates => cx.look_for_updates(),
             Fullscreen | Sync => cx.display_changed = true,
             Flipped | InvertPlatter | InvertFader => cx.input.configure(cx.settings.input.clone()),
             _ => {}
@@ -187,6 +190,7 @@ impl SettingsScreen {
             AudioOffset => ("Audio delay", ms(s.audio_offset), "Raise this if you have to press late for a hit to count. Calibration sets it for you.".into()),
             VideoOffset => ("Screen delay", ms(s.video_offset), "Raise this if notes reach the buttons after you hear them. Calibration sets it for you.".into()),
             LaneSpeed => ("Lane speed", format!("{:.2}x", s.lane_speed), "It does not change the song or scoring.".into()),
+            Updates => ("Look for updates", yes(s.updates), String::new()),
             Fullscreen => ("Fullscreen", yes(s.fullscreen), String::new()),
             Backdrop => ("Background in songs", yes(s.backdrop), "The street at night, behind the highway. Off is plain black.".into()),
             Street => ("3D background", yes(s.street), "Turn this off if the menus stutter.".into()),
@@ -499,7 +503,7 @@ mod tests {
     #[test]
     fn every_setting_is_in_one_section() {
         let all = SettingsScreen::new();
-        assert_eq!((all.items.len(), all.sections.len()), (21, 6));
+        assert_eq!((all.items.len(), all.sections.len()), (22, 6));
         for (i, item) in all.items.iter().enumerate() {
             assert!(!all.items[..i].contains(item));
         }

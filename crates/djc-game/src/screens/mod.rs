@@ -12,6 +12,7 @@ mod settings;
 mod songs;
 mod title;
 mod tools;
+mod update;
 mod work;
 
 pub use calibrate::Calibrate;
@@ -27,6 +28,7 @@ pub use settings::SettingsScreen;
 pub use songs::SongSelect;
 pub use title::Title;
 pub use tools::ToolsScreen;
+pub use update::UpdateScreen;
 
 use crate::app::{Cx, Go, Nav};
 use djc_ui::anim::{Ease, Spring};

@@ -9,6 +9,7 @@ mod plan;
 mod private;
 mod sounds;
 mod synth;
+mod try_update;
 
 use anyhow::{Context, Result, bail};
 use djc_core::{Difficulty, Rules, Session, TempoMap, perfect_run};
@@ -21,6 +22,7 @@ djc-tools import [FILE...]  make songs from audio files (default: everything in 
 djc-tools beat FILE...      list likely tempos, for songs whose beat is unclear
 djc-tools check             check every song and chart
 djc-tools dist              build the game for players: a zip file and a folder in dist/
+djc-tools try-update        build two versions, to update one to the other without GitHub
 djc-tools sounds            pack the folder sounds/ into assets/sounds.bin
 djc-tools private           check that nothing in the project gives away who you are
 Run it in the project folder.";
@@ -37,6 +39,7 @@ fn main() -> Result<()> {
         "beat" => files.iter().try_for_each(|f| beat(f)),
         "check" => check(songs),
         "dist" => dist::make(),
+        "try-update" => try_update::run(),
         "sounds" => sounds::pack(),
         "private" => private::project(),
         _ => bail!("{HELP}"),

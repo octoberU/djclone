@@ -45,6 +45,8 @@ pub struct Settings {
     /// Show it behind the highway too, at night.
     pub backdrop: bool,
     pub show_fps: bool,
+    /// Look for a new version of the game at the start.
+    pub updates: bool,
     pub difficulty: Difficulty,
     pub input: InputConfig,
 }
@@ -67,6 +69,7 @@ impl Default for Settings {
             street: true,
             backdrop: true,
             show_fps: false,
+            updates: true,
             difficulty: Difficulty::Medium,
             input: InputConfig::default(),
         }

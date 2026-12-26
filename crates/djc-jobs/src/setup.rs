@@ -493,11 +493,14 @@ fn merge(from: &Path, to: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The error of Windows for a file that another program has open.
+const IN_USE: i32 = 32;
+
 /// Virus scanners hold on to new files for a moment.
-fn patiently<T>(what: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+pub(crate) fn patiently<T>(what: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
     for _ in 0..20 {
         match what() {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(IN_USE) => {
                 std::thread::sleep(Duration::from_millis(500))
             }
             done => return done,
@@ -506,7 +509,7 @@ fn patiently<T>(what: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
     what()
 }
 
-fn delete(folder: &Path) -> anyhow::Result<()> {
+pub(crate) fn delete(folder: &Path) -> anyhow::Result<()> {
     if folder.exists() {
         patiently(|| std::fs::remove_dir_all(folder)).with_context(|| folder.display().to_string())?;
     }

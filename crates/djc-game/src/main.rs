@@ -42,6 +42,9 @@ pub const VERSION: &str = match option_env!("DJC_BUILD") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
+/// Made by `djc-tools dist`. Other builds do not update themselves.
+pub const FOR_PLAYERS: bool = option_env!("DJC_BUILD").is_some();
+
 const HELP: &str = "djc-game [--root DIR] [--demo SONG] [--windowed] [--capture OUT_DIR [NAME...]]
   --root DIR       folder with assets/, songs/ and userdata/ (default: the program's, or one above it)
   --demo SONG      start with the game playing one song by itself (SONG is its folder name)
@@ -298,6 +301,11 @@ impl Program {
             log::warn!("{e}");
         }
         cx.window = handle(&window).unwrap_or(0);
+        if FOR_PLAYERS {
+            // Not earlier: should this version not start, the old one is still there.
+            djc_jobs::update::clean_up(&self.root);
+            cx.look_for_updates();
+        }
         let first: Box<dyn app::Screen> = match &self.demo {
             Some(id) => demo(&mut cx, id)?,
             None => Box::new(screens::Title::default()),
@@ -429,6 +437,10 @@ fn run() -> anyhow::Result<()> {
         start_log(None);
     }
     log::info!("DJ Clone {VERSION}");
+    if FOR_PLAYERS && !djc_jobs::update::enter(&root, VERSION)? {
+        log::info!("a newer version has replaced this one");
+        return Ok(());
+    }
     let events = EventLoop::new()?;
     djc_platform::boost_frame_thread();
     let mut program = Program { root, windowed, demo, stage: Stage::Closed, error: None };

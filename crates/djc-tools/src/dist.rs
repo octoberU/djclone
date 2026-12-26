@@ -7,40 +7,31 @@ use crate::licenses;
 use crate::private::Private;
 use anyhow::{Context, Result, ensure};
 use djc_audio::Pack;
+use djc_jobs::update::owns;
 use djc_song::Packer;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const NAME: &str = "DJ Clone";
+pub const NAME: &str = "DJ Clone";
 const READ_ME: &str = include_str!("../player/Read me.txt");
 /// Folders that a new build replaces. Older builds had the sounds in two of them.
 const REPLACED: [&str; 3] = ["art", "music", "sfx"];
 
 /// A file of the release: its path in the game's folder, and its contents.
-type File = (String, Vec<u8>);
+pub type File = (String, Vec<u8>);
 
 pub fn make() -> Result<()> {
     let root = std::env::current_dir()?;
     ensure!(root.join("assets/art").is_dir(), "run this in the project folder");
     let build = stamp(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
     let version = format!("{} build {build}", env!("CARGO_PKG_VERSION"));
-    let program = compile(&root, &version)?;
-
-    let read = |path: &Path| std::fs::read(path).with_context(|| path.display().to_string());
-    let text = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes();
-    let mut files: Vec<File> = vec![
-        (format!("{NAME}.exe"), read(&program)?),
-        ("Licenses.txt".into(), text(&licenses::collect(&root)?)),
-        ("Read me.txt".into(), text(&READ_ME.replace("{version}", &version))),
-    ];
-    files.push((Pack::FILE.into(), read(&root.join(Pack::FILE))?));
-    let mut art =
-        std::fs::read_dir(root.join("assets/art"))?.map(|e| Ok(e?.path())).collect::<Result<Vec<PathBuf>>>()?;
-    art.sort();
-    for path in art {
-        let name = path.file_name().context("a file without a name")?.to_string_lossy();
-        files.push((format!("assets/art/{name}"), read(&path)?));
+    let files = files(&root, &compile(&root, &version, None)?, &version)?;
+    for (name, _) in &files {
+        ensure!(
+            owns(name),
+            "{name} is not in the list of `djc-jobs/src/update/install.rs`, so no update would remove it"
+        );
     }
     let private = Private::here(&root);
     for (name, bytes) in &files {
@@ -66,7 +57,30 @@ pub fn make() -> Result<()> {
     Ok(())
 }
 
-fn pack(zip: &Path, files: &[File]) -> Result<()> {
+fn read(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).with_context(|| path.display().to_string())
+}
+
+/// Everything in the release.
+pub fn files(root: &Path, program: &Path, version: &str) -> Result<Vec<File>> {
+    let text = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes();
+    let mut files: Vec<File> = vec![
+        (format!("{NAME}.exe"), read(program)?),
+        ("Licenses.txt".into(), text(&licenses::collect(root)?)),
+        ("Read me.txt".into(), text(&READ_ME.replace("{version}", version))),
+    ];
+    files.push((Pack::FILE.into(), read(&root.join(Pack::FILE))?));
+    let mut art =
+        std::fs::read_dir(root.join("assets/art"))?.map(|e| Ok(e?.path())).collect::<Result<Vec<PathBuf>>>()?;
+    art.sort();
+    for path in art {
+        let name = path.file_name().context("a file without a name")?.to_string_lossy();
+        files.push((format!("assets/art/{name}"), read(&path)?));
+    }
+    Ok(files)
+}
+
+pub fn pack(zip: &Path, files: &[File]) -> Result<()> {
     let mut p = Packer::create(zip)?;
     for (name, bytes) in files {
         let packed = [".png", "sounds.bin"].iter().any(|e| name.to_ascii_lowercase().ends_with(e));
@@ -78,7 +92,7 @@ fn pack(zip: &Path, files: &[File]) -> Result<()> {
 
 /// Puts the files into the folder, over an older build. Songs, exports, scores and settings there stay.
 /// Returns false, and changes nothing, while the game runs from it.
-fn install(folder: &Path, files: &[File]) -> Result<bool> {
+pub fn install(folder: &Path, files: &[File]) -> Result<bool> {
     let program = folder.join(format!("{NAME}.exe"));
     // Windows does not allow writing to a running program.
     if program.exists() && std::fs::OpenOptions::new().write(true).open(&program).is_err() {
@@ -100,7 +114,7 @@ fn install(folder: &Path, files: &[File]) -> Result<bool> {
 }
 
 /// Date and time of a build, from seconds since 1970. In UTC, so it does not tell the time zone.
-fn stamp(seconds: u64) -> String {
+pub fn stamp(seconds: u64) -> String {
     let (mut day, minute) = (seconds / 86400, seconds / 60 % 1440);
     let leap = |y: u64| y.is_multiple_of(4) && !y.is_multiple_of(100) || y.is_multiple_of(400);
     let mut year = 1970;
@@ -117,8 +131,8 @@ fn stamp(seconds: u64) -> String {
     format!("{year}{:02}{:02}-{:02}{:02}", month + 1, day + 1, minute / 60, minute % 60)
 }
 
-/// Builds the game without debug info and local paths.
-fn compile(root: &Path, version: &str) -> Result<PathBuf> {
+/// Builds the game without debug info and local paths. `server` takes the place of GitHub, for `try-update`.
+pub fn compile(root: &Path, version: &str, server: Option<&str>) -> Result<PathBuf> {
     let mut flags = vec!["-Ctarget-feature=+crt-static".to_owned(), "-Clink-arg=/PDBALTPATH:%_PDB%".to_owned()];
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
@@ -132,7 +146,13 @@ fn compile(root: &Path, version: &str) -> Result<PathBuf> {
         }
     }
     let target = root.join("target/player");
-    let done = Command::new("cargo")
+    let mut command = Command::new("cargo");
+    match server {
+        Some(address) => command.env("DJC_UPDATE_SERVER", address),
+        // Whatever is set here, players only ever get updates from GitHub.
+        None => command.env_remove("DJC_UPDATE_SERVER"),
+    };
+    let done = command
         .args(["build", "--release", "-p", "djc-game", "--target-dir"])
         .arg(&target)
         // Overrides the flags in .cargo/config.toml.

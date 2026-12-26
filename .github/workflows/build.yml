@@ -79,7 +79,25 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: DJ-Clone
-      - run: gh release create $env:GITHUB_REF_NAME (Get-Item *.zip) --draft --verify-tag --generate-notes
+      # The game updates itself from the only zip file of the newest release, see docs/releasing.md.
+      - name: Put the zip file into the release
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tag = $env:GITHUB_REF_NAME
+          $zip = @(Get-Item *.zip)
+          if ($zip.Count -ne 1) { throw "there are $($zip.Count) zip files" }
+          # It exists already if the tag was made on GitHub's page for a new release, or if this runs again.
+          $names = gh release view $tag --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag $zip[0] --draft --verify-tag --generate-notes
+            exit $LASTEXITCODE
+          }
+          foreach ($old in $names | Where-Object { $_ -like '*.zip' }) {
+            gh release delete-asset $tag $old --yes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          gh release upload $tag $zip[0]
+          exit $LASTEXITCODE
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

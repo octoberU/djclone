@@ -10,6 +10,7 @@ use djc_audio::{AudioEngine, Backend, Clip, Music};
 use djc_core::FaderPos;
 use djc_gfx::{Shift, Style};
 use djc_input::{Button, Event, InputSystem, Kind, Snapshot};
+use djc_jobs::update::{Release, Updates};
 use djc_platform::host_time;
 use djc_song::{Library, ScoreBook, Song, Source};
 use djc_ui::{Align, Canvas, Desk, Face, Fonts, Vec2, rgb, vec2};
@@ -47,6 +48,7 @@ pub struct Cx {
     pub stretch: f32,
     /// Set when display settings changed and the window has to follow.
     pub display_changed: bool,
+    updates: Updates,
     /// Frames are being captured: nothing may depend on real time or devices.
     pub offline: bool,
 }
@@ -192,6 +194,7 @@ impl Cx {
             frame_time: 1.0 / 120.0,
             stretch: 1.0,
             display_changed: false,
+            updates: Updates::default(),
             offline,
         })
     }
@@ -208,6 +211,18 @@ impl Cx {
         if let Some(clip) = self.sfx.of(e) {
             self.audio.sfx(clip, 1.0, 0.0, 1.0);
         }
+    }
+
+    /// Looks for a new version in the background, unless the player does not want that. Only builds for players do.
+    pub fn look_for_updates(&self) {
+        if crate::FOR_PLAYERS && !self.offline && self.settings.updates {
+            self.updates.look(&self.root, crate::VERSION);
+        }
+    }
+
+    /// The new version, if there is one.
+    pub fn update(&self) -> Option<&Release> {
+        self.updates.found().filter(|_| self.settings.updates)
     }
 
     pub fn save_settings(&self) {

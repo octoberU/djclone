@@ -3,6 +3,7 @@
 mod alert;
 mod clipboard;
 mod dialog;
+mod page;
 mod paint;
 mod recycle;
 mod system;
@@ -152,6 +153,7 @@ pub use alert::alert;
 pub use clipboard::{clipboard_text, set_clipboard_text};
 pub use dialog::FilePicker;
 pub use imp::*;
+pub use page::open_page;
 pub use paint::{fill, paint, set_background};
 pub use recycle::Recycling;
 pub use system::{Chip, Sha256, calm_thread, free_space, graphics_chips, installed};

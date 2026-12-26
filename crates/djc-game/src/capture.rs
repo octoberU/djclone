@@ -171,6 +171,22 @@ fn shots(cx: &mut Cx, out: &Path, names: &[String]) -> anyhow::Result<Vec<Shot>>
         s.nav(cx, Nav::Down);
         add("menu", 2.0, Box::new(s));
     }
+    if wanted("menu-update") {
+        let new = djc_jobs::update::Release::pretend([0, 2, 0]);
+        let mut s = MainMenu::new();
+        s.offer(new.clone());
+        add("menu-update", 2.0, Box::new(s));
+        let mut s = MainMenu::new();
+        s.offer(new);
+        (0..5).for_each(|_| _ = s.nav(cx, Nav::Down));
+        add("menu-update-chosen", 2.0, Box::new(s));
+    }
+    if wanted("update") {
+        let new = djc_jobs::update::Release::pretend([0, 2, 0]);
+        add("update", 2.0, Box::new(UpdateScreen::posed(&new, None)));
+        let why = "DJ Clone is open twice. Close the other window";
+        add("update-failed", 2.0, Box::new(UpdateScreen::posed(&new, Some(why))));
+    }
     if wanted("songs") {
         add("songs", 2.0, Box::new(SongSelect::new(cx)));
     }
