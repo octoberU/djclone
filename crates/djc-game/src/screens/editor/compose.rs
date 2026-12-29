@@ -301,6 +301,17 @@ impl Editor {
                     highway.outline(c, n.lane, tempo.seconds(n.tick), tempo.seconds(n.tick + n.kind.len()), now, color);
                 }
                 flicks(chart, &part.spikes, tempo).iter().for_each(|s| highway.flick(c, s, now, Some(color)));
+                for (lane, cues) in [(Lane::Green, &part.mix_green), (Lane::Blue, &part.mix_blue)] {
+                    for s in cues {
+                        highway.outline_cue(
+                            c,
+                            lane,
+                            (tempo.seconds(s.tick), tempo.seconds(s.tick + s.len)),
+                            now,
+                            color,
+                        );
+                    }
+                }
                 for s in &part.free_fader {
                     highway.outline_mixing(c, tempo.seconds(s.tick), tempo.seconds(s.tick + s.len), now, color);
                 }
@@ -327,7 +338,6 @@ impl Editor {
                     k.notes.iter().for_each(|n| {
                         highway.ghost(
                             c,
-                            &mut cx.fonts,
                             n,
                             now,
                             if refused {
@@ -362,7 +372,12 @@ impl Editor {
             if refused {
                 outline(c, &part, theme::RED);
             } else {
-                let mixing = Chart { free_fader: part.free_fader.clone(), ..Default::default() };
+                let mixing = Chart {
+                    free_fader: part.free_fader.clone(),
+                    mix_green: part.mix_green.clone(),
+                    mix_blue: part.mix_blue.clone(),
+                    ..Default::default()
+                };
                 outline(c, &mixing, super::art::phrase_color(notes::Phrase::Mixing));
             }
             if let (Ok(Some(edit)), Some(first)) = (&p.change, part.fader.first()) {

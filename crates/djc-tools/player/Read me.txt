@@ -10,6 +10,15 @@ SONGS
 Put songs into the "songs" folder, as zip files or as folders. Sort them into folders of your own if you like.
 There is no need to unpack a zip file. New songs show up the next time you open the song list.
 
+For your own DJ Hero and DJ Hero 2 PS3 discs, place readable .iso files next to "DJ Clone.exe" and open Play.
+Your songs appear first, followed by separate DJ Hero and DJ Hero 2 sections. Highlight a mix to hear a preview.
+Turn the effects dial to show the alphabet and jump by letter. Use the platter to move one song at a time.
+Slide the crossfader left for an easier chart or right for a harder one. Only movement on the song list counts.
+Empty letters are skipped. Keep turning to move between User songs, DJ Hero and DJ Hero 2.
+Keep the ISOs there. The game reads them directly and leaves them out of Edit and exports.
+The first preview or play downloads vgmstream (4.6 MB) from GitHub to "%LOCALAPPDATA%\DJ Clone\decoders".
+After that disc mixes work offline. No disc data is sent anywhere.
+
 "Edit" in the main menu makes songs from your own music. The EXPORT button there packs a song into one zip file in
 the "exports" folder, ready to share.
 
@@ -38,7 +47,9 @@ Rewind               Spin the platter back   R
 Menus                D-pad, green, red       Arrows, Enter, Esc
 Pause                Start                   Esc
 
-Santroller turntables work over USB. "Test turntable" in the main menu shows what the game sees.
+Connect a PS3 or Santroller deck over USB or pair an Xbox 360 turntable with an Xbox 360 wireless receiver for Windows.
+Choose "Test turntable" to check the buttons, platter, dial and fader. Xbox 360 support was tested with simulated reports.
+If a direction is reversed, check "Reverse platter" or "Reverse crossfader" in Settings.
 If hits feel early or late, run Settings > Calibrate timing.
 
 

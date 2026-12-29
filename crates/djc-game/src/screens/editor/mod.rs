@@ -503,6 +503,9 @@ impl Screen for Editor {
         self.land(cx);
         self.refresh();
         if let Some((_, auto)) = &mut self.auto {
+            if let Some(music) = &self.transport.music {
+                auto.highway_mut().mix_cues(music, !cx.offline);
+            }
             auto.highway_mut().trial = self.trial.filter(|_| self.assist.is_some());
             auto.face(cx.settings.lane_speed, cx.settings.input.flipped);
             let events = auto.go(self.transport.at(), dt, self.transport.playing());

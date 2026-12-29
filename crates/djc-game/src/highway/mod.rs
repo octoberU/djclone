@@ -10,11 +10,13 @@ mod track;
 pub mod zones;
 
 use camera::{FAR, NEAR, PLAY_ANGLE, TURN_RATE, UNIT};
-use djc_core::{Compiled, CompiledNote, CompiledSpike, Event, FaderPos, Lane, LaneState, NoteKind, Phase, Session};
+use djc_core::{
+    Compiled, CompiledNote, CompiledSpike, Event, FaderPos, Lane, LaneState, NoteKind, Phase, ScratchDir, Session,
+};
 use djc_ui::anim::{Ease, Spring};
 use djc_ui::{Beam, Canvas, Color, Fonts, Paint, ShapeKind, Vec2, rgb, vec2};
 use draw::{ALONG, along};
-use effects::{Dice, Effects};
+use effects::Effects;
 use notes::Skin;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -84,6 +86,9 @@ impl Tone {
 pub struct Highway {
     chart: Arc<Compiled>,
     track: Track,
+    cue_source: std::sync::Weak<djc_audio::Music>,
+    cue_due: Option<f32>,
+    pending_cues: Option<std::sync::mpsc::Receiver<Vec<track::Hint>>>,
     beats: Vec<f64>,
     /// Length of the longest note, in seconds.
     longest: f64,
@@ -95,8 +100,8 @@ pub struct Highway {
     slide: [Spring; 3],
     press: [Spring; 3],
     tone: [Tone; 3],
-    /// Seconds until a scratch emits more arrows.
-    spray: f32,
+    /// Indices of the chart notes sharing each scratch strip.
+    scratches: Vec<Vec<usize>>,
     glitter: f32,
     /// Where the knobs of green and blue were lately, where the crossfader is free. By song time.
     trail: VecDeque<(f64, [f32; 2])>,
@@ -136,7 +141,11 @@ impl Highway {
         let end = chart.tempo.beat(chart.end) as i32 + 16;
         let beats = (0..end).map(|b| chart.tempo.seconds(b * djc_core::PPQ)).collect();
         Self {
+            scratches: scratch_runs(&chart),
             track: Track::new(&chart),
+            cue_source: Default::default(),
+            cue_due: None,
+            pending_cues: None,
             beats,
             longest: chart.notes.iter().map(|n| n.end - n.start).fold(0.0, f64::max),
             chart,
@@ -146,7 +155,6 @@ impl Highway {
             slide: [Spring::new(0.0, 7.0, 0.85); 3],
             press: [Spring::new(0.0, 14.0, 0.7); 3],
             tone: [Tone::of(LaneState::Waiting); 3],
-            spray: 0.0,
             glitter: 0.0,
             trail: VecDeque::new(),
             euphoria: 0.0,
@@ -157,6 +165,38 @@ impl Highway {
             clock: 0.0,
             trial: None,
             awake: false,
+        }
+    }
+
+    /// Recompute only when a user mix changes. The editor may still be
+    /// rendering the stems, so keep that work off the display thread.
+    pub fn mix_cues(&mut self, music: &Arc<djc_audio::Music>, background: bool) {
+        if self.chart.free_fader.is_empty() {
+            return;
+        }
+        if !self.cue_source.ptr_eq(&Arc::downgrade(music)) {
+            self.cue_source = Arc::downgrade(music);
+            self.pending_cues = None;
+            // Wait for live edits to settle instead of starting a render per drag event.
+            self.cue_due = background.then_some(self.clock + 0.1);
+            if !background {
+                self.track.hints = track::hints(&self.chart, Some(music));
+            }
+        }
+        if self.cue_due.is_some_and(|due| self.clock >= due) {
+            self.cue_due = None;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (chart, music) = (self.chart.clone(), music.clone());
+            std::thread::spawn(move || {
+                _ = tx.send(track::hints(&chart, Some(&music)));
+            });
+            self.pending_cues = Some(rx);
+        }
+        if let Some(rx) = &self.pending_cues
+            && let Ok(hints) = rx.try_recv()
+        {
+            self.track.hints = hints;
+            self.pending_cues = None;
         }
     }
 
@@ -254,10 +294,10 @@ impl Highway {
     }
 
     /// Draws a note that is not in the chart, such as the one a click would place.
-    pub fn ghost(&self, c: &mut Canvas, fonts: &mut Fonts, note: &CompiledNote, now: f64, strength: f32) {
+    pub fn ghost(&self, c: &mut Canvas, note: &CompiledNote, now: f64, strength: f32) {
         self.facing(c, |c| {
             c.fade(strength);
-            self.note(c, fonts, note, &NoteLook::new(note.phrase.is_some()), now);
+            self.note(c, note, &NoteLook::new(note.phrase.is_some()), now);
         });
     }
 
@@ -276,6 +316,13 @@ impl Highway {
                 &Paint::from(color.fade(0.12)).stroke(4.0, color).glow(8.0, color.fade(0.4)),
             )
         });
+    }
+
+    pub fn outline_cue(&self, c: &mut Canvas, lane: Lane, span: (f64, f64), now: f64, color: Color) {
+        let angles = (self.angle(span.0, now), self.angle(span.1, now));
+        let paint = Paint::from(color.fade(0.25)).stroke(3.0, color);
+        let r = track::radius(lane, FaderPos::Center) + track::throw(lane) / UNIT;
+        self.facing(c, |c| draw::sector(c, r, angles, 0.0, 16.0, 6.0, &paint));
     }
 
     /// Outlines a zone where the crossfader is free.
@@ -330,6 +377,8 @@ impl Highway {
             }
         };
         match *e {
+            // The button arms a scratch. Give feedback on the actual stroke.
+            Event::NoteHit { index, .. } if self.chart.notes[index].kind.dir().is_some() => {}
             Event::NoteHit { index, lane, .. } => {
                 let (at, r) = (self.receptor(lane), self.knob_radius(lane));
                 self.fx.hit(at, r, color(index));
@@ -358,9 +407,9 @@ impl Highway {
                     self.tone[lane.index()].pulse = 0.0;
                 }
             }
-            Event::ScratchStep { index, lane, .. } => {
-                let (at, r) = (self.receptor(lane), self.knob_radius(lane));
-                self.fx.stroke(at, r, away(lane), color(index));
+            Event::ScratchStep { lane, dir, .. } => {
+                let tint = if burning { palette::SPARK } else { palette::vivid(lane) };
+                self.fx.stroke(self.receptor(lane), self.knob_radius(lane), away(lane), dir, tint);
                 self.tone[lane.index()].pulse = 0.0;
             }
             Event::FadeHit { index, .. } => {
@@ -432,7 +481,15 @@ impl Highway {
             let away = track::radius(lane, session.fader()) != track::radius(lane, self.chart.fader_at(session.time()));
             self.tone[i].update(dt, state, session.mix_lost() && (away || silent));
         }
-        self.scratching(dt, session);
+        if let Some(dir) = session.platter_direction()
+            && let Some(n) = crate::rub::scratching(session)
+        {
+            let color = if self.euphoria > 0.5 { palette::SPARK } else { palette::vivid(n.lane) };
+            self.fx.spray(self.receptor(n.lane), away(n.lane), dir, color);
+            if matches!(n.kind, NoteKind::FreeScratch { .. }) {
+                self.tone[n.lane.index()].pulse = 0.0;
+            }
+        }
         self.mixing(dt, session);
         let toward = |v: f32, on: bool, up: f32, down: f32| {
             if on { (v + dt / up).min(1.0) } else { (v - dt / down).max(0.0) }
@@ -445,29 +502,6 @@ impl Highway {
             EDGES.iter().for_each(|e| self.fx.crawl(e.0, palette::SPARK));
         }
         self.meter.update(dt, session);
-    }
-
-    /// Emits arrows and haze from a scratch while the platter turns.
-    fn scratching(&mut self, dt: f32, session: &Session) {
-        self.spray -= dt;
-        if self.spray > 0.0 || !session.spinning() {
-            return;
-        }
-        self.spray = 0.035;
-        let near = self.chart.notes.partition_point(|n| n.start <= session.time() + 0.2);
-        let busy = (0..near)
-            .rev()
-            .take(64)
-            .find(|&i| session.note(i).phase == Phase::Active && self.chart.notes[i].kind.scratches());
-        if let Some(i) = busy {
-            let lane = self.chart.notes[i].lane;
-            let color = match self.chart.notes[i].phrase {
-                _ if self.euphoria > 0.5 => palette::SPARK,
-                Some(_) => rgb(0xb4baff),
-                None => palette::vivid(lane),
-            };
-            self.fx.spray(self.receptor(lane), away(lane), color);
-        }
     }
 
     /// Remembers the way of the crossfader where it is free, and lets the lanes that are heard glitter.
@@ -485,10 +519,13 @@ impl Highway {
         }
         self.glitter -= dt;
         if self.glitter <= 0.0 {
-            self.glitter = 0.05;
+            self.glitter = 0.024;
             for lane in [Lane::Green, Lane::Blue].into_iter().filter(|&l| session.lane_audible(l)) {
                 let color = if self.euphoria > 0.5 { palette::SPARK } else { palette::vivid(lane) };
                 self.fx.glitter(self.receptor(lane), color);
+                if self.slide[lane.index()].value.abs() > 35.0 {
+                    self.fx.glitter(self.receptor(lane), color);
+                }
             }
         }
     }
@@ -532,8 +569,14 @@ impl Highway {
         self.freestyles(c, session, now);
         self.free_mixes(c, session, now);
         LANES.iter().for_each(|&l| notes::pocket(c, l));
-        // Lanes whose knob is not where the chart wants it.
         let free = self.chart.free_at(now).is_some();
+        if free && session.free_fader().is_some() {
+            for lane in [Lane::Green, Lane::Blue] {
+                let skin = Skin::new(lane, false, false).bleach(self.euphoria);
+                notes::mix_glow(c, self.knob_radius(lane), skin, self.mix_light(lane, session));
+            }
+        }
+        // Lanes whose knob is not where the chart wants it.
         let away =
             LANES.map(|l| !free && track::radius(l, session.mix()) != track::radius(l, self.chart.fader_at(now)));
         let wrong = |l: Lane| session.mix_lost() && away[l.index()];
@@ -546,7 +589,7 @@ impl Highway {
         });
         self.fx.draw_under(c);
         let zones = self.zones(session, now);
-        self.notes(c, fonts, session, now);
+        self.notes(c, session, now);
         zones.iter().for_each(|z| zones::arc(c, z));
         self.meter.draw(c, fonts, session);
         self.fx.draw(c, fonts);
@@ -770,18 +813,88 @@ impl Highway {
         }
     }
 
-    fn notes(&self, c: &mut Canvas, fonts: &mut Fonts, session: &Session, now: f64) {
+    fn scratch_path(&self, lane: Lane, start: f64, end: f64, now: f64) -> notes::Path {
+        let r = track::radius(lane, self.chart.fader_at(start));
+        let mut path = notes::Path { start: r, bends: vec![] };
+        let mut previous = r;
+        let fades = &self.chart.fader;
+        let from = fades.partition_point(|f| f.time <= start);
+        for f in fades[from..].iter().take_while(|f| f.time < end) {
+            let next = track::radius(lane, f.pos);
+            if next != previous {
+                path.bends.push((self.angle(f.time, now), next));
+                previous = next;
+            }
+        }
+        path
+    }
+
+    fn notes(&self, c: &mut Canvas, session: &Session, now: f64) {
         let all = &self.chart.notes;
         let from = all.partition_point(|n| n.start < now - self.longest - 1.0);
         let to = all.partition_point(|n| n.start < now + self.ahead());
+        // Each run keeps its original geometry as its leading end is consumed.
+        // Each symbol keeps its own timing and hit state.
+        let mut strokes = Vec::new();
+        for run in self.scratches.iter().take_while(|run| run[0] < to) {
+            if run[run.len() - 1] < from {
+                continue;
+            }
+            strokes.clear();
+            let mut first = None;
+            for &index in run {
+                let n = &all[index];
+                let state = session.note(index);
+                let Some(dir) = n.kind.dir() else { continue };
+                // The judge can still accept late input after the strip has
+                // reached the needle. Only its unplayed length is visible.
+                let passed = state.phase == Phase::Hit || n.end <= now;
+                if dir == ScratchDir::Any || matches!(n.kind, NoteKind::SlowScratch { .. }) {
+                    if !passed {
+                        first.get_or_insert(index);
+                    }
+                    let angle = self.angle(n.start, now);
+                    strokes.push(notes::Stroke { angle, dir, hit: passed, end: Some(self.angle(n.end, now)) });
+                    continue;
+                }
+                for (interval, &done) in n.steps.windows(2).zip(&state.steps) {
+                    let time = interval[0];
+                    let hit = done || passed || interval[1] <= now;
+                    if !hit {
+                        first.get_or_insert(index);
+                    }
+                    strokes.push(notes::Stroke { angle: self.angle(time, now), dir, hit, end: None });
+                }
+            }
+            let Some(index) = first else { continue };
+            let n = &all[index];
+            let path = self.scratch_path(n.lane, all[run[0]].start, all[run[run.len() - 1]].end, now);
+            let missed = session.note(index).phase == Phase::Missed;
+            let white = n.phrase.is_some_and(|p| session.phrase_alive(p));
+            let skin = Skin::new(n.lane, white, missed).bleach(if missed { 0.0 } else { self.euphoria });
+            let r = track::radius(n.lane, self.chart.fader_at(n.start));
+            c.scope(|c| {
+                if let Some(trial) = self.trial.filter(|t| n.start >= t.from - 1e-6) {
+                    let (size, strength) = trial.look(n.start - now);
+                    let at = camera::screen(r, self.angle(n.start, now).max(PLAY_ANGLE), 0.0);
+                    c.scale_at(at, size, size).fade(strength);
+                }
+                c.fade(if missed { 0.55 } else { 1.0 });
+                notes::scratch(c, &path, &strokes, skin);
+            });
+        }
         for (index, n) in all[from..to].iter().enumerate().map(|(i, n)| (i + from, n)).rev() {
             let state = session.note(index);
-            if n.kind.is_free() || state.phase == Phase::Hit || self.angle(n.end, now) < NEAR - 0.03 {
+            if n.kind.is_free()
+                || matches!(n.kind, NoteKind::Scratch { .. } | NoteKind::SlowScratch { .. })
+                || state.phase == Phase::Hit
+                || self.angle(n.end, now) < NEAR - 0.03
+            {
                 continue;
             }
             let look = NoteLook { white: n.phrase.is_some_and(|p| session.phrase_alive(p)), phase: state.phase };
             let Some(trial) = self.trial.filter(|t| n.start >= t.from - 1e-6) else {
-                self.note(c, fonts, n, &look, now);
+                self.note(c, n, &look, now);
                 continue;
             };
             let (size, strength) = trial.look(n.start - now);
@@ -790,7 +903,7 @@ impl Highway {
                 let at = camera::screen(r, self.angle(n.start, now).max(PLAY_ANGLE), 0.0);
                 c.scope(|c| {
                     c.scale_at(at, size, size).fade(strength);
-                    self.note(c, fonts, n, &look, now);
+                    self.note(c, n, &look, now);
                 });
             }
         }
@@ -824,25 +937,36 @@ impl Highway {
         seen.map(move |z| (self.angle(z.0, now), self.angle(z.1, now))).filter(|z| z.1 > NEAR - 0.03)
     }
 
+    fn mix_light(&self, lane: Lane, session: &Session) -> f32 {
+        if !session.lane_audible(lane) {
+            return 0.0;
+        }
+        0.55 + 0.45 * (-5.0 * self.tone[lane.index()].pulse).exp()
+    }
+
     fn free_mixes(&self, c: &mut Canvas, session: &Session, now: f64) {
-        for (i, angles) in self.free_faders(now).enumerate() {
+        for angles in self.free_faders(now) {
             let playing = angles.0 <= PLAY_ANGLE && angles.1 > PLAY_ANGLE && session.free_fader().is_some();
             let shown = self.trial.map_or(1.0, |t| t.look(((angles.0 - PLAY_ANGLE) / TURN_RATE / self.speed) as f64).1);
             c.scope(|c| {
                 c.fade(shown);
                 for lane in [Lane::Green, Lane::Blue] {
                     let skin = Skin::new(lane, false, false).bleach(self.euphoria);
-                    let on = playing && session.lane_audible(lane);
-                    let lit = if on { 0.25 + 0.75 * (-5.0 * self.tone[lane.index()].pulse).exp() } else { 0.0 };
+                    let lit = if playing { self.mix_light(lane, session) } else { 0.0 };
                     notes::mixing(c, lane, angles, skin, lit);
+                    let selected = if playing {
+                        (self.slide[lane.index()].value / track::throw(lane)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     let hints = self.track.hints.iter().filter(|h| h.lane == lane && h.from < now + self.ahead());
                     for h in hints {
                         let at = (self.angle(h.from, now).max(angles.0), self.angle(h.to, now).min(angles.1));
                         // Behind the knobs is what the player made of it.
-                        notes::stripe(c, lane, (at.0.max(PLAY_ANGLE), at.1), skin);
+                        notes::stripe(c, lane, (at.0.max(PLAY_ANGLE), at.1), skin, selected);
                     }
                 }
-                if i == 0 {
+                if angles.0 < PLAY_ANGLE {
                     self.draw_trail(c, angles, now);
                 }
             });
@@ -853,21 +977,31 @@ impl Highway {
     fn draw_trail(&self, c: &mut Canvas, zone: (f32, f32), now: f64) {
         for (k, lane) in [Lane::Green, Lane::Blue].into_iter().enumerate() {
             let look = palette::beam(lane).mix(palette::EUPHORIA, self.euphoria);
-            let places = self.trail.iter().map(|t| (self.angle(t.0, now), t.1[k]));
-            let places: Vec<Vec2> = places
-                .filter(|p| p.0 > (NEAR - 0.02).max(zone.0) && p.0 < PLAY_ANGLE.min(zone.1))
-                .map(|p| camera::screen(p.1, p.0, 0.002))
-                .collect();
-            for w in places.windows(2) {
-                c.line(w[0], w[1], 13.0, Paint::from(look.band.fade(0.75)).glow(8.0, look.light));
-            }
-            for w in places.windows(2) {
-                c.line(w[0], w[1], 5.0, Paint::from(look.core));
-            }
+            // One curved mesh per layer avoids bright dots where line segments
+            // overlap, even at high refresh rates or partway through a slide.
+            let ribbon = |c: &mut Canvas, half: f32, paint: Paint| {
+                let width = half + paint.soft + paint.glow.0 + 2.0;
+                let rows = self.trail.iter().filter_map(|&(time, radii)| {
+                    let a = self.angle(time, now);
+                    if a < zone.0.max(NEAR - 0.02) || a > zone.1.min(PLAY_ANGLE) {
+                        return None;
+                    }
+                    let edge = |x| (camera::point(radii[k] - x / UNIT, a, 0.002), vec2(x, along(a)));
+                    Some(([edge(-width), edge(width)], camera::haze(a)))
+                });
+                c.strip(ShapeKind::Rect, vec2(half, ALONG), 0.0, [0.0; 4], &paint, rows);
+            };
+            // The dark wake spans the ring. Only its two edges emit light.
+            ribbon(
+                c,
+                48.0,
+                Paint::from(rgb(0x010205).fade(0.94)).stroke(4.2, look.core).glow(14.0, look.band.fade(0.85)),
+            );
+            ribbon(c, 48.0, Paint::none().stroke(9.0, look.band.fade(0.34)).soft(7.0).additive());
         }
     }
 
-    fn note(&self, c: &mut Canvas, fonts: &mut Fonts, n: &CompiledNote, look: &NoteLook, now: f64) {
+    fn note(&self, c: &mut Canvas, n: &CompiledNote, look: &NoteLook, now: f64) {
         let active = look.phase == Phase::Active;
         let missed = look.phase == Phase::Missed;
         let skin = Skin::new(n.lane, look.white, missed).bleach(if missed { 0.0 } else { self.euphoria });
@@ -875,12 +1009,21 @@ impl Highway {
         let r = track::radius(n.lane, self.chart.fader_at(n.start));
         c.scope(|c| {
             c.fade(if missed { 0.55 } else { 1.0 });
-            if let NoteKind::Scratch { dir, .. } = n.kind {
-                let steps: Vec<f32> = n.steps[..n.steps.len() - 1].iter().map(|&t| self.angle(t, now)).collect();
-                return notes::scratch(c, fonts, r, &steps, dir, skin, active);
-            }
-            if let NoteKind::SlowScratch { dir, .. } = n.kind {
-                return notes::slow_scratch(c, r, (a, b), dir, skin, active);
+            if let Some(dir) = n.kind.dir() {
+                // A single proposed note in the editor has no neighbors yet.
+                if n.end <= now {
+                    return;
+                }
+                let path = self.scratch_path(n.lane, n.start, n.end, now);
+                let steps = if dir == ScratchDir::Any || matches!(n.kind, NoteKind::SlowScratch { .. }) {
+                    vec![notes::Stroke { angle: a, dir, hit: false, end: Some(b) }]
+                } else {
+                    n.steps[..n.steps.len() - 1]
+                        .iter()
+                        .map(|&t| notes::Stroke { angle: self.angle(t, now), dir, hit: false, end: None })
+                        .collect()
+                };
+                return notes::scratch(c, &path, &steps, skin);
             }
             // While played, the head waits on the receptor.
             if active {
@@ -890,14 +1033,39 @@ impl Highway {
                 NoteKind::Freestyle { .. } => notes::freestyle(c, r, (a, b), skin, 0.0),
                 NoteKind::Hold { .. } => notes::hold(c, r, (a, b), skin, active),
                 NoteKind::FreeScratch { .. } => {
-                    let mut dice = Dice::new((self.clock * 40.0) as u32 + 1);
-                    let shake = std::array::from_fn(|_| vec2(dice.range(-16.0, 16.0), dice.range(-16.0, 16.0)));
-                    notes::free_scratch(c, fonts, r, (a, b), skin, active, shake);
+                    let lit = if active { (-5.0 * self.tone[n.lane.index()].pulse).exp() } else { 0.0 };
+                    notes::free_scratch(c, r, (a, b), skin, active, lit);
                 }
                 _ => notes::gem(c, r, a, skin),
             }
         });
     }
+}
+
+/// DJ Hero uses touching strokes. DJ Hero 2 also leaves an eighth of a
+/// beat between short arrows. Join by chart time, independent of scroll speed.
+fn scratch_runs(chart: &Compiled) -> Vec<Vec<usize>> {
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut previous: [Option<usize>; 3] = [None; 3];
+    for (i, n) in chart.notes.iter().enumerate() {
+        let last = &mut previous[n.lane.index()];
+        let Some(dir) = n.kind.dir() else {
+            *last = None;
+            continue;
+        };
+        if let Some(run) = *last {
+            let prev = &chart.notes[*runs[run].last().unwrap()];
+            let gap = chart.tempo.beat(n.start) - chart.tempo.beat(prev.end);
+            let same_kind = (dir == ScratchDir::Any) == (prev.kind.dir() == Some(ScratchDir::Any));
+            if same_kind && gap <= 0.125 + 1e-6 {
+                runs[run].push(i);
+                continue;
+            }
+        }
+        *last = Some(runs.len());
+        runs.push(vec![i]);
+    }
+    runs
 }
 
 /// How far along a note is, and whether its phrase still burns.
@@ -970,6 +1138,180 @@ impl Joint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn freestyle_trails_follow_the_knobs_and_stop_at_the_zone_boundary() {
+        use djc_core::{Action, Chart, Input, PPQ, Rules, Span, TempoMap};
+        let chart = Chart { free_fader: vec![Span { tick: 0, len: 4 * PPQ }], ..Default::default() };
+        let compiled = chart.compile(&TempoMap::constant(120.0, 0.0)).unwrap();
+        let mut h = Highway::new(Arc::new(compiled));
+        let mut session = Session::new(h.chart.clone(), Rules::default());
+        session.input(Input { time: 0.0, action: Action::Fader(FaderPos::Left) });
+        for i in 1..=18 {
+            session.advance(i as f64 / 60.0);
+            h.update(1.0 / 60.0, &session);
+        }
+        let mut c = Canvas::new(vec2(1920.0, 1200.0));
+        let zone = h.free_faders(session.time()).next().unwrap();
+        h.draw_trail(&mut c, zone, session.time());
+        assert_eq!(c.shapes.len(), 4);
+        assert!(h.trail.back().unwrap().1[0] > h.trail.front().unwrap().1[0]);
+        assert!(c.vertices.iter().all(|v| v.pos.iter().all(|a| a.is_finite())));
+        session.advance(2.6);
+        h.update(0.016, &session);
+        assert!(h.trail.is_empty());
+    }
+
+    #[test]
+    fn scratch_art_stops_at_the_hit_line_even_during_late_input() {
+        use djc_core::{Action, Chart, Input, Note, PPQ, Rules, TempoMap};
+        let len = PPQ;
+        for kind in [
+            NoteKind::Scratch { len, step: len, dir: ScratchDir::Up },
+            NoteKind::Scratch { len, step: PPQ / 4, dir: ScratchDir::Any },
+            NoteKind::SlowScratch { len, dir: ScratchDir::Down },
+            NoteKind::FreeScratch { len },
+        ] {
+            let chart = Chart { notes: vec![Note { tick: 0, lane: Lane::Blue, kind }], ..Default::default() };
+            let mut h = Highway::new(Arc::new(chart.compile(&TempoMap::constant(120.0, 0.0)).unwrap()));
+            h.speed = 1.85;
+            for held in [false, true] {
+                let mut session = Session::new(h.chart.clone(), Rules::default());
+                if held {
+                    session.input(Input { time: 0.0, action: Action::Down(Lane::Blue) });
+                }
+                for frame in 0..=65 {
+                    let t = frame as f64 / 120.0;
+                    session.advance(t);
+                    let mut c = Canvas::new(vec2(1920.0, 1200.0));
+                    h.notes(&mut c, &session, t);
+                    assert_eq!(c.vertices.is_empty(), t >= 0.5, "{kind:?} at {t}");
+                    for v in &c.vertices {
+                        let [x, y, w] = v.pos;
+                        let (_, angle) = camera::unproject(vec2(x / w, y / w)).unwrap();
+                        // The strip mesh includes transparent padding for the
+                        // shader's glow. No part of the solid face may pass.
+                        let shape = &c.shapes[v.shape as usize];
+                        let pad = shape.params[1] + shape.params[2] + 2.0;
+                        assert!((PLAY_ANGLE - angle) * ALONG <= pad + 0.1, "{kind:?} at {t}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_checkpoint_does_not_cut_a_bidirectional_strip_short() {
+        use djc_core::{Action, Chart, Input, Note, PPQ, Rules, TempoMap};
+        let len = PPQ / 2;
+        let chart = Chart {
+            notes: vec![Note {
+                tick: 0,
+                lane: Lane::Blue,
+                kind: NoteKind::Scratch { len, step: len, dir: ScratchDir::Any },
+            }],
+            ..Default::default()
+        };
+        let compiled = chart.compile(&TempoMap::constant(135.0, 0.0)).unwrap();
+        let mut h = Highway::new(Arc::new(compiled));
+        h.speed = 1.85;
+        let mut session = Session::new(h.chart.clone(), Rules::default());
+        let render = |s: &Session| {
+            let mut c = Canvas::new(vec2(1920.0, 1200.0));
+            h.notes(&mut c, s, s.time());
+            c.shapes.len()
+        };
+        session.input(Input { time: 0.0, action: Action::Down(Lane::Blue) });
+        session.input(Input { time: 0.04, action: Action::Motion(4) });
+        session.advance(0.08);
+        assert_eq!(session.note(0).steps, [true]);
+        let partial = render(&session);
+        assert!(partial > 0);
+        session.advance(0.18);
+        assert!(render(&session) < partial);
+        session.advance(0.23);
+        assert_eq!(render(&session), 0);
+    }
+
+    #[test]
+    fn connected_scratch_runs_follow_fader_changes_and_preserve_separate_hits() {
+        use djc_core::{Chart, FaderChange, Note, PPQ, Rules, TempoMap};
+        let len = PPQ / 8;
+        let arrow = |tick, lane, dir| Note { tick, lane, kind: NoteKind::Scratch { len, step: len, dir } };
+        let mut chart = Chart::default();
+        // Six short strokes lead directly into a sustain with two elbows.
+        for i in 0..6 {
+            chart.notes.push(arrow(i * len, Lane::Green, if i % 2 == 0 { ScratchDir::Down } else { ScratchDir::Up }));
+        }
+        chart.notes.push(Note {
+            tick: 6 * len,
+            lane: Lane::Green,
+            kind: NoteKind::SlowScratch { len: PPQ, dir: ScratchDir::Down },
+        });
+        for (i, pos) in [(8, FaderPos::Left), (12, FaderPos::Center), (16, FaderPos::Right), (18, FaderPos::Center)] {
+            chart.fader.push(FaderChange { tick: i * len, pos });
+        }
+        // An eighth-beat gap and a tap on another lane do not break a strip.
+        chart.notes.extend([
+            arrow(16 * len, Lane::Blue, ScratchDir::Down),
+            Note { tick: 17 * len, lane: Lane::Red, kind: NoteKind::Tap },
+            arrow(18 * len, Lane::Blue, ScratchDir::Up),
+            arrow(20 * len, Lane::Blue, ScratchDir::Down),
+            arrow(23 * len, Lane::Blue, ScratchDir::Up),
+            arrow(24 * len, Lane::Blue, ScratchDir::Any),
+        ]);
+        let compiled = chart.compile(&TempoMap::constant(95.0, 0.0)).unwrap();
+        let h = Highway::new(Arc::new(compiled));
+        assert_eq!(h.scratches, [vec![0, 1, 2, 3, 4, 5, 6], vec![7, 9, 10], vec![11], vec![12]]);
+        let path = |a: usize, b: usize| {
+            h.scratch_path(h.chart.notes[a].lane, h.chart.notes[a].start, h.chart.notes[b].end, 0.0)
+        };
+        let green = path(0, 6);
+        assert_eq!(green.bends.len(), 2);
+        assert_ne!(green.start, green.bends[0].1);
+        assert_eq!(green.start, green.bends[1].1);
+        assert_eq!(path(7, 10).bends.len(), 1);
+        let mut session = Session::new(h.chart.clone(), Rules::default());
+        for input in djc_core::perfect_run(&h.chart) {
+            session.input(input);
+        }
+        session.advance(h.chart.end + 1.0);
+        for run in &h.scratches {
+            for &index in run {
+                assert_eq!(session.note(index).phase, Phase::Hit);
+            }
+        }
+    }
+
+    #[test]
+    fn scratch_arrows_fit_their_spacing_and_stay_cleared_after_release() {
+        use djc_core::{Action, Chart, Input, Note, PPQ, Rules, ScratchDir, TempoMap};
+        let len = PPQ / 8;
+        let notes = (0..5)
+            .map(|i| {
+                let dir = if i % 2 == 0 { ScratchDir::Up } else { ScratchDir::Down };
+                Note { tick: i * len, lane: Lane::Blue, kind: NoteKind::Scratch { len, step: len, dir } }
+            })
+            .collect();
+        let chart = Chart { notes, ..Default::default() }.compile(&TempoMap::constant(135.0, 0.0)).unwrap();
+        let h = Highway::new(Arc::new(chart));
+        let mut session = Session::new(h.chart.clone(), Rules::default());
+        assert_eq!(h.scratches, [vec![0, 1, 2, 3, 4]]);
+        let render = |s: &Session| {
+            let mut c = Canvas::new(vec2(1920.0, 1200.0));
+            h.notes(&mut c, s, s.time());
+            c.shapes.len()
+        };
+        session.input(Input { time: 0.0, action: Action::Down(Lane::Blue) });
+        session.advance(0.01);
+        let before = render(&session);
+        session.input(Input { time: 0.015, action: Action::Motion(3) });
+        let cleared = render(&session);
+        assert!(cleared > 0 && cleared < before);
+        session.input(Input { time: 0.04, action: Action::Up(Lane::Blue) });
+        assert_eq!(session.note(0).phase, Phase::Pending);
+        assert_eq!(render(&session), cleared);
+    }
 
     #[test]
     fn a_flipped_highway_is_a_mirror_image() {

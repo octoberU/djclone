@@ -148,8 +148,8 @@ fn deck_events() -> Vec<Event> {
         release(Left),
         Kind::Effects(0.0),
         Kind::Effects(0.45),
-        Kind::Fader { position: 0.0, zone: FaderPos::Center },
-        Kind::Fader { position: 0.82, zone: FaderPos::Right },
+        Kind::Fader { position: 0.0, delta: 0.0, zone: FaderPos::Center },
+        Kind::Fader { position: 0.82, delta: 0.82, zone: FaderPos::Right },
         press(Euphoria),
         press(Green),
         press(Blue),
@@ -210,7 +210,7 @@ fn shots(cx: &mut Cx, out: &Path, names: &[String]) -> anyhow::Result<Vec<Shot>>
         }
     }
     // A real song shows more than the silent sampler.
-    let work = cx.library.songs.first().unwrap_or(&song).dir.clone();
+    let work = cx.library.songs.iter().find(|s| s.dir.is_dir()).unwrap_or(&song).dir.clone();
     for (tab, name) in [
         (Tab::Compose, "edit-compose"),
         (Tab::Mix, "edit-mix"),
@@ -325,6 +325,14 @@ fn shots(cx: &mut Cx, out: &Path, names: &[String]) -> anyhow::Result<Vec<Shot>>
     }
     if wanted("loading") {
         add("loading", 1.0, Box::new(Play::new(cx, &song, Difficulty::Hard, Mode::Demo)?));
+    }
+    // Inspect an exact frame from a library chart, for example mix-djh1-331-expert-20.35.
+    for name in names.iter().filter(|n| n.starts_with("mix-")) {
+        let (id, difficulty, at) = mix_spec(&name[4..])?;
+        let mix = cx.library.songs.iter().find(|s| s.id == id).context("unknown mix")?.clone();
+        let mut p = Play::new(cx, &mix, difficulty, Mode::Demo)?;
+        p.skip_to(cx, at);
+        add(name, 0.0, Box::new(Still(p)));
     }
     // Any other moment can be asked for by name, such as `play-08.35`.
     let asked = names.iter().filter_map(|n| n.strip_prefix("play-")?.parse().ok());
@@ -562,7 +570,7 @@ fn film(
     seconds: f32,
     mut press: impl FnMut(&mut App, f32) -> Vec<Event>,
 ) -> anyhow::Result<()> {
-    const RATE: u32 = 60;
+    let rate = if name.starts_with("film-disc-") { 30 } else { 60 };
     let path = out.join(format!("{name}.mp4"));
     let silent = out.join(format!("{name}-silent.mp4"));
     let mut coder = std::process::Command::new("ffmpeg")
@@ -577,7 +585,7 @@ fn film(
             "-s",
             &format!("{}x{}", SIZE.0, SIZE.1),
             "-r",
-            &RATE.to_string(),
+            &rate.to_string(),
             "-i",
             "-",
         ])
@@ -603,13 +611,13 @@ fn film(
     let writer = std::thread::spawn(move || rx.into_iter().try_for_each(|image| pipe.write_all(&image)));
     app.cx.audio.record();
     let began = std::time::Instant::now();
-    for i in 0..(seconds * RATE as f32) as u32 {
+    for i in 0..(seconds * rate as f32) as u32 {
         // Songs run on the real clock, so the film must too.
-        let due = std::time::Duration::from_secs_f32(i as f32 / RATE as f32);
+        let due = std::time::Duration::from_secs_f32(i as f32 / rate as f32);
         std::thread::sleep(due.saturating_sub(began.elapsed()));
         app.cx.audio.update();
-        let events = press(app, i as f32 / RATE as f32);
-        app.step(&events, 1.0 / RATE as f32);
+        let events = press(app, i as f32 / rate as f32);
+        app.step(&events, 1.0 / rate as f32);
         app.draw(canvas, SIZE);
         let shift = app.shift();
         let image = renderer.capture(canvas, &mut app.cx.fonts, shift)?;
@@ -745,9 +753,23 @@ impl Screen for Reel {
     }
 }
 
+fn mix_spec(spec: &str) -> anyhow::Result<(&str, Difficulty, f64)> {
+    let (rest, length) = spec.rsplit_once('-').context("missing duration")?;
+    let (id, level) = rest.rsplit_once('-').context("missing difficulty")?;
+    let difficulty = Difficulty::ALL.into_iter().find(|d| d.file_stem() == level).context("unknown difficulty")?;
+    let seconds: f64 = length.parse()?;
+    anyhow::ensure!(seconds.is_finite() && (0.0..=7200.0).contains(&seconds), "invalid capture time");
+    Ok((id, difficulty, seconds))
+}
+
 pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
     std::fs::create_dir_all(out)?;
     let mut cx = Cx::new(root, true)?;
+    if let Some(speed) = names.iter().find_map(|n| n.strip_prefix("speed-")) {
+        let speed: f32 = speed.parse()?;
+        anyhow::ensure!((0.5..=2.5).contains(&speed), "invalid lane speed");
+        cx.settings.lane_speed = speed;
+    }
     let art = root.join("assets/art");
     let (mut renderer, mut drawn) = (Renderer::headless(SIZE, &art)?, SIZE);
     println!("{}", renderer.adapter);
@@ -820,6 +842,154 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
         app.cx.settings.backdrop = false;
         println!("song {with:.2} ms, without the background {:.2} ms", frames(&mut app, 240)?);
         app.cx.settings.backdrop = true;
+    }
+    // An off-center fader on entry, a full sweep each way and a return to
+    // the middle. The song preview should keep playing without restarting.
+    if names.iter().any(|n| n == "film-difficulty") {
+        let first = app
+            .cx
+            .library
+            .songs
+            .iter()
+            .position(|s| s.id == "djh1-331")
+            .or_else(|| app.cx.library.songs.iter().position(|s| s.file.charts.len() == 4))
+            .context("no song with four difficulties")?;
+        app.cx.settings.difficulty = Difficulty::Medium;
+        let select = SongSelect::for_film(&mut app.cx, first);
+        app.show(Box::new(select));
+        let mut deck = djc_input::Decoder::new(Source::Pad(0));
+        let mut keyboard = false;
+        film(out, "film-difficulty", &mut renderer, &mut app, &mut canvas, 12.0, |_, t| {
+            let sweep = |at: f32, length: f32| ((t - at) / length).clamp(0.0, 1.0);
+            let position =
+                1.0 - 2.0 * sweep(1.8, 1.4) + 2.0 * sweep(3.8, 3.3) - 2.0 * sweep(8.0, 1.6) + sweep(10.1, 0.8);
+            let raw = djc_input::RawPad { fader: (position * 32768.0) as i16, ..Default::default() };
+            let mut events = vec![];
+            deck.sample(raw, djc_platform::host_time(), &djc_input::Calibration::default(), |e| events.push(e));
+            if !keyboard && t >= 11.0 {
+                keyboard = true;
+                events.extend([true, false].map(|down| Event {
+                    source: Source::Keyboard,
+                    time: djc_platform::host_time(),
+                    kind: Kind::Button { button: Button::Right, down },
+                }));
+            }
+            events
+        })?;
+    }
+    // Rotate a simulated absolute dial through a full wrap and back.
+    // Send the readings through the same decoder and menu as a real turntable.
+    if names.iter().any(|n| n == "film-alphabet") {
+        let select = SongSelect::for_film(&mut app.cx, 0);
+        app.show(Box::new(select));
+        let mut deck = djc_input::Decoder::new(Source::Pad(0));
+        film(out, "film-alphabet", &mut renderer, &mut app, &mut canvas, 16.0, |_, t| {
+            let sweep = |at: f32, length: f32| ((t - at) / length).clamp(0.0, 1.0);
+            let turns = (4.2 * sweep(1.3, 1.9) + 18.0 * sweep(4.8, 3.3) + 9.0 * sweep(9.6, 2.6)
+                - 3.6 * sweep(13.0, 1.0))
+                / 26.0;
+            let effects = (turns * 65536.0).round() as i32 as i16;
+            let raw = djc_input::RawPad { effects, ..Default::default() };
+            let mut events = vec![];
+            deck.sample(raw, djc_platform::host_time(), &djc_input::Calibration::default(), |e| events.push(e));
+            events
+        })?;
+    }
+    // Cross a section divider, hear the preview, then use the same player input
+    // path as a real controller. Keep the capture isolated from settings and scores.
+    for name in names.iter().filter(|n| n.starts_with("film-disc-") || n.starts_with("film-mix-")) {
+        let songs = &app.cx.library.songs;
+        // film-mix-<song id>-<difficulty>-<seconds> records one specific chart.
+        let (index, difficulty, seconds, back) = if let Some(spec) = name.strip_prefix("film-mix-") {
+            let (id, difficulty, length) = mix_spec(spec)?;
+            let index = songs.iter().position(|s| s.id == id).context("unknown mix")?;
+            (index, difficulty, length as f32, 0)
+        } else {
+            let (game, back) = match name.as_str() {
+                "film-disc-1" => ("DJ Hero", 2),
+                "film-disc-2" => ("DJ Hero 2", 1),
+                _ => anyhow::bail!("expected film-disc-1 or film-disc-2"),
+            };
+            let index = songs
+                .iter()
+                .position(|s| s.disc_game() == Some(game))
+                .with_context(|| format!("no {game} mixes beside the executable"))?;
+            (index, Difficulty::Hard, 25.0, back)
+        };
+        app.cx.settings.difficulty = difficulty;
+        let chart = songs[index].compiled(difficulty)?.0;
+        let mut inputs = djc_core::perfect_run(&chart);
+        // Exercise the crossfader in an open section with no authored moves.
+        for &(start, end) in &chart.free_fader {
+            if chart.fader.iter().any(|f| (start..end).contains(&f.time)) {
+                continue;
+            }
+            let positions = [FaderPos::Left, FaderPos::Center, FaderPos::Right, FaderPos::Center];
+            let mut t = start + 0.55;
+            let mut index = 0;
+            while t < end - 0.35 {
+                inputs.push(djc_core::Input { time: t, action: djc_core::Action::Fader(positions[index % 4]) });
+                index += 1;
+                t += 0.75;
+            }
+            if index > 0 {
+                inputs.push(djc_core::Input {
+                    time: end - 0.15,
+                    action: djc_core::Action::Fader(chart.fader_at(end - 0.15)),
+                });
+            }
+        }
+        inputs.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let mut inputs = inputs.into_iter().peekable();
+        let first = index.saturating_sub(back);
+        let select = SongSelect::for_film(&mut app.cx, first);
+        app.show(Box::new(select));
+        let mut cursor = first;
+        let mut fader = 0.0;
+        let mut started = false;
+        film(out, name, &mut renderer, &mut app, &mut canvas, seconds, |app, t| {
+            use djc_core::Action;
+            let now = djc_platform::host_time();
+            let event = |kind, time| Event { time, source: Source::Pad(0), kind };
+            let tap = |button| {
+                vec![event(Kind::Button { button, down: true }, now), event(Kind::Button { button, down: false }, now)]
+            };
+            if cursor < index && t >= 2.0 + (cursor - first) as f32 * 0.45 {
+                cursor += 1;
+                return tap(Button::Down);
+            }
+            if !started {
+                if t < if back == 0 { 1.5 } else { 6.5 } {
+                    return vec![];
+                }
+                started = true;
+                return tap(Button::Green);
+            }
+            if app.cx.audio.current().is_none() {
+                return vec![event(Kind::Fader { position: 0.0, delta: 0.0, zone: FaderPos::Center }, now)];
+            }
+            let at = app.cx.audio.clock().at(now);
+            let mut events = Vec::new();
+            while let Some(i) = inputs.next_if(|i| i.time <= at) {
+                let kind = match i.action {
+                    Action::Down(lane) | Action::Up(lane) => Kind::Button {
+                        button: [Button::Green, Button::Red, Button::Blue][lane.index()],
+                        down: matches!(i.action, Action::Down(_)),
+                    },
+                    Action::Motion(m) => Kind::Platter { raw: m.signum() * m.abs().max(2), dt: 0.01 },
+                    Action::Fader(zone) => {
+                        let position = zone as i32 as f32 - 1.0;
+                        let delta = position - fader;
+                        fader = position;
+                        Kind::Fader { position, delta, zone }
+                    }
+                    Action::Dial(x) => Kind::Effects(x),
+                    Action::Euphoria | Action::Rewind => continue,
+                };
+                events.push(event(kind, now + i.time - at));
+            }
+            events
+        })?;
     }
     // The first song from a moment on, such as `film-song-108`, for 26 seconds.
     for name in names.iter().filter(|n| n.starts_with("film-song-")) {

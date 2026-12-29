@@ -5,7 +5,7 @@ use super::draw::{ALONG, on_record, sector};
 use super::palette;
 use super::track;
 use djc_core::{FaderPos, Lane, ScratchDir};
-use djc_ui::{Align, Canvas, Color, Face, Fonts, Paint, Rect, ShapeKind, Vec2, icon, rgb, rgba, vec2};
+use djc_ui::{Canvas, Color, Paint, Rect, ShapeKind, Vec2, rgb, rgba, vec2};
 
 /// Radius of a gem's foot.
 const GEM: f32 = 53.0;
@@ -16,8 +16,8 @@ const ZONE: f32 = 68.0;
 /// Heights of the chrome foot and of the face of every note.
 const FOOT: f32 = 6.0;
 const FACE: f32 = 14.0;
-/// Strokes further apart than this get a tile each, inside a channel, instead of one long tile.
-const APART: f32 = 185.0;
+/// Half the length of an isolated stroke on the record.
+const STROKE: f32 = 52.0;
 
 /// Colors of a note: its lane's, lit white in a euphoria phrase, or gray once missed.
 #[derive(Clone, Copy)]
@@ -86,108 +86,208 @@ pub fn gem(c: &mut Canvas, r: f32, angle: f32, skin: Skin) {
     });
 }
 
-fn printed() -> Paint {
-    Paint::from(rgb(0xffffff)).shadow(1.0, 4.0, 5.0, rgba(0, 0.55))
+/// The marks on a scratch strip. Different arrows can belong to different
+/// scored notes even though they share the same curved face.
+pub(super) struct Stroke {
+    pub angle: f32,
+    pub dir: ScratchDir,
+    pub hit: bool,
+    /// Sustained arrows and bidirectional bands have a charted end.
+    pub end: Option<f32>,
 }
 
-fn icon_at(c: &mut Canvas, fonts: &mut Fonts, r: f32, angle: f32, paint: Paint) {
-    const SIZE: f32 = 70.0;
+fn mark(c: &mut Canvas, r: f32, angle: f32, dir: ScratchDir, pitch: f32) {
+    if !(camera::NEAR - 0.03..camera::FAR).contains(&angle) {
+        return;
+    }
+    // Only compress the ink in very tight runs. The bevel stays continuous.
     on_record(c, r, angle, mm(FACE), |c| {
-        c.scale_at(Vec2::ZERO, 1.25, 1.0);
-        c.text(fonts, Face::Digits, &icon::SCRATCH.to_string(), vec2(0.0, SIZE * 0.5), SIZE, Align::Center, paint);
+        let scale = (pitch / 88.0).min(1.0);
+        c.scale_at(Vec2::ZERO, 1.0, scale);
+        let white = Color::WHITE;
+        if dir == ScratchDir::Any {
+            // Two opposing hooked strokes, with a narrow gap down the center.
+            for side in [-1.0, 1.0] {
+                let tip = vec2(side * 8.5, side * 25.0);
+                c.line(tip, vec2(side * 8.5, -side * 25.0), 11.0, white);
+                c.line(tip, vec2(side * 34.0, side * 7.0), 11.0, white);
+            }
+        } else {
+            let sign = if dir == ScratchDir::Up { -1.0 } else { 1.0 };
+            let tip = vec2(0.0, sign * 27.0);
+            let left = vec2(-34.0, -sign * 25.0);
+            let right = vec2(34.0, -sign * 25.0);
+            c.line(left, tip, 10.0, white);
+            c.line(right, tip, 10.0, white);
+            c.line(left, right, 10.0, white);
+        }
     });
 }
 
-/// The sign of a stroke: arrows both ways, or a hollow triangle that points one way.
-fn sign_at(c: &mut Canvas, fonts: &mut Fonts, r: f32, angle: f32, dir: ScratchDir) {
-    let quarter = std::f32::consts::FRAC_PI_2;
-    let turned = match dir {
-        ScratchDir::Any => return icon_at(c, fonts, r, angle, printed()),
-        ScratchDir::Up => -quarter,
-        ScratchDir::Down => quarter,
-    };
-    on_record(c, r, angle, mm(FACE), |c| {
-        c.rotate_at(Vec2::ZERO, turned);
-        let line = Paint::none().stroke(9.0, rgb(0xffffff));
-        c.shape(ShapeKind::Triangle, Rect::centered(Vec2::ZERO, 62.0, 78.0), 0.0, [0.0; 4], line);
-    });
+/// A scratch follows the same fader changes as the lane underneath it.
+pub(super) struct Path {
+    pub start: f32,
+    pub bends: Vec<(f32, f32)>,
+}
+
+impl Path {
+    fn radius(&self, angle: f32) -> f32 {
+        self.bends.iter().rev().find(|b| b.0 <= angle).map_or(self.start, |b| b.1)
+    }
+
+    // Finish a whole layer before drawing the next. The wide transverse
+    // section joins both legs without a chrome seam across the face.
+    fn layer(&self, c: &mut Canvas, (near, far): (f32, f32), height: f32, half: f32, round: f32, paint: &Paint) {
+        let mut r = self.radius(near - turn(half));
+        let mut from = near;
+        for &(at, next) in &self.bends {
+            if at + turn(half) <= near || at >= far {
+                continue;
+            }
+            let lo = (at - turn(half)).max(near);
+            let hi = (at + turn(half)).min(far);
+            sector(c, r, (from, hi), height, half, round, paint);
+            sector(c, (r + next) * 0.5, (lo, hi), height, half + (next - r).abs() * UNIT * 0.5, round, paint);
+            from = lo;
+            r = next;
+        }
+        sector(c, r, (from, far), height, half, round, paint);
+    }
 }
 
 /// The raised tile that carries scratch arrows: a colored rim, a chrome edge and a dark face.
-fn tile(c: &mut Canvas, r: f32, (near, far): (f32, f32), skin: Skin) {
-    let [rim, chrome, face] = TILE;
-    let inset = |half: f32| (near + turn(rim - half), far - turn(rim - half));
-    let edge = if skin.line == Color::WHITE { 5.0 } else { 0.0 };
-    sector(c, r, (near, far), 0.0, rim, 26.0, &Paint::from(skin.rim).stroke(edge, skin.line).glow(12.0, skin.light));
-    for i in 0..4 {
-        let k = i as f32 / 3.0;
-        sector(
+fn tile(c: &mut Canvas, path: &Path, (near, far): (f32, f32), skin: Skin) {
+    let remaining = (far - near) * ALONG;
+    if remaining <= 0.0 {
+        return;
+    }
+    // Once only the bevel remains, let it dissolve into the knob.
+    c.scope(|c| {
+        c.fade((remaining / STROKE).min(1.0));
+        let [rim, chrome, face] = TILE;
+        let inset = |half: f32| (near + turn(rim - half), far - turn(rim - half));
+        let edge = if skin.line == Color::WHITE && path.bends.is_empty() { 5.0 } else { 0.0 };
+        path.layer(
             c,
-            r,
-            inset(chrome),
-            mm(3.0 + k * 7.0),
-            chrome - 2.0 * k,
-            22.0,
-            &Paint::horizontal(rgb(0xd8d8d8), rgb(0x8c8c8c)).stroke(3.0, rgb(0xffffff).fade(k)),
+            (near, far),
+            0.0,
+            rim,
+            26.0,
+            &Paint::from(skin.rim).stroke(edge, skin.line).glow(12.0, skin.light),
         );
-    }
-    let top = inset(face);
-    sector(c, r, top, mm(FACE), face, 14.0, &Paint::from(skin.body.scale(0.62)));
-    // Light on the middle of the face.
-    sector(
-        c,
-        r,
-        (top.0 + turn(8.0), top.1 - turn(8.0)),
-        mm(FACE),
-        20.0,
-        18.0,
-        &Paint::from(skin.body.scale(1.5).fade(0.75)).soft(22.0),
-    );
-}
-
-/// A scratch with one arrow pair for every step still to come.
-pub fn scratch(c: &mut Canvas, fonts: &mut Fonts, r: f32, steps: &[f32], dir: ScratchDir, skin: Skin, active: bool) {
-    let (Some(&first), Some(&last)) = (steps.first(), steps.last()) else { return };
-    let end = turn(52.0);
-    let seen = steps.iter().copied().filter(|&a| (camera::NEAR - 0.03..camera::FAR).contains(&a));
-    // While played, it slides under the light of the receptor.
-    let passed = |a: f32| active && a < camera::PLAY_ANGLE;
-    let near = |a: f32| if active { a.max(camera::PLAY_ANGLE - turn(44.0)) } else { a };
-    let apart = steps.len() == 1 || (steps[1] - steps[0]) * ALONG > APART;
-    if apart && steps.len() > 1 {
-        channel(c, r, (near(first - turn(TILE[0] + 12.0)), last + turn(TILE[0] + 12.0)), skin, active);
-    }
-    if !apart {
-        tile(c, r, (near(first - end), last + end), skin);
-    }
-    for a in seen.filter(|&a| !passed(a)) {
-        if apart {
-            tile(c, r, (a - end, a + end), skin);
+        for i in 0..4 {
+            let k = i as f32 / 3.0;
+            path.layer(
+                c,
+                inset(chrome),
+                mm(3.0 + k * 7.0),
+                chrome - 2.0 * k,
+                22.0,
+                &Paint::horizontal(rgb(0xd0d6db), rgb(0x717782))
+                    .stroke(if path.bends.is_empty() { 2.0 } else { 0.0 }, rgb(0xffffff).fade(k)),
+            );
         }
-        sign_at(c, fonts, r, a, dir);
+        let top = inset(face);
+        path.layer(c, top, mm(FACE), face, 14.0, &Paint::from(skin.body.scale(0.62)));
+        // Light on the middle of the face.
+        path.layer(
+            c,
+            (top.0 + turn(8.0), top.1 - turn(8.0)),
+            mm(FACE),
+            20.0,
+            18.0,
+            &Paint::from(skin.body.scale(1.5).fade(0.75)).soft(22.0),
+        );
+    });
+}
+
+/// Keep the rim on the hit line. Only the far end and the unplayed
+/// symbols scroll, even when the player is late or misses an arrow.
+pub(super) fn scratch(c: &mut Canvas, path: &Path, steps: &[Stroke], skin: Skin) {
+    let Some(last) = steps.iter().rposition(|s| !s.hit) else { return };
+    if steps[0].dir == ScratchDir::Any {
+        return bidirectional(c, path, steps[0].angle, steps[last].end.unwrap(), skin);
+    }
+    let pad = turn(STROKE + if steps.len() == 1 { 4.0 } else { 12.0 });
+    let near = (steps[0].angle - pad).max(camera::PLAY_ANGLE);
+    // Ease the ink onto the face just above the needle. Spread the inset
+    // over the approach so dense arrows cannot pile up on the rim.
+    let contact = camera::PLAY_ANGLE + turn(STROKE);
+    let position = |a: f32| a.max(contact + (a - camera::PLAY_ANGLE) * 0.8);
+    let far = steps[last].end.unwrap_or(position(steps[last].angle).max(contact) + pad);
+    if far <= near || near > camera::FAR {
+        return;
+    }
+    tile(c, path, (near, far), skin);
+    for (i, step) in steps.iter().enumerate().take(last + 1) {
+        let a = step.angle;
+        let before = if i == 0 { f32::INFINITY } else { a - steps[i - 1].angle };
+        let after = steps.get(i + 1).map_or(f32::INFINITY, |s| s.angle - a);
+        if !step.hit {
+            if let Some(end) = step.end {
+                let from = (a - pad.min(before * 0.5)).max(near);
+                let to = if i == last { far } else { (end + turn(8.0)).min((end + a + after) * 0.5) };
+                slow_arrow(c, path, (from, to), step.dir, skin);
+            } else {
+                let center = position(a).max(contact);
+                let pitch = (position(a) - position(a - before)).min(position(a + after) - position(a));
+                // A late triangle yields to the incoming one before they touch.
+                if position(a + after) - center >= pitch.min(turn(88.0)) * 0.75 {
+                    mark(c, path.radius(center), center, step.dir, pitch * ALONG);
+                }
+            }
+        }
     }
 }
 
-/// A slow scratch: a tile with one hollow arrow along its whole length.
-pub fn slow_scratch(c: &mut Canvas, r: f32, (start, stop): (f32, f32), dir: ScratchDir, skin: Skin, active: bool) {
-    let end = turn(52.0);
-    let near = if active { camera::PLAY_ANGLE - turn(44.0) } else { start - end };
-    let far = stop.max(near + 2.0 * end);
-    tile(c, r, (near, far), skin);
+/// Print pairs over the *duration* of the whole band, including the time
+/// after the last scored motion. Keep the ink moving with the far end.
+fn bidirectional(c: &mut Canvas, path: &Path, start: f32, stop: f32, skin: Skin) {
+    let near = (start - turn(STROKE)).max(camera::PLAY_ANGLE);
+    let far = stop.max(start + turn(STROKE));
+    if near > camera::FAR || stop <= camera::PLAY_ANGLE {
+        return;
+    }
+    tile(c, path, (near, far), skin);
+    let length = far - start + turn(STROKE);
+    let count = (length / turn(110.0)).round().max(1.0) as usize;
+    let pitch = length / count as f32;
+    let first = ((far - camera::FAR) / pitch).max(0.0) as usize;
+    for i in first..count {
+        let angle = far - (i as f32 + 0.5) * pitch;
+        if angle < near + turn(42.0) {
+            break;
+        }
+        mark(c, path.radius(angle), angle, ScratchDir::Any, pitch * ALONG);
+    }
+}
+
+/// A long hollow arrow, sharing the same bends and backing as adjacent triangles.
+fn slow_arrow(c: &mut Canvas, path: &Path, (near, far): (f32, f32), dir: ScratchDir, skin: Skin) {
+    if far - near < turn(72.0) {
+        return;
+    }
     const HEAD: f32 = 62.0;
     let (a, b) = (near + turn(30.0), far - turn(30.0));
     let up = dir != ScratchDir::Down;
     let long = turn(HEAD).min((b - a) * 0.6);
     let (tip, neck) = if up { (b, b - long) } else { (a, a + long) };
     let (white, inside) = (rgb(0xffffff), skin.body.scale(0.72));
+    // Once a down arrow reaches the needle, its point is spent. Let the
+    // remaining shaft run into the receptor, even as the fader crosses it.
+    if !up && near <= camera::PLAY_ANGLE {
+        path.layer(c, (a, b), mm(FACE), 19.0, 10.0, &Paint::from(white));
+        path.layer(c, (a + turn(9.0), b - turn(9.0)), mm(FACE), 10.0, 5.0, &Paint::from(inside));
+        return;
+    }
     // White first, then the same shapes a little smaller in the color of the tile.
     let overlap = turn(4.0);
     let shaft = |c: &mut Canvas, half: f32, inset: f32, more: f32, color: Color| {
         let (from, to) = if up { (a + inset, neck + more) } else { (neck - more, b - inset) };
-        sector(c, r, (from, to), mm(FACE), half, half * 0.6, &Paint::from(color));
+        path.layer(c, (from, to), mm(FACE), half, half * 0.6, &Paint::from(color));
     };
     let head = |c: &mut Canvas, size: Vec2, shift: f32, color: Color| {
-        on_record(c, r, (tip + neck) / 2.0, mm(FACE), |c| {
+        on_record(c, path.radius(tip), (tip + neck) / 2.0, mm(FACE), |c| {
             c.rotate_at(Vec2::ZERO, if up { -1.0 } else { 1.0 } * std::f32::consts::FRAC_PI_2);
             let place = Rect::centered(vec2(shift, 0.0), size.x, size.y);
             c.shape(ShapeKind::Triangle, place, 0.0, [0.0; 4], Paint::from(color));
@@ -196,19 +296,10 @@ pub fn slow_scratch(c: &mut Canvas, r: f32, (start, stop): (f32, f32), dir: Scra
     let full = long * ALONG;
     shaft(c, 19.0, 0.0, 0.0, white);
     head(c, vec2(full, 84.0), 0.0, white);
-    head(c, vec2(full - 24.0, 50.0), -4.0, inside);
+    if full > 24.0 {
+        head(c, vec2(full - 24.0, 50.0), -4.0, inside);
+    }
     shaft(c, 10.0, turn(9.0), overlap + turn(9.0), inside);
-}
-
-/// The outlined channel of a scratch.
-fn channel(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, active: bool) {
-    // The light of the receptor reaches a little way in.
-    let fill = if active {
-        Paint::vertical(skin.body.scale(0.4).fade(0.6), skin.body.scale(0.85).fade(0.6))
-    } else {
-        Paint::from(skin.body.scale(0.5).fade(0.55))
-    };
-    zone(c, r, angles, skin, active, fill);
 }
 
 fn zone(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, active: bool, fill: Paint) {
@@ -256,35 +347,20 @@ pub fn hold(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, active: bool
     }
 }
 
-/// A zone to scratch in freely. While it is played, `shake` moves the tile that waits on the receptor.
-pub fn free_scratch(
-    c: &mut Canvas,
-    fonts: &mut Fonts,
-    r: f32,
-    angles: (f32, f32),
-    skin: Skin,
-    active: bool,
-    shake: [Vec2; 3],
-) {
-    let end = turn(52.0);
-    let near = if active { camera::NEAR - 0.02 } else { angles.0 - end - turn(14.0) };
-    zone(c, r, (near, angles.1), skin, active, dark(skin, if active { 0.4 } else { 0.0 }));
-    let a = angles.0;
-    if !active {
-        tile(c, r, (a - end, a + end), skin);
-        return icon_at(c, fonts, r, a, printed());
+/// A single steady marker for the free zone. The glow follows the platter.
+pub fn free_scratch(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, active: bool, lit: f32) {
+    if angles.1 <= camera::PLAY_ANGLE {
+        return;
     }
-    sector(
-        c,
-        r,
-        (a - end, a + end),
-        mm(FOOT),
-        TILE[1],
-        20.0,
-        &Paint::from(rgba(0xffffff, 0.10)).stroke(3.0, rgba(0xffffff, 0.75)),
-    );
-    for (i, s) in shake.into_iter().enumerate() {
-        icon_at(c, fonts, r - mm(s.x), a + turn(s.y), Paint::from(rgb(0xffffff).fade(1.0 - 0.25 * i as f32)));
+    let near = (angles.0 - turn(STROKE + 14.0)).max(camera::PLAY_ANGLE);
+    zone(c, r, (near, angles.1), skin, active, dark(skin, lit));
+    let pad = turn(STROKE + 4.0);
+    let start = (angles.0 - pad).max(camera::PLAY_ANGLE);
+    let stop = (start + 2.0 * pad).min(angles.1);
+    tile(c, &Path { start: r, bends: vec![] }, (start, stop), skin);
+    let pitch = (stop - start) * ALONG - 2.0 * (TILE[0] - TILE[2]);
+    if pitch > 0.0 {
+        mark(c, r, (start + stop) * 0.5, ScratchDir::Any, pitch);
     }
 }
 
@@ -311,10 +387,65 @@ pub fn freestyle(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, lit: f3
     band(c, r, angles, (64.0, 51.0), skin, lit);
 }
 
-/// Where the crossfader is free: one of two bands, as wide as the slot of its knob.
+/// Freestyle channels have a translucent bed, a soft light spreading in
+/// from each rail and a narrow white-hot filament down its middle.
 pub fn mixing(c: &mut Canvas, lane: Lane, angles: (f32, f32), skin: Skin, lit: f32) {
     let (r, half) = slot(lane);
-    band(c, r, angles, (half, 40.0), skin, lit);
+    let half = half + 7.0;
+    let tint = skin.body.mix(skin.line, 0.21).scale(0.20 + 0.16 * lit);
+    let bed =
+        Paint::from(tint.fade(0.80)).stroke(8.5, skin.light.fade(0.57)).glow(23.0, skin.light.fade(0.39 + 0.23 * lit));
+    sector(c, r, angles, 0.0, half, 54.0, &bed);
+    let edge = |w, color| Paint::none().stroke(w, color).additive();
+    sector(c, r, angles, mm(1.0), half, 54.0, &edge(19.0, skin.light.fade(0.22)).soft(18.0));
+    sector(c, r, angles, mm(2.0), half - 1.5, 52.5, &edge(3.9, skin.line.fade(0.88)));
+    // Fine grooves pick up just a little light inside the rails.
+    for i in 0..12 {
+        let x = ((i * 59) % 191) as f32 - 95.0;
+        let paint = Paint::from(skin.line.fade(0.012 + (i % 3) as f32 * 0.005)).soft(2.0).additive();
+        sector(
+            c,
+            r + mm(x),
+            (angles.0 + turn(26.0), angles.1 - turn(26.0)),
+            mm(0.5),
+            2.0 + (i % 4) as f32,
+            2.0,
+            &paint,
+        );
+    }
+    if angles.0 > camera::PLAY_ANGLE {
+        on_record(c, r, angles.0, mm(1.5), |c| {
+            for i in 0..22 {
+                let phase = i as f32 * 4.29 + angles.0 * 83.0;
+                let pos = vec2((i * 67 % 176) as f32 - 88.0, (i * 39 % 69) as f32 - 53.0 + 9.0 * phase.sin());
+                let light = skin.line.mix(Color::WHITE, 0.56).fade(0.11 + 0.28 * phase.cos().powi(4));
+                c.light(pos, 6.0 + (i % 5) as f32, light);
+                c.circle(pos, 1.2 + (i % 3) as f32, light);
+            }
+        });
+    }
+}
+
+/// A halo over the sliding metal ring. Leave the colored LED readable.
+pub fn mix_glow(c: &mut Canvas, r: f32, skin: Skin, lit: f32) {
+    on_record(c, r, camera::PLAY_ANGLE, mm(10.0), |c| {
+        let line = skin.line.mix(Color::WHITE, 0.55);
+        c.light(Vec2::ZERO, 144.0, skin.light.fade(0.15 + 0.30 * lit));
+        c.circle(
+            Vec2::ZERO,
+            55.0,
+            Paint::none()
+                .stroke(6.0, line.fade(0.40 + 0.52 * lit))
+                .glow(28.0, skin.light.fade(0.38 + 0.6 * lit))
+                .additive(),
+        );
+        for i in 0..9 {
+            let dir = Vec2::from_angle(-2.24 + i as f32 * 0.17);
+            let reach = 128.0 + (i * 37 % 87) as f32;
+            let paint = Paint::horizontal(line.fade(0.32 * lit), line.fade(0.0)).soft(7.0).additive();
+            c.line(dir * 46.0, dir * reach, 9.0, paint);
+        }
+    });
 }
 
 /// Middle of everywhere a lane can be, and half the width of a band around that.
@@ -323,16 +454,20 @@ pub fn slot(lane: Lane) -> (f32, f32) {
     (track::radius(lane, FaderPos::Center) + throw / 2.0 / UNIT, throw.abs() / 2.0 + 58.0)
 }
 
-/// A faint stripe where the crossfader should be pushed out.
-pub fn stripe(c: &mut Canvas, lane: Lane, angles: (f32, f32), skin: Skin) {
+/// A paired line when idle, filling with light as its knob slides out.
+pub fn stripe(c: &mut Canvas, lane: Lane, angles: (f32, f32), skin: Skin, selected: f32) {
     let r = track::radius(lane, FaderPos::Center) + track::throw(lane) / UNIT;
-    // A gap to the next one.
-    let angles = (angles.0 + turn(5.0), angles.1 - turn(5.0));
-    if angles.1 > angles.0 {
-        let paint =
-            Paint::from(skin.line.fade(0.30)).stroke(2.0, skin.line.fade(0.42)).glow(7.0, skin.light.fade(0.22));
-        sector(c, r, angles, mm(1.0), 17.0, 7.0, &paint);
+    let angles = (angles.0 + turn(6.0), angles.1 - turn(6.0));
+    if angles.1 <= angles.0 {
+        return;
     }
+    let fill = skin.line.fade(0.03 + selected * 0.35);
+    let paint = Paint::from(fill)
+        .stroke(6.4, skin.line.fade(0.135 + selected * 0.25))
+        .glow(9.0, skin.light.fade(0.06 + selected * 0.28));
+    sector(c, r, angles, mm(1.0), 15.0, 7.0, &paint);
+    let sheen = Paint::from(skin.line.fade(0.037 + selected * 0.17)).soft(3.0).additive();
+    sector(c, r + mm(7.0), angles, mm(1.5), 4.0, 4.0, &sheen);
 }
 
 /// The slot a crossfader knob slides in, or the round seat of the red knob.

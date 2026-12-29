@@ -55,6 +55,16 @@ impl Placement {
 
 /// FNV-1a hash of a chart, so that an edited chart gets a new board.
 pub fn fingerprint(chart: &Chart) -> u64 {
+    // Stem indicators have no input or score attached. Keep existing replays valid.
+    let mut scoring;
+    let chart = if chart.mix_green.is_empty() && chart.mix_blue.is_empty() {
+        chart
+    } else {
+        scoring = chart.clone();
+        scoring.mix_green.clear();
+        scoring.mix_blue.clear();
+        &scoring
+    };
     let bytes = serde_json::to_vec(chart).unwrap_or_default();
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }

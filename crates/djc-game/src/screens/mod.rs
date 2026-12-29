@@ -101,12 +101,16 @@ impl List {
     /// Only a moving pointer selects, so a resting one does not fight the keys.
     pub fn mouse(&mut self, cx: &mut Cx, view: Rect, y: f32, pitch: f32) -> bool {
         let row = ((cx.desk.pointer.y - y) / pitch).floor();
-        let on = cx.desk.over(view) && row >= 0.0 && row < self.len as f32;
+        self.mouse_row(cx, view, (row >= 0.0).then_some(row as usize))
+    }
+    /// Lists with dividers supply the song under the pointer, or None in a gap.
+    fn mouse_row(&mut self, cx: &mut Cx, view: Rect, row: Option<usize>) -> bool {
+        let row = row.filter(|&i| i < self.len && cx.desk.over(view));
         let touch = cx.desk.touch(Id::new("list"), view);
-        if on {
+        if let Some(row) = row {
             cx.desk.cursor = Cursor::Hand;
-            if (cx.desk.still == 0.0 || touch.started) && self.index != row as usize {
-                self.index = row as usize;
+            if (cx.desk.still == 0.0 || touch.started) && self.index != row {
+                self.index = row;
                 cx.play_sfx(|s| &s.tick);
             }
         }
@@ -114,7 +118,7 @@ impl List {
         if notches != 0.0 {
             self.index = (self.index as f32 - notches).round().clamp(0.0, self.len.saturating_sub(1) as f32) as usize;
         }
-        touch.clicked && on
+        touch.clicked && row.is_some()
     }
 }
 

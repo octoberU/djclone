@@ -1,12 +1,14 @@
 //! Songs on disk and the local scoreboard. The format is in `docs/song-format.md`.
 
 mod archive;
+mod disc;
 mod library;
 mod package;
 mod replays;
 mod scores;
 
 pub use archive::{Archive, Packer};
+pub use disc::SampleCue;
 pub use library::{Library, find};
 pub use package::{ChartRef, MAX_LENGTH, SONG_VERSION, Song, SongFile, Source, Stems, Track};
 pub use scores::{Placement, ScoreBook, ScoreEntry, fingerprint};

@@ -28,7 +28,7 @@ pub struct Stretch {
     pub lit: bool,
 }
 
-/// Where the crossfader should go in a zone where it is free: the lane that it pushes out, and for how long.
+/// A section of a stem to show on its outer rail.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hint {
     pub from: f64,
@@ -51,9 +51,26 @@ pub struct Track {
     pub hints: Vec<Hint>,
 }
 
-fn hints(chart: &Compiled) -> Vec<Hint> {
+pub(super) fn hints(chart: &Compiled, music: Option<&djc_audio::Music>) -> Vec<Hint> {
     let mut out: Vec<Hint> = vec![];
     for &(from, to) in &chart.free_fader {
+        // Each stem gets its own indicators, including both playing or both silent.
+        // Keep adjacent cues separate so the gaps between phrases remain visible.
+        let before = out.len();
+        for &(lane, start, end) in &chart.mix_markers {
+            if start < to && end > from {
+                out.push(Hint { lane, from: start.max(from), to: end.min(to) });
+            }
+        }
+        if out.len() > before {
+            continue;
+        }
+        if let Some(stems) = music.and_then(|m| m.mix_activity(from, to)) {
+            for (lane, spans) in [Lane::Green, Lane::Blue].into_iter().zip(stems) {
+                out.extend(spans.into_iter().map(|(from, to)| Hint { lane, from, to }));
+            }
+            continue;
+        }
         let moves = chart.fader.iter().map(|f| f.time).chain(chart.spikes.iter().flat_map(|s| [s.time, s.until]));
         let mut cuts: Vec<f64> = moves.filter(|t| (from..to).contains(t)).chain([from, to]).collect();
         cuts.sort_by(f64::total_cmp);
@@ -106,7 +123,7 @@ impl Track {
             });
             flicks.flatten().collect()
         });
-        Self { lanes, flicks, hints: hints(chart) }
+        Self { lanes, flicks, hints: hints(chart, None) }
     }
 
     pub fn flicks(&self, lane: Lane, from: f64, to: f64) -> &[Flick] {
@@ -143,6 +160,50 @@ mod tests {
         assert_eq!(t.at(Lane::Blue, 2.6).radius, OUTER[2]);
         assert!(t.at(Lane::Green, 2.2).lit && !t.at(Lane::Green, 2.6).lit);
         assert_eq!(t.window(Lane::Red, 0.0, 10.0).len(), 1);
+    }
+
+    #[test]
+    fn automatic_indicators_use_the_audio_even_when_the_fader_suggests_otherwise() {
+        use djc_audio::{Clip, Music};
+        let span = |tick, len| djc_core::Span { tick, len };
+        let chart = Chart {
+            free_fader: vec![span(0, 2 * PPQ), span(2 * PPQ, 2 * PPQ), span(4 * PPQ, 2 * PPQ)],
+            fader: vec![FaderChange { tick: 0, pos: FaderPos::Left }],
+            mix_green: vec![span(3 * PPQ, PPQ)],
+            ..Default::default()
+        }
+        .compile(&TempoMap::constant(120.0, 0.0))
+        .unwrap();
+        let mut music = Music::default();
+        music.stems[2] = Some(Clip { rate: 1000, frames: vec![[0.5; 2]; 2000] }.into());
+        let cues = hints(&chart, Some(&music));
+        assert_eq!(
+            cues,
+            [Hint { lane: Lane::Blue, from: 0.0, to: 1.0 }, Hint { lane: Lane::Green, from: 1.5, to: 2.0 }]
+        );
+    }
+
+    #[test]
+    fn stem_indicators_preserve_overlaps_silences_and_phrase_breaks() {
+        let span = |beat, beats| djc_core::Span { tick: beat * PPQ, len: beats * PPQ };
+        let chart = Chart {
+            free_fader: vec![span(2, 6)],
+            fader: vec![FaderChange { tick: 3 * PPQ, pos: FaderPos::Right }],
+            mix_green: vec![span(1, 3), span(4, 1)],
+            mix_blue: vec![span(3, 1), span(6, 4)],
+            ..Default::default()
+        };
+        let t = Track::new(&chart.compile(&TempoMap::constant(120.0, 0.0)).unwrap());
+        let cue = |lane, from, to| Hint { lane, from, to };
+        assert_eq!(
+            t.hints,
+            [
+                cue(Lane::Green, 1.0, 2.0),
+                cue(Lane::Blue, 1.5, 2.0),
+                cue(Lane::Green, 2.0, 2.5),
+                cue(Lane::Blue, 3.0, 4.0)
+            ]
+        );
     }
 
     #[test]

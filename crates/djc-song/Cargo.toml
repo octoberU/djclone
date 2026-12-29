@@ -6,12 +6,14 @@ publish.workspace = true
 
 [dependencies]
 djc-core.workspace = true
+anyhow.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
+roxmltree = "0.21"
 
 [lints]
 workspace = true

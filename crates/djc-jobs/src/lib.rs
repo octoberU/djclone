@@ -1,6 +1,7 @@
 //! Runs the external tools that find beats and separate stems, in the background, and downloads them if they are
 //! missing. Results are cached by a hash of the audio file. Nothing is sent anywhere. Also updates the game.
 
+mod disc;
 mod fetch;
 mod job;
 mod kit;
@@ -10,6 +11,7 @@ mod stems;
 mod timing;
 pub mod update;
 
+pub use disc::disc_music;
 pub use job::{Job, Progress};
 pub use kit::Kit;
 pub use setup::{Need, Phase, Setup, Status, check_sources, need, setup};

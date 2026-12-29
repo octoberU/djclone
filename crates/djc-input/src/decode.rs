@@ -1,15 +1,15 @@
-//! Turns the state of a Santroller turntable into events. PS3 reports are converted to the same [`RawPad`] first.
+//! Turns the state of an XInput turntable into events. PS3 reports are converted to the same [`RawPad`] first.
 
 use crate::{Button, Event, Kind, Source};
 use djc_core::FaderPos;
 use serde::{Deserialize, Serialize};
 
-/// The XInput fields the turntable uses, unchanged.
+/// Turntable state in common units after device-specific mapping.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RawPad {
     pub packet: u32,
     pub buttons: u16,
-    /// Left stick X. Platter speed, often as low as 1, so there is no dead zone.
+    /// Left stick X or Y. Platter speed, often as low as 1, so there is no dead zone.
     pub platter: i16,
     /// Right stick X.
     pub effects: i16,
@@ -124,8 +124,9 @@ impl Decoder {
         let fader = cal.fader(raw.fader);
         let zone = self.classify(fader);
         if first || zone != self.zone || (fader - self.fader).abs() > 0.002 {
+            let delta = if first { 0.0 } else { fader - self.fader };
             (self.zone, self.fader) = (zone, fader);
-            send(Kind::Fader { position: fader, zone });
+            send(Kind::Fader { position: fader, delta, zone });
         }
         if first || prev.effects != raw.effects {
             send(Kind::Effects(raw.effects as f32 / 32768.0));

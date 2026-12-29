@@ -47,6 +47,8 @@ pub enum Event {
         index: usize,
         lane: Lane,
         step: usize,
+        /// The actual platter movement, including on bidirectional scratches.
+        dir: ScratchDir,
         points: u32,
     },
     /// A tap in a freestyle. Its sample plays from the start again.
@@ -460,6 +462,13 @@ impl Session {
     }
     pub fn spinning(&self) -> bool {
         self.time - self.last_motion < 0.08
+    }
+    /// Current movement for continuous scratch effects. A stop report ends the spray.
+    pub fn platter_direction(&self) -> Option<ScratchDir> {
+        if !self.spinning() || self.stroke == 0 {
+            return None;
+        }
+        Some(if self.stroke > 0 { ScratchDir::Up } else { ScratchDir::Down })
     }
     /// While the mix is lost, the lane that the crossfader has cut cannot be played.
     fn silenced(&self, lane: Lane) -> bool {
@@ -954,7 +963,8 @@ impl Session {
             if judged
                 && !matches!(self.notes[i].phase, Phase::Hit | Phase::Missed)
                 && t >= n.start - self.rules.scratch_slack
-                && t <= n.end
+                // A tap can start on the exact tick this scratch ends.
+                && t < n.end
             {
                 self.start_scratch(i, t);
                 return;
@@ -1021,6 +1031,10 @@ impl Session {
     fn motion(&mut self, sign: i32, t: f64) {
         let fresh = sign != self.stroke || t - self.last_motion > STROKE_GAP;
         (self.stroke, self.last_motion) = (sign, t);
+        // Adjacent directional notes can have overlapping timing windows.
+        // One report can satisfy only one stroke per lane, and repeated reports
+        // from that same motion must not consume a later arrow early.
+        let mut closest: [Option<(usize, usize, f64)>; 3] = [None; 3];
         for i in 0..self.notes.len() {
             let n = &self.chart.notes[i];
             if n.start - self.rules.scratch_slack > t {
@@ -1032,6 +1046,7 @@ impl Session {
             let over =
                 matches!(self.notes[i].phase, Phase::Hit | Phase::Missed) || t > n.end + self.rules.scratch_slack;
             if over
+                || (!fresh && !slow && t < n.start)
                 || !self.held[lane.index()]
                 || self.silenced(lane)
                 || (dir == ScratchDir::Up && sign < 0)
@@ -1047,10 +1062,23 @@ impl Session {
             let late = (now > 0 && !done[now - 1] && t - n.steps[now] <= slack).then(|| now - 1);
             let early = (fresh && now < last && !done[now + 1] && n.steps[now + 1] - t <= slack).then_some(now + 1);
             let Some(step) = late.or((!done[now]).then_some(now)).or(early) else { continue };
+            // Favor the stroke under the needle over the grace period of a
+            // neighboring note, including at their shared boundary.
+            let gap = (n.start - t).max(t - n.end).max(0.0);
+            let pick = &mut closest[lane.index()];
+            if pick.is_none_or(|(_, _, previous)| gap <= previous) {
+                *pick = Some((i, step, gap));
+            }
+        }
+        for (i, step, _) in closest.into_iter().flatten() {
+            let n = &self.chart.notes[i];
+            let lane = n.lane;
+            let slow = matches!(n.kind, NoteKind::SlowScratch { .. });
             self.notes[i].steps[step] = true;
             self.sound(lane);
             let points = self.award(if slow { self.rules.slow_step_points } else { self.rules.scratch_step_points });
-            self.events.push(Event::ScratchStep { index: i, lane, step, points });
+            let dir = if sign > 0 { ScratchDir::Up } else { ScratchDir::Down };
+            self.events.push(Event::ScratchStep { index: i, lane, step, dir, points });
         }
     }
 

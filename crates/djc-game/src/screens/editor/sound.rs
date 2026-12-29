@@ -322,7 +322,7 @@ impl Editor {
                         self.tell(format!("Saved. Not playable yet: {}", why.join(", ")), look::ACID)
                     }
                 }
-                cx.library = djc_song::Library::scan(&cx.root.join("songs"));
+                cx.library = djc_song::Library::for_game(&cx.root.join("songs"));
                 self.autosaved = 0.0;
                 if let Some(how) = then {
                     self.leave(cx, how);

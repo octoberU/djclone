@@ -214,6 +214,18 @@ fn hold_scores_the_same_at_any_frame_rate() {
 }
 
 #[test]
+fn a_tap_can_start_when_a_scratch_ends() {
+    let scratch = NoteKind::Scratch { len: PPQ / 4, step: PPQ / 4, dir: ScratchDir::Up };
+    let notes = vec![note(1.0, Lane::Blue, scratch), note(1.25, Lane::Blue, NoteKind::Tap)];
+    let mut s = session(Chart { notes, ..Chart::default() });
+    for i in perfect_run(&s.chart) {
+        s.input(i);
+    }
+    s.advance(2.0);
+    assert!(s.stats().full_combo());
+}
+
+#[test]
 fn scratch_needs_button_motion_and_direction() {
     let chart = |dir| Chart {
         notes: vec![note(2.0, Lane::Blue, NoteKind::Scratch { len: 2 * PPQ, step: PPQ / 2, dir })],
@@ -498,6 +510,25 @@ fn scratching(strokes: &[f64]) -> Session {
 }
 
 #[test]
+fn bidirectional_steps_report_the_motion_that_earned_them() {
+    let mut s = scratching(&[1.0, 1.25, 1.5, 1.75]);
+    let directions: Vec<_> = events(&mut s)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::ScratchStep { dir, .. } => Some(dir),
+            _ => None,
+        })
+        .collect();
+    use ScratchDir::{Down, Up};
+    assert_eq!(directions, [Up, Down, Up, Down]);
+    assert_eq!(s.platter_direction(), None);
+    s.input(at(1.85, Action::Motion(-3)));
+    assert_eq!(s.platter_direction(), Some(Down));
+    s.advance(1.95);
+    assert_eq!(s.platter_direction(), None);
+}
+
+#[test]
 fn scratch_strokes_may_be_early_or_late() {
     for shift in [-0.08, -0.04, 0.0, 0.06, 0.09] {
         let mut s = scratching(&[1.0 + shift, 1.25 + shift, 1.5 + shift, 1.75 + shift]);
@@ -506,6 +537,48 @@ fn scratch_strokes_may_be_early_or_late() {
         assert_eq!(s.note(0).phase, Phase::Hit);
     }
     assert_eq!(scratching(&[1.0]).note(0).steps, [true, false, false, false]);
+}
+
+#[test]
+fn one_push_does_not_clear_the_next_up_arrow_in_a_fast_run() {
+    let len = PPQ / 8;
+    let notes = (0..3)
+        .map(|i| {
+            let dir = if i == 1 { ScratchDir::Down } else { ScratchDir::Up };
+            Note { tick: 2 * PPQ + i * len, lane: Lane::Blue, kind: NoteKind::Scratch { len, step: len, dir } }
+        })
+        .collect();
+    let mut s = session(Chart { notes, ..Default::default() });
+    s.input(at(1.0, Action::Down(Lane::Blue)));
+    // 62.5 ms apart, so the third arrow's early window overlaps the first.
+    for time in [1.04, 1.044, 1.048] {
+        s.input(at(time, Action::Motion(3)));
+        assert!(s.note(0).steps[0]);
+        assert!(!s.note(2).steps[0]);
+    }
+    s.input(at(1.07, Action::Motion(-3)));
+    s.input(at(1.12, Action::Motion(3)));
+    assert!(s.note(1).steps[0] && s.note(2).steps[0]);
+}
+
+#[test]
+fn a_new_arrow_takes_priority_over_the_previous_scratch_tail() {
+    let sequence = NoteKind::Scratch { len: 8 * PPQ, step: PPQ / 2, dir: ScratchDir::Any };
+    let up = NoteKind::Scratch { len: PPQ / 4, step: PPQ / 4, dir: ScratchDir::Up };
+    let notes = vec![note(0.0, Lane::Green, sequence), note(8.0, Lane::Green, up)];
+    let chart = Chart { notes, ..Default::default() };
+    let mut s = session(chart.clone());
+    s.input(at(4.0, Action::Down(Lane::Green)));
+    s.input(at(4.02, Action::Motion(3)));
+    assert!(!s.note(0).steps[15]);
+    assert!(s.note(1).steps[0]);
+
+    let mut s = session(chart);
+    for input in perfect_run(&s.chart) {
+        s.input(input);
+    }
+    assert!(s.note(0).steps.iter().all(|&hit| hit));
+    assert!(s.note(1).steps[0]);
 }
 
 #[test]

@@ -41,6 +41,8 @@ impl Row {
             Item::Fade(_) | Item::Spike(_) | Item::Phrase(Phrase::Mixing, _) => Row::Fader,
             Item::Phrase(Phrase::Euphoria, _) => Row::Euphoria,
             Item::Phrase(Phrase::Effects, _) => Row::Effects,
+            Item::Phrase(Phrase::GreenCue, _) => Row::Green,
+            Item::Phrase(Phrase::BlueCue, _) => Row::Blue,
         }
     }
 }
@@ -289,7 +291,7 @@ impl Kind {
                 "Click a side to flick the fader over and straight back. Drag for a quick row of them at the beat snap."
             }
             Kind::Euphoria => "Drag over bars. Hitting every note inside earns euphoria.",
-            Kind::Freestyle => "Drag on red for samples, on green or blue for the crossfader.",
+            Kind::Freestyle => "Red for samples. Green or blue for a free mix. Drag inside to override cues.",
             Kind::Effects => "Drag over bars where turning the effects dial changes the sound and doubles the points.",
         }
     }

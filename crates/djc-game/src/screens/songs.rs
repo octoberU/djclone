@@ -1,18 +1,66 @@
+mod alphabet;
+
 use super::{List, Mode, Play, Scores};
 use crate::app::{Cx, Go, Loading, Nav, Screen, load_music};
 use crate::look::{self, Hang};
 use crate::street::Spot;
 use crate::theme;
+use alphabet::{Alphabet, Dial, Wheel};
 use djc_core::Difficulty;
+use djc_input::{Event, Kind, PS3_SLOT, Source};
 use djc_song::Song;
 use djc_ui::anim::{Ease, Timeline};
 use djc_ui::{Align, Canvas, Color, Cursor, Face, Id, Paint, Pattern, Rect, rgb, rgba, vec2};
 use std::sync::Arc;
 
 /// Seconds before a preview loads, so scrolling stays cheap.
-const SETTLE: f32 = 0.35;
-const VISIBLE: usize = 8;
+const SETTLE: f32 = 0.2;
+const VISIBLE: usize = 7;
 const PITCH: f32 = 88.0;
+const HEADER: f32 = 42.0;
+const HEIGHT: f32 = PITCH * VISIBLE as f32 + HEADER * 2.0;
+
+/// Section headings take up space but are never selectable. The top one stays
+/// pinned until the next heading scrolls up to replace it.
+struct Section {
+    title: &'static str,
+    rows: std::ops::Range<usize>,
+    top: f32,
+}
+
+impl Section {
+    fn bottom(&self) -> f32 {
+        self.top + HEADER + self.rows.len() as f32 * PITCH
+    }
+
+    fn heading(&self, scroll: f32) -> f32 {
+        self.top.max(scroll).min(self.bottom() - HEADER)
+    }
+
+    fn hit(&self, scroll: f32, y: f32) -> Option<usize> {
+        if y < self.heading(scroll) + HEADER || y >= self.bottom() {
+            return None;
+        }
+        let index = ((y - self.top - HEADER) / PITCH) as usize;
+        let top = self.top + HEADER + index as f32 * PITCH;
+        (top < scroll + HEIGHT - PITCH * 0.5).then_some(self.rows.start + index)
+    }
+}
+
+fn sections(titles: impl Iterator<Item = &'static str>) -> Vec<Section> {
+    let mut groups: Vec<Section> = Vec::new();
+    for (i, title) in titles.enumerate() {
+        if let Some(last) = groups.last_mut()
+            && last.title == title
+        {
+            last.rows.end += 1;
+        } else {
+            let top = groups.last().map_or(0.0, Section::bottom);
+            groups.push(Section { title, rows: i..i + 1, top });
+        }
+    }
+    groups
+}
 
 struct Row {
     song: Song,
@@ -22,6 +70,13 @@ struct Row {
 
 pub struct SongSelect {
     songs: Vec<Row>,
+    sections: Vec<Section>,
+    alphabet: Alphabet,
+    dials: [Dial; PS3_SLOT as usize + 1],
+    // Sub-step travel belongs to this song and this controller only.
+    fader_travel: [f32; PS3_SLOT as usize + 1],
+    wheel: Wheel,
+    previews: bool,
     list: List,
     t: Timeline,
     still: Timeline,
@@ -45,7 +100,7 @@ impl SongSelect {
     pub fn new(cx: &mut Cx) -> Self {
         if !cx.offline {
             // Songs may have been added since the start.
-            cx.library = djc_song::Library::scan(&cx.root.join("songs"));
+            cx.library = djc_song::Library::for_game(&cx.root.join("songs"));
         }
         let songs: Vec<Row> = cx
             .library
@@ -61,8 +116,16 @@ impl SongSelect {
                 song: s.clone(),
             })
             .collect();
+        let sections = sections(songs.iter().map(|r| r.song.disc_game().unwrap_or("User songs")));
+        let alphabet = Alphabet::new(&sections, songs.iter().map(|r| r.song.file.title()));
         Self {
             list: List::new(songs.len()),
+            sections,
+            alphabet,
+            dials: Default::default(),
+            fader_travel: Default::default(),
+            wheel: Wheel::default(),
+            previews: !cx.offline,
             songs,
             t: Timeline::default(),
             still: Timeline::default(),
@@ -72,6 +135,17 @@ impl SongSelect {
             clicked: false,
             heard: false,
         }
+    }
+
+    /// Film a menu selection with the real preview loader, without saving settings.
+    pub fn for_film(cx: &mut Cx, first: usize) -> Self {
+        let mut screen = Self::new(cx);
+        screen.previews = true;
+        screen.list.index = first;
+        screen.list.bar.snap(first as f32);
+        screen.list.now = first;
+        screen.list.was = first;
+        screen
     }
 
     fn row(&self) -> Option<&Row> {
@@ -87,11 +161,31 @@ impl SongSelect {
     fn change_difficulty(&mut self, cx: &mut Cx, step: isize) {
         let Some(now) = self.chart(cx).map(|c| c.0) else { return };
         let charts = &self.row().expect("has a chart").charts;
-        let i = charts.iter().position(|c| c.0 == now).unwrap_or(0) as isize + step;
-        if let Some(c) = usize::try_from(i).ok().and_then(|i| charts.get(i)) {
-            cx.settings.difficulty = c.0;
+        let i = charts.iter().position(|c| c.0 == now).unwrap();
+        let next = i.saturating_add_signed(step).min(charts.len() - 1);
+        if next != i {
+            cx.settings.difficulty = charts[next].0;
             cx.play_sfx(|s| &s.tick);
         }
+    }
+
+    fn slide_difficulty(&mut self, cx: &mut Cx, slot: usize, delta: f32) {
+        // Three steps fit in a full sweep, with a little room at both stops.
+        // The menu always runs left to right, even on a mirrored highway.
+        const STEP: f32 = 0.60;
+        let delta = if cx.settings.input.flipped { -delta } else { delta };
+        let travel = self.fader_travel[slot] + delta;
+        let steps = (travel / STEP) as isize;
+        if steps != 0 {
+            cx.controller = Some(slot as u8);
+            self.change_difficulty(cx, steps);
+        }
+        // Pushing against the first or last chart must not build up travel
+        // that the player would have to undo when reversing direction.
+        let Some(current) = self.chart(cx) else { return };
+        let charts = &self.row().unwrap().charts;
+        let end = if travel < 0.0 { charts.first() } else { charts.last() };
+        self.fader_travel[slot] = if Some(current) == end { 0.0 } else { travel % STEP };
     }
 
     fn play(&mut self, cx: &mut Cx, mode: Mode) -> Go {
@@ -101,6 +195,7 @@ impl SongSelect {
                 cx.save_settings();
                 self.preview = None;
                 self.playing = None;
+                self.still.restart();
                 Go::Push(Box::new(p))
             }
             Err(e) => {
@@ -110,8 +205,33 @@ impl SongSelect {
         }
     }
 
+    fn jump(&mut self, cx: &mut Cx, row: usize) {
+        if row == self.list.index {
+            return;
+        }
+        self.list.index = row;
+        // Don't sweep through dozens of unrelated titles when changing sections.
+        if (self.list.position() - row as f32).abs() > VISIBLE as f32 {
+            self.list.bar.snap(row as f32);
+        }
+        self.list.tick(0.0);
+        self.list.since = 0.12;
+        self.moved(cx);
+        cx.play_sfx(|s| &s.tick);
+    }
+
+    fn letters(&mut self, cx: &mut Cx, steps: i32) {
+        if steps != 0
+            && let Some(row) = self.alphabet.step(self.list.index, steps)
+        {
+            self.alphabet.slide.show();
+            self.jump(cx, row);
+        }
+    }
+
     /// After the selection changed.
     fn moved(&mut self, cx: &mut Cx) {
+        self.fader_travel.fill(0.0);
         self.still.restart();
         self.message = None;
         // A preview still loading is dropped with its receiver.
@@ -122,16 +242,17 @@ impl SongSelect {
     }
 
     fn update_preview(&mut self, cx: &mut Cx) {
-        if self.playing == Some(self.list.index) || self.still.t < SETTLE || cx.offline {
+        if self.playing == Some(self.list.index) || self.still.t < SETTLE || !self.previews {
             return;
         }
         let Some(row) = self.row() else { return };
         match &self.preview {
-            None => self.preview = Some(load_music(&row.song, cx.audio.sample_rate())),
+            None => self.preview = Some(load_music(&row.song, None, cx.audio.sample_rate())),
             Some(rx) => match rx.try_recv() {
                 Ok(Ok(music)) => {
-                    let at = row.song.file.preview;
-                    cx.audio.play(Arc::new(music), at, 0.8);
+                    // Disc previews have already been cut at their loop start.
+                    let at = music.around.map_or(row.song.file.preview, |(start, _)| start);
+                    cx.audio.play(Arc::new(music), at, 0.25);
                     cx.audio.effect(None);
                     cx.audio.stem_gains([1.0; 4]);
                     self.playing = Some(self.list.index);
@@ -139,6 +260,7 @@ impl SongSelect {
                     self.preview = None;
                 }
                 Ok(Err(e)) => {
+                    log::warn!("preview {}: {e:#}", row.song.id);
                     self.message = Some(format!("{e:#}"));
                     self.playing = Some(self.list.index);
                     self.preview = None;
@@ -154,13 +276,38 @@ impl Screen for SongSelect {
         self.heard
     }
 
+    fn input(&mut self, cx: &mut Cx, e: &Event) -> Go {
+        if let Source::Pad(slot) = e.source
+            && let Some(dial) = self.dials.get_mut(usize::from(slot))
+        {
+            match e.kind {
+                Kind::Effects(value) => {
+                    let steps = dial.turn(value);
+                    if steps != 0 {
+                        cx.controller = Some(slot);
+                    }
+                    self.letters(cx, steps);
+                }
+                Kind::Fader { delta, .. } => self.slide_difficulty(cx, usize::from(slot), delta),
+                Kind::Connected(_) => {
+                    *dial = Dial::default();
+                    self.fader_travel[usize::from(slot)] = 0.0;
+                }
+                _ => {}
+            }
+        }
+        Go::Stay
+    }
+
     fn nav(&mut self, cx: &mut Cx, nav: Nav) -> Go {
         if self.list.nav(cx, nav) {
             self.moved(cx);
         }
         match nav {
-            Nav::Left => self.change_difficulty(cx, -1),
-            Nav::Right => self.change_difficulty(cx, 1),
+            Nav::Left | Nav::Right => {
+                self.fader_travel.fill(0.0);
+                self.change_difficulty(cx, if nav == Nav::Left { -1 } else { 1 });
+            }
             Nav::Confirm | Nav::Start => return self.play(cx, Mode::Player),
             Nav::Alt => return self.play(cx, Mode::Demo),
             Nav::Select | Nav::Euphoria => {
@@ -171,6 +318,8 @@ impl Screen for SongSelect {
                 }
             }
             Nav::Back => {
+                self.preview = None;
+                self.still.restart();
                 cx.audio.stop(0.4);
                 cx.save_settings();
                 return super::pop(cx);
@@ -181,6 +330,10 @@ impl Screen for SongSelect {
     }
 
     fn resume(&mut self, _cx: &mut Cx) {
+        self.dials = Default::default();
+        self.fader_travel.fill(0.0);
+        self.wheel = Wheel::default();
+        self.alphabet.slide = Default::default();
         self.t.restart();
         self.still.restart();
     }
@@ -189,22 +342,33 @@ impl Screen for SongSelect {
         self.t.tick(dt);
         self.still.tick(dt);
         self.list.tick(dt);
+        self.alphabet.slide.tick(dt);
         self.update_preview(cx);
         if std::mem::take(&mut self.clicked) { self.play(cx, Mode::Player) } else { Go::Stay }
     }
 
     fn draw(&mut self, cx: &mut Cx, c: &mut Canvas) {
         let t = self.t;
-        let (x, w) = (120.0, 820.0);
+        let (x, w) = (144.0, 820.0);
+        // Consume the wheel before the list can use it for ordinary song rows.
+        // The app centers the layout on wide and tall windows.
+        let bounds = c.bounds();
+        let wheel = cx.desk.wheel_over(bounds.shift((1920.0 - bounds.w) * 0.5, (1200.0 - bounds.h) * 0.5));
+        if wheel != 0.0 {
+            cx.controller = None;
+            let steps = self.wheel.scroll(wheel);
+            self.letters(cx, steps);
+        }
         if let Some(ch) = self.chart(cx) {
             cx.street.label = theme::difficulty(ch.0);
         }
         if let (Some(row), true) = (self.row(), self.playing == Some(self.list.index) && cx.audio.clock().running()) {
-            cx.street.hear(row.song.file.tempo.beat(cx.audio.clock().at(djc_platform::host_time())));
+            let offset = if row.song.on_disc() { row.song.file.preview } else { 0.0 };
+            cx.street.hear(row.song.file.tempo.beat(offset + cx.audio.clock().at(djc_platform::host_time())));
         }
         look::board(cx, c, Spot::Songs, (x, w), "PICK A MIX", 0.15, &t, |cx, c| {
             if self.songs.is_empty() {
-                let help = "Put songs into the \"songs\" folder, zipped or as folders, or make one with Edit in the main menu.";
+                let help = "Put folders or zip files in \"songs\", place a DJ Hero or DJ Hero 2 PS3 ISO beside the game, or make a mix with Edit.";
                 let mut lines = vec!["No songs yet.".to_owned()];
                 lines.extend(cx.fonts.wrap(Face::Regular, help, 32.0, w - 100.0));
                 for (i, l) in lines.iter().enumerate() {
@@ -220,97 +384,189 @@ impl Screen for SongSelect {
                 }
                 return;
             }
-            let before = self.list.index;
-            self.clicked |= self.list.mouse(
-                cx,
-                Rect::new(x + 10.0, 290.0, w - 20.0, PITCH * VISIBLE as f32),
-                296.0 - self.list.scroll(VISIBLE) * PITCH,
-                PITCH,
-            );
-            if self.list.index != before {
-                self.moved(cx);
+            let view = Rect::new(x + 10.0, 290.0, w - 20.0, HEIGHT);
+            // Line up the first visible song with the bottom of the pinned heading.
+            // Interpolate through each extra heading as the selection moves.
+            let offset = |first: f32| {
+                let extra: f32 =
+                    self.sections.iter().skip(1).map(|s| (first + 1.0 - s.rows.start as f32).clamp(0.0, 1.0)).sum();
+                first * PITCH + extra * HEADER
+            };
+            // In a small library all three headings can fit on one screen.
+            let most = offset(self.songs.len().saturating_sub(VISIBLE) as f32)
+                .max(self.sections.last().map_or(0.0, Section::bottom) - HEIGHT);
+            let scroll = offset(self.list.position() - (VISIBLE / 2) as f32).clamp(0.0, most);
+            // Wheel events also reset the pointer idle timer. Don't let a
+            // stationary cursor immediately select a different song.
+            if wheel == 0.0 {
+                let before = self.list.index;
+                let y = cx.desk.pointer.y - view.y + scroll;
+                let row = self.sections.iter().find_map(|s| s.hit(scroll, y));
+                self.clicked |= self.list.mouse_row(cx, view, row);
+                if self.list.index != before {
+                    self.moved(cx);
+                }
             }
-            self.draw_list(cx, c, x, w);
+            self.draw_list(cx, c, view, scroll, most);
+            self.alphabet.draw(cx, c, self.list.index, view);
         });
         let how = Hang::new(-0.17, t.ease(0.08, 0.6, Ease::OutQuint));
         look::hang(cx, c, vec2(1430.0, 600.0), how, |cx, c| {
             self.draw_sleeve(cx, c);
             self.draw_details(cx, c);
         });
-        look::hints(
+        draw_hints(cx, c, self.chart(cx).map(|ch| ch.0));
+    }
+}
+
+/// Only the three platter buttons use the menu's colored button symbols.
+fn draw_hints(cx: &mut Cx, c: &mut Canvas, difficulty: Option<Difficulty>) {
+    let buttons = [("PLAY", theme::GREEN, "Enter"), ("BACK", theme::RED, "Esc"), ("DEMO", theme::BLUE, "D")];
+    if cx.controller.is_none() {
+        return look::hints(
             cx,
             c,
             &[
-                ("PLAY", theme::GREEN, "Enter"),
-                ("BACK", theme::RED, "Esc"),
-                ("DEMO", theme::BLUE, "D"),
-                ("SCORES", rgb(0x5a7cff), "Tab"),
+                buttons[0],
+                buttons[1],
+                buttons[2],
+                ("SCORES", Color::WHITE, "Tab"),
+                ("A-Z", Color::WHITE, "Scroll wheel"),
+                ("DIFFICULTY", Color::WHITE, "Left / Right"),
             ],
         );
+    }
+    let y = 1057.0;
+    let from = c.vertices.len();
+    let mut start = 0.0;
+    c.scope(|c| {
+        c.translate(-634.0, 0.0);
+        start = theme::hints(c, &mut cx.fonts, true, &buttons) - 634.0;
+    });
+    c.beneath(from, |c| {
+        look::stroke(
+            c,
+            Rect::new(start - 60.0, y - 43.0, 1790.0 - start, 86.0),
+            31.0,
+            1.0,
+            look::INK.fade(0.92),
+            look::INK.fade(0.86),
+        );
+    });
+    theme::label(c, &mut cx.fonts, "SCORES", vec2(1056.0, y + 11.0), 30.0, Align::Left, theme::TEXT);
+    let button = Rect::centered(vec2(1229.0, y), 110.0, 30.0);
+    c.rect(button, 15.0, Paint::vertical(look::CREAM, look::DUST));
+    c.text(&mut cx.fonts, Face::Poster, "EUPHORIA", button.center() + vec2(0.0, 7.5), 21.0, Align::Center, look::INK);
+    theme::label(c, &mut cx.fonts, "A-Z", vec2(1320.0, y + 11.0), 30.0, Align::Left, theme::TEXT);
+    alphabet::knob(cx, c, vec2(1400.0, y), 0.64);
+    theme::label(c, &mut cx.fonts, "DIFFICULTY", vec2(1458.0, y + 11.0), 30.0, Align::Left, theme::TEXT);
+    // The little fader shows the chosen chart, independent of the physical stop.
+    let x = 1642.0;
+    c.rect(Rect::new(x - 6.0, y - 5.0, 84.0, 10.0), 5.0, Paint::from(look::INK).stroke(2.0, look::DUST));
+    for i in 0..4 {
+        let at = x + i as f32 * 24.0;
+        c.rect(Rect::new(at - 1.0, y - 11.0, 2.0, 6.0), 0.0, look::DUST);
+        if difficulty == Some(Difficulty::ALL[i]) {
+            c.rect(Rect::centered(vec2(at, y), 18.0, 34.0), 2.0, Paint::horizontal(look::CREAM, look::DUST));
+            c.rect(Rect::centered(vec2(at, y), 3.0, 28.0), 0.0, look::INK);
+        }
     }
 }
 
 impl SongSelect {
-    fn draw_list(&self, cx: &mut Cx, c: &mut Canvas, x: f32, w: f32) {
-        let top = 296.0;
-        let view = Rect::new(x + 10.0, top - 6.0, w - 20.0, PITCH * VISIBLE as f32 + 8.0);
-        let most = (self.songs.len() as f32 - VISIBLE as f32).max(0.0);
-        let scroll = self.list.scroll(VISIBLE);
+    fn draw_list(&self, cx: &mut Cx, c: &mut Canvas, view: Rect, scroll: f32, most: f32) {
+        let (x, w) = (view.x - 10.0, view.w + 20.0);
         c.scope(|c| {
             // Brush strokes reach past their row.
-            c.clip(Rect::new(view.x - 60.0, view.y, view.w + 140.0, view.h));
-            c.translate(0.0, top - scroll * PITCH);
-            let shown = |i: usize| (scroll - 1.0..=scroll + VISIBLE as f32).contains(&(i as f32));
-            let row = Rect::new(x + 14.0, 0.0, w - 40.0, PITCH);
-            look::rows(c, cx, &self.list, row, self.songs.len(), shown, |c, cx, i, r, near| {
-                let row = &self.songs[i];
-                let k = self.t.stagger(i.min(VISIBLE), 0.14, 0.04, 0.35, Ease::OutQuint);
-                c.fade(k).translate(-50.0 * (1.0 - k), 0.0);
-                let left = r.x + 26.0;
-                let title = cx.fonts.fit(Face::Bold, &row.song.file.title(), 36.0, w - 230.0);
-                theme::label(
+            c.clip(Rect::new(view.x - 6.0, view.y, view.w + 86.0, view.h));
+            c.translate(0.0, view.y - scroll);
+            for group in &self.sections {
+                if group.bottom() <= scroll || group.top >= scroll + view.h {
+                    continue;
+                }
+                let origin = group.top + HEADER - group.rows.start as f32 * PITCH;
+                let shown = |i: usize| {
+                    group.rows.contains(&i)
+                        && (scroll - PITCH..scroll + view.h - PITCH * 0.5).contains(&(origin + i as f32 * PITCH))
+                };
+                let row = Rect::new(x + 14.0, origin, w - 40.0, PITCH);
+                look::rows(c, cx, &self.list, row, group.rows.end, shown, |c, cx, i, r, near| {
+                    let row = &self.songs[i];
+                    let k = self.t.stagger(i.min(VISIBLE), 0.14, 0.04, 0.35, Ease::OutQuint);
+                    c.fade(k).translate(-50.0 * (1.0 - k), 0.0);
+                    let left = r.x + 26.0;
+                    let title = cx.fonts.fit(Face::Bold, &row.song.file.title(), 36.0, w - 255.0);
+                    theme::label(
+                        c,
+                        &mut cx.fonts,
+                        &title,
+                        vec2(left, r.y + 40.0),
+                        36.0,
+                        Align::Left,
+                        look::PAPER.scale(0.80).mix(Color::WHITE, near),
+                    );
+                    let artist = cx.fonts.fit(Face::Regular, &row.song.file.artist(), 24.0, w - 255.0);
+                    c.text(
+                        &mut cx.fonts,
+                        Face::Regular,
+                        &artist,
+                        vec2(left, r.y + 69.0),
+                        24.0,
+                        Align::Left,
+                        rgb(0x9a8f90).mix(rgb(0xffd2f0), near),
+                    );
+                    let want = cx.settings.difficulty as i32;
+                    let best = row
+                        .charts
+                        .iter()
+                        .min_by_key(|c| (c.0 as i32 - want).abs())
+                        .and_then(|(d, _, id)| cx.scores.best(&row.song.id, *d, *id.as_ref().ok()?));
+                    for s in 0..5 {
+                        let at = vec2(r.right() - 152.0 + 29.0 * s as f32, r.y + 41.0);
+                        let lit = best.is_some_and(|b| b.stars > s);
+                        c.star(
+                            at,
+                            12.0,
+                            if lit {
+                                look::ACID.into()
+                            } else {
+                                Paint::none().stroke(1.6, rgb(0x6a5f68).mix(rgb(0xe08ac8), near))
+                            },
+                        );
+                    }
+                });
+                let y = group.heading(scroll);
+                let bar = Rect::new(x + 18.0, y, w - 46.0, HEADER);
+                let active = group.rows.contains(&self.list.index);
+                c.rect(bar, 0.0, Paint::horizontal(rgb(0x302633), rgb(0x1c171f)));
+                if active {
+                    c.rect(Rect::new(bar.x, y + 4.0, 6.0, HEADER - 8.0), 0.0, look::PINK);
+                }
+                look::letters(
                     c,
                     &mut cx.fonts,
-                    &title,
-                    vec2(left, r.y + 40.0),
-                    36.0,
+                    &group.title.to_uppercase(),
+                    vec2(x + 40.0, y + 32.0),
+                    30.0,
                     Align::Left,
-                    look::PAPER.scale(0.80).mix(Color::WHITE, near),
+                    if active { Color::WHITE } else { look::PAPER.scale(0.72) },
                 );
-                let artist = cx.fonts.fit(Face::Regular, &row.song.file.artist(), 24.0, w - 230.0);
+                let count = group.rows.len();
+                let text = if count == 1 { "1 MIX".to_string() } else { format!("{count} MIXES") };
                 c.text(
                     &mut cx.fonts,
-                    Face::Regular,
-                    &artist,
-                    vec2(left, r.y + 69.0),
-                    24.0,
-                    Align::Left,
-                    rgb(0x9a8f90).mix(rgb(0xffd2f0), near),
+                    Face::Bold,
+                    &text,
+                    vec2(bar.right() - 20.0, y + 29.0),
+                    21.0,
+                    Align::Right,
+                    look::PAPER,
                 );
-                let want = cx.settings.difficulty as i32;
-                let best = row
-                    .charts
-                    .iter()
-                    .min_by_key(|c| (c.0 as i32 - want).abs())
-                    .and_then(|(d, _, id)| cx.scores.best(&row.song.id, *d, *id.as_ref().ok()?));
-                for s in 0..5 {
-                    let at = vec2(r.right() - 152.0 + 29.0 * s as f32, r.y + 41.0);
-                    let lit = best.is_some_and(|b| b.stars > s);
-                    c.star(
-                        at,
-                        12.0,
-                        if lit {
-                            look::ACID.into()
-                        } else {
-                            Paint::none().stroke(1.6, rgb(0x6a5f68).mix(rgb(0xe08ac8), near))
-                        },
-                    );
-                }
-            });
+            }
         });
         if most > 0.0 {
-            let track = Rect::new(x + w - 20.0, top, 5.0, view.h - 14.0);
-            let h = track.h * VISIBLE as f32 / self.songs.len() as f32;
+            let track = Rect::new(x + w - 20.0, view.y + 6.0, 5.0, view.h - 14.0);
+            let h = (track.h * view.h / (view.h + most)).max(18.0);
             c.rect(track, 2.0, rgba(0xffffff, 0.07));
             c.rect(Rect::new(track.x, track.y + (track.h - h) * scroll / most, track.w, h), 2.0, rgb(0x8a8a8a));
         }
@@ -391,6 +647,9 @@ impl SongSelect {
             let strip = Rect::new(x, top + 222.0, w, 48.0);
             c.rect(strip, 0.0, Paint::vertical(rgb(0x3a2e3c), rgb(0x2a202c)).pattern(Pattern::Hatch(11.0, 0.05)));
             let mut facts = vec![format!("{:.0} BPM", f.tempo.bpm_at(f.preview)), theme::clock(f.length)];
+            if row.song.on_disc() {
+                facts.push(f.charter.clone());
+            }
             facts.extend((!f.genre.is_empty()).then(|| f.genre.clone()));
             let facts = cx.fonts.fit(Face::Bold, &facts.join("     "), 27.0, w - 56.0);
             c.scope(|c| {
@@ -527,8 +786,142 @@ impl SongSelect {
             }
         });
         if let Some(d) = picked.filter(|d| *d != cx.settings.difficulty) {
+            self.fader_travel.fill(0.0);
             cx.settings.difficulty = d;
             cx.play_sfx(|s| &s.tick);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_controller_travel_in_song_select_changes_difficulty() {
+        use Difficulty::*;
+        use djc_input::{Calibration, Decoder, RawPad};
+        let root = std::env::temp_dir().join(format!("djclone-difficulty-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut song = crate::capture::sampler_song(&root).unwrap();
+        let chart = song.file.charts[&Hard].clone();
+        song.file.charts = Difficulty::ALL.into_iter().map(|d| (d, chart.clone())).collect();
+        let mut cx = Cx::new(&root, true).unwrap();
+        let mut sparse = song.clone();
+        sparse.file.charts.retain(|&d, _| d == Easy || d == Expert);
+        cx.library.songs = vec![song, sparse];
+        cx.settings.difficulty = Medium;
+        let mut screen = SongSelect::new(&mut cx);
+        let mut deck = Decoder::new(Source::Pad(PS3_SLOT));
+        let mut time = 0.0;
+        let mut slide = |s: &mut SongSelect, cx: &mut Cx, raw: i16| {
+            time += 0.01;
+            let cal = Calibration::default().flipped(cx.settings.input.flipped);
+            deck.sample(RawPad { fader: raw, ..Default::default() }, time, &cal, |e| {
+                s.input(cx, &e);
+            });
+            cx.settings.difficulty
+        };
+        // Starting at the right stop, with ordinary noise, never snaps to Expert.
+        for value in [32767, 32500, 32700, 32400, 32767] {
+            assert_eq!(slide(&mut screen, &mut cx, value), Medium);
+        }
+        assert_eq!(cx.controller, None, "no controller prompt on idle reports");
+        assert_eq!(slide(&mut screen, &mut cx, 0), Easy);
+        assert_eq!(cx.controller, Some(PS3_SLOT));
+        assert_eq!(slide(&mut screen, &mut cx, -32768), Easy);
+        for i in 1..=100 {
+            slide(&mut screen, &mut cx, (-32768 + 65535 * i / 100) as i16);
+        }
+        assert_eq!(cx.settings.difficulty, Expert);
+        assert_eq!(slide(&mut screen, &mut cx, -32768), Easy);
+        assert_eq!(slide(&mut screen, &mut cx, -16000), Easy);
+        screen.resume(&mut cx);
+        assert_eq!(slide(&mut screen, &mut cx, -9000), Easy, "old partial travel was cleared");
+        screen.jump(&mut cx, 1);
+        assert_eq!(slide(&mut screen, &mut cx, 6000), Easy);
+        assert_eq!(slide(&mut screen, &mut cx, 16000), Expert, "skip unavailable charts");
+        screen.nav(&mut cx, Nav::Left);
+        assert_eq!(cx.settings.difficulty, Easy);
+        screen.input(
+            &mut cx,
+            &Event {
+                time: 0.0,
+                source: Source::Keyboard,
+                kind: Kind::Fader { position: 1.0, delta: 1.0, zone: djc_core::FaderPos::Right },
+            },
+        );
+        assert_eq!(cx.settings.difficulty, Easy);
+        let mut other = Decoder::new(Source::Pad(0));
+        cx.settings.input.flipped = true;
+        for raw in [-32768, -9000] {
+            other.sample(
+                RawPad { fader: raw, ..Default::default() },
+                1.0,
+                &Calibration::default().flipped(true),
+                |e| {
+                    screen.input(&mut cx, &e);
+                },
+            );
+        }
+        assert_eq!(cx.settings.difficulty, Expert, "physical right is harder even when flipped");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wheel_wins_over_hover_and_only_pad_effects_move_the_dial() {
+        let root = std::env::temp_dir().join(format!("djclone-alphabet-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let sample = crate::capture::sampler_song(&root).unwrap();
+        let mut cx = Cx::new(&root, true).unwrap();
+        cx.library.songs = ["Alpha", "Another", "Echo", "Zulu"]
+            .map(|title| {
+                let mut song = sample.clone();
+                song.file.title = title.to_owned();
+                song
+            })
+            .into();
+        let mut screen = SongSelect::new(&mut cx);
+        let mut canvas = Canvas::new(vec2(1920.0, 1200.0));
+        screen.update(&mut cx, 1.0);
+        cx.desk.moved(vec2(450.0, 370.0));
+        cx.controller = Some(0);
+        cx.desk.wheel(-1.0);
+        screen.draw(&mut cx, &mut canvas);
+        assert_eq!(cx.controller, None);
+        assert_eq!(screen.list.index, 2, "skip the second A even with the mouse on the first A");
+        cx.desk.end_frame(0.01);
+
+        let event = |source, kind| Event { source, kind, time: 0.0 };
+        for value in [0.0, 0.1] {
+            screen.input(&mut cx, &event(Source::Keyboard, Kind::Effects(value)));
+        }
+        assert_eq!(screen.list.index, 2);
+        screen.input(&mut cx, &event(Source::Pad(0), Kind::Effects(0.5)));
+        screen.input(&mut cx, &event(Source::Pad(PS3_SLOT), Kind::Effects(-0.2)));
+        assert_eq!(screen.list.index, 2);
+        screen.input(&mut cx, &event(Source::Pad(0), Kind::Effects(0.6)));
+        assert_eq!(screen.list.index, 3);
+        assert_eq!(cx.controller, Some(0));
+        screen.input(&mut cx, &event(Source::Pad(0), Kind::Connected(false)));
+        screen.input(&mut cx, &event(Source::Pad(0), Kind::Effects(-0.8)));
+        assert_eq!(screen.list.index, 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dividers_stay_out_of_the_song_indices_and_pointer_hits() {
+        let groups = sections(["User songs", "User songs", "DJ Hero", "DJ Hero 2"].into_iter());
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].rows, 0..2);
+        let hit = |scroll, y| groups.iter().find_map(|g| g.hit(scroll, scroll + y));
+        assert_eq!(hit(0.0, HEADER), Some(0));
+        assert_eq!(hit(0.0, HEADER + PITCH), Some(1));
+        assert_eq!(hit(0.0, groups[1].top), None);
+        assert_eq!(hit(0.0, groups[1].top + HEADER), Some(2));
+        assert_eq!(hit(PITCH, HEADER - 1.0), None);
+        assert_eq!(hit(PITCH, HEADER), Some(1));
+        assert_eq!(hit(groups[2].top, HEADER), Some(3));
+        assert_eq!(sections(["DJ Hero 2"].into_iter())[0].top, 0.0);
     }
 }

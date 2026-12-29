@@ -13,6 +13,16 @@ impl Tool for Freestyle {
             (Row::Green | Row::Blue, Some(_)) | (Row::Fader, _) => {
                 let (tick, to) = s.ends();
                 let len = (to - tick).max(s.to.grid.step);
+                if let Some(lane @ (Lane::Green | Lane::Blue)) = s.from.lane
+                    && let Some(zone) = s.chart.free_fader.iter().find(|z| (z.tick..z.tick + z.len).contains(&tick))
+                {
+                    let len = len.min(zone.tick + zone.len - tick);
+                    return Some(Proposal::new(
+                        "Set mix cue",
+                        length(len),
+                        notes::mark_cue(s.chart, lane, Span { tick, len }),
+                    ));
+                }
                 Some(Proposal::new("Add freestyle", length(len), notes::mark_mixing(s.chart, Span { tick, len })))
             }
             _ => None,

@@ -25,6 +25,18 @@ cargo run --release -p djc-tools -- check
 
 It validates the files and runs every chart through the bot, which has to reach a perfect score.
 
+## PS3 disc mixes
+
+Put readable PS3 ISO rips of DJ Hero or DJ Hero 2 beside the executable. Reopen Play to rescan, including after removing a disc. The filename does not matter. With a development build, use the folder that contains djc-game.exe. The check command looks beside djc-tools.exe.
+
+Play lists user songs first, then DJ Hero and DJ Hero 2. Each section is alphabetical. Pause on a disc mix to hear a looping preview of up to 16 seconds from its preview point. Selecting Play starts the full mix from the beginning.
+
+The loader reads the on-disc track list, credits and difficulty charts. It indexes DJ Hero files using Joliet and looks up DJ Hero 2 files inside DISC0.IMG using the [GameArchives FSG format](https://github.com/maxton/GameArchives/blob/master/Library/FSGIMG/FSGIMGPackage.cs). No mounting or full extraction is needed. Each mix has a stable ID based on the game and track number. Duplicate discs only contribute one copy, and local songs with the same ID take priority. Disc mixes stay out of the editor and exports.
+
+On the first preview or play, the game downloads [vgmstream for Windows x64](https://github.com/vgmstream/vgmstream/releases/tag/r2168) from GitHub and checks its SHA-256 before installing it under %LOCALAPPDATA%\DJ Clone\decoders. Later plays work offline. Only the selected audio bank is staged temporarily, and decoded samples go straight to the mixer.
+
+Easy through Expert use the DJ part. Guitar parts play as backing, and battle charts use solo rules. Tutorials, calibration, vocals, multiplayer switching and automatic megamix transitions are omitted. Difficulty ratings are estimates. Times in the list come from the disc metadata and can differ from the audio duration. Missing freestyle samples leave the original lane audio in place. The reader expects contiguous files and readable disc data.
+
 ## song.json
 
 ```json
@@ -90,7 +102,8 @@ Time is in ticks: 480 to a quarter note, so 120 is a sixteenth.
 | `freestyle` | Red only. Every tap within `len` plays the sample at its start again, for a few points. Taps are optional. Put the sample on the red track where the zone begins; the rest of the track is not heard inside. |
 | `fader` | From `tick` on, the crossfader belongs at `left`, `center` or `right`. Songs start at center. |
 | `spikes` | Quick crossfades, best in rows: at `tick` the crossfader goes over to `pos` and straight back to where `fader` has it. Can be left out. |
-| `free_fader` | Where the player moves the crossfader freely for a bonus. `fader` and `spikes` inside are only shown as a suggestion, and from the end on the crossfader is judged again. Both green and blue should play all the way through. Only red notes go with it. Can be left out. |
+| `free_fader` | Optional spans where the player mixes freely for a bonus. Only red notes go with them. The game detects audible passages independently on the green and blue stems before applying the crossfader. With only a backing track it uses the authored `fader` and `spikes` as suggestions. |
+| `mix_green`, `mix_blue` | Optional arrays of `{ "tick": 960, "len": 480 }` spans. Adding any cue in a free section replaces automatic detection for both sides of that section. Overlap across colors is allowed. Keep each color sorted and free of overlaps. Cues are visual only. In Compose, use Freestyle (0) to draw a section and drag inside it on green or blue to set cues. Delete its cues to restore automatic detection. |
 | `euphoria` | Hit every note inside to earn one bar of euphoria. |
 | `effects` | Where turning the effects dial changes the sound and doubles points. `lane` is what it changes; leave it out for the whole mix. `effect` is one of those below, or `filter` if left out. |
 

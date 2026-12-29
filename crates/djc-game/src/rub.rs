@@ -8,10 +8,24 @@ use std::f64::consts::{PI, TAU};
 pub fn scratching(s: &Session) -> Option<&CompiledNote> {
     let now = s.time();
     let from = s.chart.notes.partition_point(|n| n.start < now - 20.0);
-    s.chart.notes[from..].iter().enumerate().take_while(|(_, n)| n.start <= now + 0.1).find_map(|(i, n)| {
-        let playing = s.note(from + i).phase == Phase::Active && n.kind.scratches();
-        playing.then_some(n)
-    })
+    // A previous arrow stays active for late input, and the next one can
+    // already be armed. Follow the stroke under the needle during that overlap.
+    let mut closest = None;
+    let mut distance = f64::INFINITY;
+    for (i, n) in s.chart.notes[from..].iter().enumerate().take_while(|(_, n)| n.start <= now + 0.1) {
+        if !n.kind.scratches() || s.note(from + i).phase != Phase::Active {
+            continue;
+        }
+        if n.start <= now && now < n.end {
+            return Some(n);
+        }
+        let gap = (n.start - now).max(now - n.end);
+        if gap < distance {
+            distance = gap;
+            closest = Some(n);
+        }
+    }
+    closest
 }
 
 /// Speed of a slow scratch.
@@ -108,6 +122,27 @@ mod tests {
         assert_eq!(strokes(ScratchDir::Up), [true; 4]);
         assert_eq!(strokes(ScratchDir::Down), [false; 4]);
         assert_eq!(play(ScratchDir::Any, 1.7), None);
+    }
+
+    #[test]
+    fn closely_spaced_arrows_drive_the_platter_in_turn() {
+        use djc_core::{Action, Input};
+        let len = PPQ / 8;
+        let notes = (0..5)
+            .map(|i| {
+                let dir = if i % 2 == 0 { ScratchDir::Up } else { ScratchDir::Down };
+                Note { tick: i * len, lane: Lane::Blue, kind: NoteKind::Scratch { len, step: len, dir } }
+            })
+            .collect();
+        let chart = Chart { notes, ..Default::default() }.compile(&TempoMap::constant(135.0, 0.0)).unwrap();
+        let mut s = Session::new(chart.into(), Rules::default());
+        s.input(Input { time: 0.0, action: Action::Down(Lane::Blue) });
+        for i in 0..5 {
+            let t = s.chart.notes[i].start + 0.015;
+            s.advance(t);
+            let v = speed(scratching(&s).unwrap(), t);
+            assert!(if i % 2 == 0 { v > 0.0 } else { v < 0.0 }, "stroke {i}: {v}");
+        }
     }
 
     #[test]

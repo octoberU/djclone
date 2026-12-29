@@ -80,13 +80,19 @@ impl Made {
             !(from..to).contains(&e.span.tick)
         });
         out.effects.extend(&mine.effects);
-        out.free_fader.retain_mut(|s| {
-            if s.tick < from {
-                s.len = s.len.min(from - s.tick);
-            }
-            !(from..to).contains(&s.tick)
-        });
-        out.free_fader.extend(&mine.free_fader);
+        for (out, added) in [
+            (&mut out.free_fader, &mine.free_fader),
+            (&mut out.mix_green, &mine.mix_green),
+            (&mut out.mix_blue, &mine.mix_blue),
+        ] {
+            out.retain_mut(|s| {
+                if s.tick < from {
+                    s.len = s.len.min(from - s.tick);
+                }
+                !(from..to).contains(&s.tick)
+            });
+            out.extend(added);
+        }
         out.normalize();
         out
     }
@@ -99,6 +105,8 @@ impl Made {
         chart.notes.iter().filter(|n| within(n.tick)).eq(&mine.notes)
             && chart.spikes.iter().filter(|s| within(s.tick)).eq(&mine.spikes)
             && chart.effects.iter().filter(|e| within(e.span.tick)).eq(&mine.effects)
+            && chart.mix_green.iter().filter(|s| within(s.tick)).eq(&mine.mix_green)
+            && chart.mix_blue.iter().filter(|s| within(s.tick)).eq(&mine.mix_blue)
             && chart.free_fader.iter().filter(|s| within(s.tick)).eq(&mine.free_fader)
             && mine
                 .fader
@@ -144,6 +152,8 @@ pub fn tape(chart: &Chart, until: Tick, stretches: &[(Tick, Tick)]) -> Chart {
         out.spikes.extend(spikes.map(|f| FaderChange { tick: f.tick + by, ..*f }));
         let cut = |s: &Span| Span { tick: s.tick + by, len: s.len.min(to - s.tick) };
         out.euphoria.extend(chart.euphoria.iter().filter(|s| within(s.tick)).map(cut));
+        out.mix_green.extend(chart.mix_green.iter().filter(|s| within(s.tick)).map(cut));
+        out.mix_blue.extend(chart.mix_blue.iter().filter(|s| within(s.tick)).map(cut));
         out.free_fader.extend(chart.free_fader.iter().filter(|s| within(s.tick)).map(cut));
         let effects = chart.effects.iter().filter(|e| within(e.span.tick));
         out.effects.extend(effects.map(|e| EffectZone { span: cut(&e.span), ..*e }));

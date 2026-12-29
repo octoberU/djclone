@@ -95,6 +95,8 @@ pub fn phrase_color(p: Phrase) -> Color {
         Phrase::Euphoria => rgb(0xc4c8ff),
         Phrase::Effects => rgb(0xf08a18),
         Phrase::Mixing => rgb(0xd8f26a),
+        Phrase::GreenCue => palette::vivid(Lane::Green),
+        Phrase::BlueCue => palette::vivid(Lane::Blue),
     }
 }
 

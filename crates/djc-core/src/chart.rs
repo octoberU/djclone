@@ -177,6 +177,11 @@ pub struct Chart {
     /// Zones where the player mixes the two songs freely. Moves of the crossfader inside are only a suggestion.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub free_fader: Vec<Span>,
+    /// Optional visual overrides for automatic stem activity during free crossfades.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mix_green: Vec<Span>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mix_blue: Vec<Span>,
     /// Phrases. Hitting everything inside one earns a bar of euphoria.
     #[serde(default)]
     pub euphoria: Vec<Span>,
@@ -192,6 +197,8 @@ impl Default for Chart {
             fader: vec![],
             spikes: vec![],
             free_fader: vec![],
+            mix_green: vec![],
+            mix_blue: vec![],
             euphoria: vec![],
             effects: vec![],
         }
@@ -210,6 +217,8 @@ impl Chart {
         self.spikes.retain(|s| at(&fader, s.tick) != s.pos);
         self.fader = fader;
         self.free_fader.sort_by_key(|s| s.tick);
+        self.mix_green.sort_by_key(|s| s.tick);
+        self.mix_blue.sort_by_key(|s| s.tick);
         self.euphoria.sort_by_key(|s| s.tick);
         self.effects.sort_by_key(|e| e.span.tick);
     }
@@ -270,7 +279,13 @@ impl Chart {
             return Err(format!("the crossfader has two moves at tick {}", s.tick));
         }
         let effects = self.effects.iter().map(|e| e.span).collect();
-        for (name, spans) in [("euphoria", &self.euphoria), ("effects", &effects), ("free fader", &self.free_fader)] {
+        for (name, spans) in [
+            ("euphoria", &self.euphoria),
+            ("effects", &effects),
+            ("free fader", &self.free_fader),
+            ("green cues", &self.mix_green),
+            ("blue cues", &self.mix_blue),
+        ] {
             if spans.iter().any(|s| s.len <= 0 || s.tick < 0)
                 || spans.windows(2).any(|w| w[1].tick < w[0].tick + w[0].len)
             {
@@ -281,7 +296,12 @@ impl Chart {
     }
 
     fn spans(&self) -> impl Iterator<Item = &Span> {
-        self.euphoria.iter().chain(self.effects.iter().map(|e| &e.span)).chain(&self.free_fader)
+        self.euphoria
+            .iter()
+            .chain(self.effects.iter().map(|e| &e.span))
+            .chain(&self.free_fader)
+            .chain(&self.mix_green)
+            .chain(&self.mix_blue)
     }
 
     /// Whether the player mixes freely at a tick.
@@ -371,7 +391,12 @@ impl Chart {
                 effect: e.effect,
             })
             .collect();
-        Ok(Compiled { notes, fader, spikes, free_fader, euphoria, effects, end, tempo: tempo.clone() })
+        let mut mix_markers = vec![];
+        for (lane, cues) in [(Lane::Green, &self.mix_green), (Lane::Blue, &self.mix_blue)] {
+            mix_markers.extend(cues.iter().map(|s| (lane, sec(s.tick), sec(s.tick + s.len))));
+        }
+        mix_markers.sort_by(|a, b| a.1.total_cmp(&b.1));
+        Ok(Compiled { notes, fader, spikes, free_fader, mix_markers, euphoria, effects, end, tempo: tempo.clone() })
     }
 }
 
@@ -428,6 +453,7 @@ pub struct Compiled {
     pub fader: Vec<CompiledFade>,
     pub spikes: Vec<CompiledSpike>,
     pub free_fader: Vec<(f64, f64)>,
+    pub mix_markers: Vec<(Lane, f64, f64)>,
     /// Start of the first note and end of the last note of each phrase.
     pub euphoria: Vec<(f64, f64)>,
     pub effects: Vec<CompiledEffect>,

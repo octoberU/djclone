@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 pub fn project() -> Result<()> {
     let root = std::env::current_dir()?;
     let rules = std::fs::read_to_string(root.join(".gitignore")).context("run this in the project folder")?;
-    // Only the kinds of lines our file has: `/folder`, `/folder/*` and `!/file`.
+    // Folder rules and their exceptions. Local disc images are skipped in collect().
     let ignored: Vec<PathBuf> = lines(&rules, "/").map(|l| root.join(l.trim_end_matches("/*"))).collect();
     let mut files: Vec<PathBuf> = lines(&rules, "!/").map(|l| root.join(l)).collect();
     collect(&root, &ignored, &mut files)?;
@@ -33,7 +33,10 @@ fn lines<'a>(rules: &'a str, start: &'a str) -> impl Iterator<Item = &'a str> {
 fn collect(dir: &Path, ignored: &[PathBuf], files: &mut Vec<PathBuf>) -> Result<()> {
     for e in std::fs::read_dir(dir)? {
         let path = e?.path();
-        if ignored.contains(&path) || path.ends_with(".git") {
+        if ignored.contains(&path)
+            || path.ends_with(".git")
+            || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso"))
+        {
             continue;
         }
         if path.is_dir() { collect(&path, ignored, files)? } else { files.push(path) }

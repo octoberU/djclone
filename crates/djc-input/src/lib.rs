@@ -54,6 +54,8 @@ pub enum Kind {
     /// Crossfader from -1 (left) to 1 (right).
     Fader {
         position: f32,
+        /// Calibrated movement since the last report. Zero on connection.
+        delta: f32,
         zone: FaderPos,
     },
     /// Effects dial from -1 to 1.

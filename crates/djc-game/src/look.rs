@@ -289,7 +289,7 @@ pub fn accent(spot: Spot) -> (Color, f32) {
 /// What the buttons do, on a strip of black along the bottom.
 pub fn hints(cx: &mut Cx, c: &mut Canvas, list: &[(&str, Color, &str)]) {
     let from = c.vertices.len();
-    let start = theme::hints(c, &mut cx.fonts, list);
+    let start = theme::hints(c, &mut cx.fonts, cx.controller.is_some(), list);
     // Its length is only known now, but it has to lie underneath.
     c.beneath(from, |c| {
         stroke(

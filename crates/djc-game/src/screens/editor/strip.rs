@@ -49,6 +49,8 @@ fn phrase_bar(p: Phrase, a: f32, b: f32) -> Rect {
         Phrase::Euphoria => Row::Euphoria,
         Phrase::Effects => Row::Effects,
         Phrase::Mixing => Row::Fader,
+        Phrase::GreenCue => Row::Green,
+        Phrase::BlueCue => Row::Blue,
     });
     Rect::new(a, r.y + 2.0, b - a, r.h - 4.0)
 }

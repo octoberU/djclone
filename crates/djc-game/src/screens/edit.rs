@@ -93,7 +93,7 @@ impl EditList {
         self.entries = djc_edit::list(&songs);
         self.list.len = self.entries.len() + 1;
         self.list.index = self.list.index.min(self.entries.len());
-        cx.library = djc_song::Library::scan(&songs);
+        cx.library = djc_song::Library::for_game(&songs);
         self.message = Some(match done {
             Ok(()) => (format!("\u{201c}{}\u{201d} is in the Recycle Bin.", entry.title), theme::LIME),
             Err(e) => (format!("\u{201c}{}\u{201d} could not be deleted: {e}", entry.title), theme::RED),

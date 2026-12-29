@@ -8,6 +8,8 @@ The editor also has built in **stem separation** and **automatic timing** to let
 
 **[Download](https://github.com/octoberU/djclone/releases/latest)** the zip, unpack it anywhere and start `DJ Clone.exe`. New versions show up in the main menu and install with one press.
 
+To play your own **DJ Hero or DJ Hero 2 PS3 disc rips**, place the .iso files next to DJ Clone.exe and open Play. The first disc preview or play downloads the [vgmstream](https://github.com/vgmstream/vgmstream) audio decoder (4.6 MB). [Disc support and limitations](docs/song-format.md#ps3-disc-mixes)
+
 ![](docs/images/menus-to-song.webp)
 
 ![](docs/images/charting.webp)

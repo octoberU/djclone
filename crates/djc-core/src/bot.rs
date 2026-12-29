@@ -30,7 +30,10 @@ pub fn perfect_run(chart: &Compiled) -> Vec<Input> {
             _ => n.end,
         };
         // Let go before the next note on this lane.
-        let up = up.min(n.start + (next - n.start) * 0.9);
+        // Leave room after the last stroke, even on a long sequence followed
+        // immediately by a new direction.
+        let last = if scratch { n.steps[n.steps.len() - 2] } else { n.start };
+        let up = up.min(last + (next - last) * 0.9);
         out.push(Input { time: n.start, action: Action::Down(n.lane) });
         if let NoteKind::Scratch { dir, .. } = n.kind {
             for w in n.steps.windows(2) {
@@ -57,10 +60,7 @@ pub fn perfect_run(chart: &Compiled) -> Vec<Input> {
                 action: Action::Motion(if k / 5 % 2 == 0 { 4 } else { -4 }),
             }));
         }
-        out.push(Input {
-            time: if scratch { up.max(n.steps[n.steps.len() - 2] + 0.001) } else { up },
-            action: Action::Up(n.lane),
-        });
+        out.push(Input { time: up, action: Action::Up(n.lane) });
     }
     for e in &chart.effects {
         // Back and forth, 1.5 s per cycle.

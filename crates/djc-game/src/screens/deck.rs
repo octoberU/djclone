@@ -129,7 +129,7 @@ impl DeckTest {
                 }
                 self.spinning = if raw != 0 { 1.0 } else { self.spinning };
             }
-            Kind::Fader { position, zone } => {
+            Kind::Fader { position, zone, .. } => {
                 // The input layer mirrors the fader when flipped. Undo that to show the physical side.
                 let (position, zone) = match (self.flipped, zone) {
                     (false, zone) => (position, zone),
@@ -429,6 +429,7 @@ impl DeckTest {
             (false, _) => "No turntable found".into(),
             (true, None) => "Connected. Press a button.".into(),
             (true, Some(PS3_SLOT)) => "Connected in PS3 mode".into(),
+            (true, Some(slot)) if s.xbox_decks & (1 << slot) != 0 => format!("Xbox 360 deck in slot {}", slot + 1),
             (true, Some(slot)) => format!("Connected in slot {}", slot + 1),
         };
         c.circle(
@@ -551,7 +552,7 @@ mod tests {
             send(Kind::Platter { raw, dt: 0.01 });
         }
         for (position, zone) in [(-1.0, FaderPos::Left), (0.0, FaderPos::Center), (1.0, FaderPos::Right)] {
-            send(Kind::Fader { position, zone });
+            send(Kind::Fader { position, zone, delta: 0.0 });
         }
         send(Kind::Effects(0.2));
         assert_eq!(d.seen.len(), CHECKS.len() - 1, "a resting dial does not count");

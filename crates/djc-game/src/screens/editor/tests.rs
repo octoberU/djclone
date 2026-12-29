@@ -343,6 +343,10 @@ fn a_freestyle_is_for_samples_on_red_and_for_the_crossfader_beside_it() {
     let zones =
         |r: &Rig| r.ed.chart().unwrap().free_fader.iter().map(|s| (s.tick - FREE * PPQ, s.len)).collect::<Vec<_>>();
     assert_eq!((zones(&r), r.notes().len()), (vec![(0, 960), (1440, 480)], 1));
+    r.drag(r.flat(0, Row::Green), r.flat(480, Row::Green));
+    r.drag(r.flat(240, Row::Blue), r.flat(960, Row::Blue));
+    assert_eq!(r.ed.chart().unwrap().mix_green[0].len, 480);
+    assert_eq!(r.ed.chart().unwrap().mix_blue[0].len, 720);
     // Not over notes, but red ones.
     r.tool('2');
     r.click(r.flat(1200, Row::Blue));

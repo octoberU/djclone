@@ -59,7 +59,7 @@ pub fn tag(c: &mut Canvas, fonts: &mut Fonts, text: &str, at: Vec2, size: f32) -
 
 /// What the buttons do, ending where a column does. Hints are (label, deck button color, key). Returns where they
 /// start.
-pub fn hints(c: &mut Canvas, fonts: &mut Fonts, hints: &[(&str, Color, &str)]) -> f32 {
+pub fn hints(c: &mut Canvas, fonts: &mut Fonts, controller: bool, hints: &[(&str, Color, &str)]) -> f32 {
     const PILL: f32 = 42.0;
     const TEXT_SIZE: f32 = 30.0;
     const KEY_SIZE: f32 = 19.0;
@@ -67,7 +67,9 @@ pub fn hints(c: &mut Canvas, fonts: &mut Fonts, hints: &[(&str, Color, &str)]) -
     let key_width = |fonts: &mut Fonts, key: &str| (fonts.width(Face::Bold, key, KEY_SIZE) + 16.0).max(28.0);
     let total: f32 = hints
         .iter()
-        .map(|(text, _, key)| fonts.width(Face::Bold, text, TEXT_SIZE) + PILL + key_width(fonts, key) + 56.0)
+        .map(|(text, _, key)| {
+            fonts.width(Face::Bold, text, TEXT_SIZE) + if controller { PILL } else { key_width(fonts, key) } + 48.0
+        })
         .sum();
     let start = 1690.0 - total;
     let mut pen = start;
@@ -81,22 +83,23 @@ pub fn hints(c: &mut Canvas, fonts: &mut Fonts, hints: &[(&str, Color, &str)]) -
             Align::Left,
             Paint::from(TEXT).shadow(1.0, 2.0, 2.0, rgba(0, 0.6)),
         ) + 12.0;
-        let pill = Rect::new(pen, y - 12.0, PILL, 24.0);
-        c.rect(
-            pill,
-            12.0,
-            Paint::vertical(color.mix(Color::WHITE, 0.35), color.scale(0.75)).stroke(2.0, rgba(0xffffff, 0.7)).shadow(
-                0.0,
-                2.0,
-                4.0,
-                rgba(0, 0.6),
-            ),
-        );
-        pen += PILL + 8.0;
-        let kw = key_width(fonts, key);
-        c.rect(Rect::new(pen, y - 14.0, kw, 28.0), 6.0, Paint::from(rgb(0x121212)).stroke(2.0, rgb(0x9a9a9a)));
-        c.text(fonts, Face::Bold, key, vec2(pen + kw / 2.0, y + 7.0), KEY_SIZE, Align::Center, TEXT);
-        pen += kw + 36.0;
+        if controller {
+            let pill = Rect::new(pen, y - 12.0, PILL, 24.0);
+            c.rect(
+                pill,
+                12.0,
+                Paint::vertical(color.mix(Color::WHITE, 0.35), color.scale(0.75))
+                    .stroke(2.0, rgba(0xffffff, 0.7))
+                    .shadow(0.0, 2.0, 4.0, rgba(0, 0.6)),
+            );
+            pen += PILL;
+        } else {
+            let kw = key_width(fonts, key);
+            c.rect(Rect::new(pen, y - 14.0, kw, 28.0), 6.0, Paint::from(rgb(0x121212)).stroke(2.0, rgb(0x9a9a9a)));
+            c.text(fonts, Face::Bold, key, vec2(pen + kw / 2.0, y + 7.0), KEY_SIZE, Align::Center, TEXT);
+            pen += kw;
+        }
+        pen += 36.0;
     }
     start
 }

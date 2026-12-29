@@ -26,6 +26,8 @@ pub struct Cx {
     pub input: InputSystem,
     /// Last reported crossfader position. Only reported when it moves.
     pub fader: FaderPos,
+    /// Last controller used to operate a menu. None shows PC prompts.
+    pub controller: Option<u8>,
     /// Mouse, keys and typing, for screens that use them. Only valid while drawing.
     pub desk: Desk,
     /// Window handle, the owner of Windows dialogs.
@@ -116,15 +118,41 @@ pub trait Screen {
 }
 
 /// Audio decoded in the background.
-pub type Loading = Receiver<anyhow::Result<Music>>;
+pub struct Loading {
+    result: Receiver<anyhow::Result<Music>>,
+    _wanted: Arc<()>,
+}
 
-pub fn load_music(song: &Song, rate: u32) -> Loading {
-    load_stems(song.stems(), song.file.gain, rate)
+impl std::ops::Deref for Loading {
+    type Target = Receiver<anyhow::Result<Music>>;
+    fn deref(&self) -> &Self::Target {
+        &self.result
+    }
+}
+
+pub fn load_music(song: &Song, difficulty: Option<djc_core::Difficulty>, rate: u32) -> Loading {
+    if !song.on_disc() {
+        return load_stems(song.stems(), song.file.gain, rate);
+    }
+    let (tx, result) = std::sync::mpsc::channel();
+    let token = Arc::new(());
+    let wanted = Arc::downgrade(&token);
+    let song = song.clone();
+    std::thread::spawn(move || {
+        let load = || {
+            let samples = difficulty.map(|d| song.disc_samples(d)).transpose()?.flatten();
+            let preview = difficulty.is_none().then_some(song.file.preview);
+            djc_jobs::disc_music(song.stems(), samples, song.file.gain, rate, preview, &|| wanted.strong_count() > 0)
+        };
+        _ = tx.send(load());
+    });
+    Loading { result, _wanted: token }
 }
 
 fn clip(source: &Source) -> anyhow::Result<Clip> {
     match source {
         Source::Disk(path) => Clip::load(path),
+        Source::Disc { .. } => anyhow::bail!("disc stems must be loaded together"),
         Source::Packed(..) => {
             Clip::decode(source.read()?, source.path().extension().and_then(|e| e.to_str()).unwrap_or_default())
         }
@@ -157,7 +185,7 @@ pub fn load_stems(stems: [Option<Source>; 4], gain: f32, rate: u32) -> Loading {
         };
         _ = tx.send(load());
     });
-    rx
+    Loading { result: rx, _wanted: Arc::new(()) }
 }
 
 impl Cx {
@@ -167,7 +195,7 @@ impl Cx {
         audio.volumes(settings.master, settings.music, settings.sfx);
         let sfx = Sfx::load(root, audio.sample_rate());
         let tune = if offline { Tune::default() } else { Tune::load(root, audio.sample_rate()) };
-        let library = Library::scan(&root.join("songs"));
+        let library = Library::for_game(&root.join("songs"));
         let mut fonts = theme::fonts(root)?;
         let mut text: String = (' '..='~').chain("‘’“”…é×".chars()).chain(djc_ui::icon::ALL).collect();
         for s in &library.songs {
@@ -178,6 +206,7 @@ impl Cx {
         Ok(Self {
             input: InputSystem::new(settings.input.clone()),
             fader: FaderPos::Center,
+            controller: None,
             desk: Desk::default(),
             window: 0,
             library,
@@ -414,6 +443,19 @@ impl App {
         let open = !self.covered();
         for e in events {
             let nav = self.menus.translate(e);
+            // A controller may be connected but resting on the desk. Only
+            // actual actions change the prompts, never its initial reports.
+            if nav.is_some() {
+                self.cx.controller = match e.source {
+                    djc_input::Source::Pad(slot) => Some(slot),
+                    djc_input::Source::Keyboard => None,
+                };
+            } else if let djc_input::Source::Pad(slot) = e.source
+                && e.kind == Kind::Connected(false)
+                && self.cx.controller == Some(slot)
+            {
+                self.cx.controller = None;
+            }
             if let Kind::Fader { zone, .. } = e.kind {
                 self.cx.fader = zone;
             }

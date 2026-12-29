@@ -127,7 +127,7 @@ impl Play {
                 hud
             },
             away: false,
-            state: State::Loading(load_music(song, cx.audio.sample_rate())),
+            state: State::Loading(load_music(song, Some(difficulty), cx.audio.sample_rate())),
             song: song.clone(),
             night: Night::new(&chart.tempo, chart.end),
             chart,
@@ -202,6 +202,9 @@ impl Play {
     /// The music starts after `lead` seconds.
     fn start(&mut self, cx: &mut Cx, lead: f64) {
         let Some(music) = &self.music else { return };
+        if !self.song.on_disc() {
+            self.highway.mix_cues(music, false);
+        }
         self.gains = [1.0; 4];
         self.knob = Knob::default();
         self.rub = Rub::default();
@@ -582,9 +585,11 @@ impl Screen for Play {
             }
             return Go::Stay;
         }
-        // Releases still have to reach the judge during a pause.
+        // During loading the clock still belongs to the preview, even after decoding
+        // finishes. Only a paused run should keep processing releases and fader input.
         let releasing = matches!(e.kind, Kind::Button { down: false, .. } | Kind::Fader { .. });
-        if !matches!(self.state, State::Playing) && !(releasing && self.music.is_some()) {
+        let paused = matches!(self.state, State::Paused { .. } | State::CountIn(_));
+        if !(matches!(self.state, State::Playing) || paused && releasing) {
             return Go::Stay;
         }
         match e.kind {
@@ -873,6 +878,25 @@ mod tests {
     }
 
     #[test]
+    fn loading_inputs_cannot_judge_notes_on_the_preview_clock() {
+        let root = std::env::temp_dir().join(format!("djclone-preview-{}", std::process::id()));
+        let song = crate::capture::sampler_song(&root.join("songs")).unwrap();
+        let mut cx = Cx::new(&root, true).unwrap();
+        let music = Arc::new(Music::default());
+        cx.audio.play(music.clone(), 45.0, 0.0);
+        let mut play = Play::new(&mut cx, &song, Difficulty::Hard, Mode::Player).unwrap();
+        play.music = Some(music);
+        let mut rig = Rig { cx, play, platter: vec![], next: 0.0 };
+        rig.button(Button::Green, false);
+        rig.send(Kind::Fader { zone: djc_core::FaderPos::Center, position: 0.0, delta: 0.0 });
+        assert!(rig.play.session.time() <= 0.0);
+        rig.play.start(&mut rig.cx, 0.0);
+        rig.button(Button::Green, true);
+        assert_eq!(rig.play.session.note(0).phase, Phase::Hit);
+        assert!(rig.play.session.score() > 0);
+    }
+
+    #[test]
     fn the_platter_scratches_slowly_and_throws_the_song_back() {
         let root = std::env::temp_dir().join(format!("djclone-platter-{}", std::process::id()));
         let song = crate::capture::sampler_song(&root.join("songs")).unwrap();
@@ -888,7 +912,7 @@ mod tests {
         play.highway = Highway::new(play.chart.clone());
         let rules = Rules { rewind_streak: 2, rewind_beats: 4.0, ..Rules::for_difficulty(Difficulty::Hard) };
         play.session = Session::new(play.chart.clone(), rules);
-        play.music = Some(Arc::new(crate::app::load_music(&song, 48_000).recv().unwrap().unwrap()));
+        play.music = Some(Arc::new(crate::app::load_music(&song, None, 48_000).recv().unwrap().unwrap()));
         play.start(&mut cx, 0.3);
         let mut r = Rig { cx, play, platter: vec![], next: 0.0 };
 

@@ -51,7 +51,11 @@ impl WindowInput {
         match event {
             WindowEvent::CursorMoved { position, .. } => {
                 let size = window.inner_size();
-                desk.moved(App::locate((size.width, size.height), position.x, position.y));
+                let at = App::locate((size.width, size.height), position.x, position.y);
+                if desk.pointer.distance_squared(at) > 0.01 {
+                    app.cx.controller = None;
+                }
+                desk.moved(at);
             }
             WindowEvent::CursorLeft { .. } => desk.left(),
             WindowEvent::MouseInput { state, button, .. } => {
@@ -61,18 +65,23 @@ impl WindowInput {
                     winit::event::MouseButton::Middle => MouseButton::Middle,
                     _ => return,
                 };
+                app.cx.controller = None;
                 desk.button(button, *state == ElementState::Pressed);
             }
-            WindowEvent::MouseWheel { delta, .. } => desk.wheel(match delta {
-                MouseScrollDelta::LineDelta(_, y) => *y,
-                MouseScrollDelta::PixelDelta(p) => p.y as f32 / 100.0,
-            }),
+            WindowEvent::MouseWheel { delta, .. } => {
+                app.cx.controller = None;
+                desk.wheel(match delta {
+                    MouseScrollDelta::LineDelta(_, y) => *y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 100.0,
+                });
+            }
             WindowEvent::ModifiersChanged(m) => {
                 let s = m.state();
                 desk.mods = Mods { ctrl: s.control_key(), shift: s.shift_key(), alt: s.alt_key() };
             }
             // Windows replays held keys when the window regains focus. Those are not presses.
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => {
+                app.cx.controller = None;
                 let mods = desk.mods;
                 let key = match event.key_without_modifiers() {
                     WinitKey::Named(k) => named(k),

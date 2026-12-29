@@ -2,6 +2,7 @@
 
 use super::camera::PLAY_ANGLE;
 use super::draw::on_record;
+use djc_core::ScratchDir;
 use djc_ui::{Align, Canvas, Color, Face, Fonts, Paint, Vec2, icon, rgb, vec2};
 
 /// Deterministic generator, so captures are repeatable.
@@ -27,6 +28,7 @@ enum Look {
     Dot,
     Haze,
     Glyph,
+    Streak,
 }
 
 struct Particle {
@@ -84,6 +86,8 @@ const MOST: usize = 500;
 
 pub struct Effects {
     particles: Vec<Particle>,
+    spray_wait: [f32; 2],
+    glyph_wait: [f32; 2],
     bolts: Vec<Bolt>,
     flashes: Vec<Flash>,
     waves: Vec<Wave>,
@@ -93,18 +97,29 @@ pub struct Effects {
 
 impl Default for Effects {
     fn default() -> Self {
-        Self { particles: vec![], bolts: vec![], flashes: vec![], waves: vec![], wedges: vec![], dice: Dice::new(7) }
+        Self {
+            glyph_wait: [0.0; 2],
+            particles: vec![],
+            spray_wait: [0.0; 2],
+            bolts: vec![],
+            flashes: vec![],
+            waves: vec![],
+            wedges: vec![],
+            dice: Dice::new(7),
+        }
     }
 }
 
 impl Effects {
     pub fn update(&mut self, dt: f32) {
+        self.spray_wait.iter_mut().for_each(|t| *t -= dt);
         for p in &mut self.particles {
+            p.angle += p.spin * dt;
             p.age += dt;
             p.at += p.velocity * dt;
             p.velocity *= (-p.drag * dt).exp();
-            p.angle += p.spin * dt;
         }
+        self.glyph_wait.iter_mut().for_each(|t| *t -= dt);
         self.bolts.iter_mut().for_each(|b| b.age += dt);
         self.flashes.iter_mut().for_each(|b| b.age += dt);
         self.waves.iter_mut().for_each(|b| b.age += dt);
@@ -144,15 +159,44 @@ impl Effects {
         self.dots(at, 6, color);
     }
 
-    /// One stroke of a scratch.
-    pub fn stroke(&mut self, at: Vec2, radius: f32, side: f32, color: Color) {
-        self.flashes.push(Flash { at, color, size: 88.0, age: 0.0, life: 0.20 });
+    /// One impact per judged stroke. The flash sits over the scratch strip,
+    /// while its wave spreads underneath and the fan leaves the next cue clear.
+    pub fn stroke(&mut self, at: Vec2, radius: f32, side: f32, dir: ScratchDir, color: Color) {
+        self.flashes.push(Flash { at, color, size: 68.0, age: 0.0, life: 0.16 });
         let seed = self.seed();
-        self.waves.push(Wave { radius, color, seed, age: 0.1 });
-        self.arcs(at, 5, 135.0, color);
-        for _ in 0..2 {
-            self.spray(at, side, color);
+        self.waves.push(Wave { radius, color, seed, age: 0.04 });
+        let edge = at + vec2(side * 43.0, 0.0);
+        self.dots(edge + vec2(side * 26.0, 0.0), 4, color);
+        for i in -1..=1 {
+            let aim = fan(side, dir, i as f32 * 0.52);
+            let tip = edge + aim * self.dice.range(105.0, 172.0);
+            let life = self.dice.range(0.085, 0.15);
+            self.bolt(edge, tip, life, color.fade(0.67));
         }
+        self.sparks(at, side, dir, color, 11, 1.0);
+        self.spray(at, side, dir, color);
+    }
+
+    fn sparks(&mut self, at: Vec2, side: f32, dir: ScratchDir, color: Color, count: usize, power: f32) {
+        let mut d = self.dice;
+        // Space the rays across the fan so random clusters never wash out the knob.
+        for j in 0..count {
+            let offset = (j as f32 + d.range(0.15, 0.85)) / count as f32;
+            let aim = fan(side, dir, (offset - 0.5) * 1.85);
+            self.add(Particle {
+                look: Look::Streak,
+                at: at + vec2(side * d.range(35.0, 70.0), d.range(-26.0, 26.0)),
+                velocity: aim * d.range(920.0, 1820.0) * power,
+                drag: d.range(3.8, 6.2),
+                size: d.range(1.6, 3.6),
+                angle: 0.0,
+                spin: 0.0,
+                age: 0.0,
+                life: d.range(0.16, 0.32),
+                color,
+            });
+        }
+        self.dice = d;
     }
 
     /// A crossfade made in time.
@@ -172,12 +216,12 @@ impl Effects {
             let mut d = self.dice;
             let p = Particle {
                 look: Look::Dot,
+                angle: 0.0,
+                spin: 0.0,
                 at: at + vec2(d.range(-26.0, 26.0), d.range(-34.0, 0.0)),
                 velocity: vec2(d.range(-120.0, 70.0), d.range(-520.0, -190.0)),
                 drag: 2.6,
                 size: d.range(3.6, 6.6),
-                angle: 0.0,
-                spin: 0.0,
                 age: 0.0,
                 life: d.range(0.42, 0.72),
                 color,
@@ -193,12 +237,12 @@ impl Effects {
             let mut d = self.dice;
             let p = Particle {
                 look: Look::Dot,
+                angle: 0.0,
+                spin: 0.0,
                 at: at + vec2(d.range(-52.0, 52.0), d.range(-30.0, 6.0)),
                 velocity: vec2(d.range(-70.0, 70.0), d.range(-230.0, -40.0)),
                 drag: 3.0,
                 size: d.range(1.8, 4.2),
-                angle: 0.0,
-                spin: 0.0,
                 age: 0.0,
                 life: d.range(0.25, 0.6),
                 color: color.mix(Color::WHITE, d.range(0.2, 0.8)),
@@ -208,28 +252,37 @@ impl Effects {
         }
     }
 
-    /// The arrows and colored haze of a scratch. `side` is the direction they fly.
-    pub fn spray(&mut self, at: Vec2, side: f32, color: Color) {
-        for i in 0..5 {
-            let mut d = self.dice;
-            let glyph = i < 2;
-            // Everything flies up and off the record.
-            let aim = Vec2::from_angle(-1.571 + side * d.range(0.25, 1.05)) * d.range(230.0, 560.0);
-            let p = Particle {
-                look: if glyph { Look::Glyph } else { Look::Haze },
-                at: at + vec2(d.range(-20.0, 20.0), d.range(-34.0, 4.0)),
-                velocity: aim,
-                drag: 2.0,
-                size: if glyph { d.range(20.0, 44.0) } else { d.range(7.0, 34.0) },
-                angle: d.range(-0.8, 0.8),
+    /// A lighter stream between hits and during free scratches. Sensor
+    /// reports and scored strokes share one emission clock per side.
+    pub fn spray(&mut self, at: Vec2, side: f32, dir: ScratchDir, color: Color) {
+        let i = usize::from(side > 0.0);
+        if self.spray_wait[i] > 0.0 {
+            return;
+        }
+        // Keep fractional time at low frame rates, without banking missed bursts.
+        self.spray_wait[i] = self.spray_wait[i].max(-0.016) + 0.036;
+        self.sparks(at, side, dir, color, 3, 0.53);
+        let glyph = self.glyph_wait[i] <= 0.0;
+        if glyph {
+            self.glyph_wait[i] = 0.13;
+        }
+        let mut d = self.dice;
+        for j in 0..3 {
+            let arrow = glyph && j == 0;
+            self.add(Particle {
+                look: if arrow { Look::Glyph } else { Look::Haze },
+                at: at + vec2(side * d.range(46.0, 77.0), d.range(-24.0, 6.0)),
+                velocity: vec2(side * d.range(180.0, 370.0), d.range(-480.0, -210.0)),
+                drag: 2.4,
+                size: if arrow { d.range(24.0, 32.0) } else { d.range(16.0, 37.0) },
+                angle: d.range(-0.4, 0.4),
                 spin: d.range(-1.5, 1.5),
                 age: 0.0,
-                life: d.range(0.35, 0.75),
+                life: d.range(0.28, 0.48),
                 color,
-            };
-            self.dice = d;
-            self.add(p);
+            });
         }
+        self.dice = d;
     }
 
     pub fn bolt(&mut self, from: Vec2, to: Vec2, life: f32, color: Color) {
@@ -320,6 +373,17 @@ impl Effects {
             let k = 1.0 - p.age / p.life;
             let fade = (k * 2.2).min(1.0);
             match p.look {
+                Look::Streak => {
+                    // The glowing tip separates from the trailing light at speed
+                    // and contracts into an ember as the spark slows.
+                    let tail = p.at - p.velocity * (0.044 * k);
+                    let hot = p.color.mix(Color::WHITE, 0.82);
+                    let paint = Paint::horizontal(p.color.fade(0.0), hot.fade(0.93 * fade))
+                        .glow(3.4, p.color.fade(0.26 * k))
+                        .additive();
+                    c.line(tail, p.at, p.size * (0.4 + 0.6 * k), paint);
+                    c.light(p.at, p.size * 2.7, p.color.fade(0.54 * fade));
+                }
                 Look::Dot => {
                     c.light(p.at, p.size * 2.6, p.color.fade(0.8 * fade));
                     c.circle(
@@ -328,7 +392,7 @@ impl Effects {
                         Paint::from(p.color.mix(Color::WHITE, 0.45).fade(fade)).soft(1.2),
                     );
                 }
-                Look::Haze => c.light(p.at, p.size * (1.5 - 0.5 * k), p.color.fade(0.5 * k)),
+                Look::Haze => c.light(p.at, p.size * (1.5 - 0.5 * k), p.color.fade(0.23 * k)),
                 Look::Glyph => c.scope(|c| {
                     c.rotate_at(p.at, p.angle);
                     let text = icon::SCRATCH.to_string();
@@ -354,6 +418,18 @@ impl Effects {
     }
 }
 
+/// Positive screen Y points toward the player. Keep even downstrokes
+/// mostly horizontal so the sparks have room before the bottom of the screen.
+fn fan(side: f32, dir: ScratchDir, spread: f32) -> Vec2 {
+    let angle = spread
+        + match dir {
+            ScratchDir::Up => -0.56,
+            ScratchDir::Down => 0.35,
+            ScratchDir::Any => 0.0,
+        };
+    vec2(side * angle.cos(), angle.sin())
+}
+
 /// Draws a jagged line by repeatedly displacing midpoints, with thinner side branches.
 fn fork(c: &mut Canvas, from: Vec2, to: Vec2, rough: f32, depth: u32, width: f32, color: Color, dice: &mut Dice) {
     let mut pts = vec![from, to];
@@ -377,5 +453,55 @@ fn fork(c: &mut Canvas, from: Vec2, to: Vec2, rough: f32, depth: u32, width: f32
             let b = a + (to - from).rotate(Vec2::from_angle(dice.range(-0.9, 0.9))) * dice.range(0.2, 0.45);
             fork(c, a, b, rough, 3, width * 0.55, color.fade(0.7), dice);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stroke_throws_light_outward_and_tracks_the_platter() {
+        for side in [-1.0, 1.0] {
+            for dir in [ScratchDir::Up, ScratchDir::Down] {
+                let mut fx = Effects::default();
+                fx.stroke(Vec2::ZERO, 5.0, side, dir, Color::WHITE);
+                assert_eq!((fx.flashes.len(), fx.waves.len()), (1, 1));
+                assert!(fx.bolts.iter().all(|b| (b.to.x - b.from.x) * side > 0.0));
+                let mut y = 0.0;
+                for p in fx.particles.iter().filter(|p| matches!(p.look, Look::Streak)) {
+                    assert!(p.velocity.x * side > 0.0);
+                    y += p.velocity.y;
+                }
+                assert!(if dir == ScratchDir::Up { y < 0.0 } else { y > 0.0 });
+                fx.update(0.18);
+                assert!(fx.flashes.is_empty() && fx.bolts.is_empty());
+                assert!(!fx.particles.is_empty(), "sparks outlast the flash");
+                fx.update(1.0);
+                assert!(fx.waves.is_empty() && fx.particles.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn scratch_spray_is_visible_and_rate_limited_per_side() {
+        let mut fx = Effects::default();
+        fx.stroke(Vec2::ZERO, 5.0, 1.0, ScratchDir::Up, Color::WHITE);
+        let arrows = |fx: &Effects| fx.particles.iter().filter(|p| matches!(p.look, Look::Glyph)).count();
+        assert!(fx.particles.iter().any(|p| matches!(p.look, Look::Haze)));
+        let count = fx.particles.len();
+        assert_eq!(arrows(&fx), 1);
+        fx.spray(Vec2::ZERO, 1.0, ScratchDir::Up, Color::WHITE);
+        assert_eq!(fx.particles.len(), count);
+        fx.spray(Vec2::ZERO, -1.0, ScratchDir::Down, Color::WHITE);
+        assert_eq!(arrows(&fx), 2);
+        fx.update(0.06);
+        fx.spray(Vec2::ZERO, 1.0, ScratchDir::Up, Color::WHITE);
+        assert_eq!(arrows(&fx), 2, "glyphs are less frequent than sparks");
+        fx.update(0.08);
+        fx.spray(Vec2::ZERO, 1.0, ScratchDir::Down, Color::WHITE);
+        assert_eq!(arrows(&fx), 3);
+        fx.update(1.0);
+        assert!(fx.particles.is_empty());
     }
 }

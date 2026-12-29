@@ -136,6 +136,13 @@ impl SongFile {
 #[derive(Clone, Debug)]
 pub enum Source {
     Disk(PathBuf),
+    /// A bounded file inside a read-only disc image.
+    Disc {
+        iso: PathBuf,
+        name: String,
+        offset: u64,
+        size: u64,
+    },
     /// The name inside a zip file.
     Packed(Arc<Archive>, String),
 }
@@ -143,6 +150,17 @@ pub enum Source {
 impl Source {
     pub fn read(&self) -> std::io::Result<Vec<u8>> {
         match self {
+            Source::Disc { iso, offset, size, .. } => {
+                use std::io::{Read, Seek, SeekFrom};
+                if *size > 96 << 20 {
+                    return Err(std::io::Error::other("disc file too large"));
+                }
+                let mut f = std::fs::File::open(iso)?;
+                f.seek(SeekFrom::Start(*offset))?;
+                let mut bytes = vec![0; *size as usize];
+                f.read_exact(&mut bytes)?;
+                Ok(bytes)
+            }
             Source::Disk(path) => std::fs::read(path),
             Source::Packed(archive, name) => archive.read(name),
         }
@@ -150,6 +168,9 @@ impl Source {
 
     pub fn exists(&self) -> bool {
         match self {
+            Source::Disc { iso, offset, size, .. } => {
+                iso.metadata().is_ok_and(|m| offset.saturating_add(*size) <= m.len())
+            }
             Source::Disk(path) => path.is_file(),
             Source::Packed(archive, name) => archive.has(name),
         }
@@ -158,6 +179,7 @@ impl Source {
     /// Only for messages and the file extension. It does not exist for a packed file.
     pub fn path(&self) -> PathBuf {
         match self {
+            Source::Disc { iso, name, .. } => iso.join(name),
             Source::Disk(path) => path.clone(),
             Source::Packed(archive, name) => archive.path().join(name),
         }
@@ -172,14 +194,35 @@ pub struct Song {
     /// For a song in a zip file this is only a name for messages.
     pub dir: PathBuf,
     pub file: SongFile,
-    /// The zip file and the folder in it, ending in `/` unless empty.
-    pack: Option<(Arc<Archive>, String)>,
+    storage: Storage,
+}
+
+#[derive(Clone, Debug)]
+enum Storage {
+    Folder,
+    Zip(Arc<Archive>, String),
+    Disc(Arc<crate::disc::Mix>),
 }
 
 impl Song {
+    pub(crate) fn from_disc(id: String, dir: PathBuf, file: SongFile, mix: crate::disc::Mix) -> Self {
+        Self { id, dir, file, storage: Storage::Disc(Arc::new(mix)) }
+    }
+
+    pub(crate) fn disc(&self) -> Option<&crate::disc::Mix> {
+        match &self.storage {
+            Storage::Disc(mix) => Some(mix),
+            _ => None,
+        }
+    }
+
+    pub fn on_disc(&self) -> bool {
+        self.disc().is_some()
+    }
+
     pub fn open(dir: &Path) -> Result<Self, SongError> {
         let id = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        Self::load(id, dir.into(), None)
+        Self::load(id, dir.into(), Storage::Folder)
     }
 
     /// All songs in a zip file: every folder in it with a `song.json`, or its top level.
@@ -196,13 +239,13 @@ impl Song {
                 let name = inside.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty());
                 let id = name
                     .map_or_else(|| whole.file_stem().unwrap_or_default().to_string_lossy().into_owned(), Into::into);
-                Self::load(id, whole.join(&inside), Some((archive.clone(), inside)))
+                Self::load(id, whole.join(&inside), Storage::Zip(archive.clone(), inside))
             })
             .collect();
         if found.is_empty() { vec![Err(SongError::invalid(whole, "there is no song in this zip file"))] } else { found }
     }
 
-    fn load(id: String, dir: PathBuf, pack: Option<(Arc<Archive>, String)>) -> Result<Self, SongError> {
+    fn load(id: String, dir: PathBuf, storage: Storage) -> Result<Self, SongError> {
         let file = SongFile {
             version: 0,
             title: String::new(),
@@ -216,7 +259,7 @@ impl Song {
             length: 0.0,
             charts: BTreeMap::new(),
         };
-        let mut song = Self { id, dir, file, pack };
+        let mut song = Self { id, dir, file, storage };
         song.file = song.json("song.json")?;
         song.file.validate().map_err(|m| SongError::invalid(&song.source("song.json").path(), m))?;
         Ok(song)
@@ -224,9 +267,10 @@ impl Song {
 
     /// `name` is relative to the song folder, as in `song.json`.
     pub fn source(&self, name: &str) -> Source {
-        match &self.pack {
-            Some((archive, inside)) => Source::Packed(archive.clone(), format!("{inside}{name}")),
-            None => Source::Disk(self.dir.join(name)),
+        match &self.storage {
+            Storage::Disc(mix) => mix.files.get(name).cloned().unwrap_or_else(|| Source::Disk(self.dir.join(name))),
+            Storage::Zip(archive, inside) => Source::Packed(archive.clone(), format!("{inside}{name}")),
+            Storage::Folder => Source::Disk(self.dir.join(name)),
         }
     }
 
@@ -235,18 +279,24 @@ impl Song {
         let path = source.path();
         let bytes = match &source {
             Source::Packed(archive, name) => archive.read_up_to(name, MAX_JSON),
-            Source::Disk(path) => std::fs::read(path),
+            _ => source.read(),
         };
         let bytes = bytes.map_err(|source| SongError::Io { path: path.clone(), source })?;
         parse(&path, &bytes)
     }
 
     pub fn zip(&self) -> Option<&Path> {
-        self.pack.as_ref().map(|(a, _)| a.path())
+        match &self.storage {
+            Storage::Zip(a, _) => Some(a.path()),
+            _ => None,
+        }
     }
 
     /// Copies the files the game needs into a new folder, for editing. Removes the folder again if that fails.
     pub fn unpack(&self, to: &Path) -> std::io::Result<()> {
+        if matches!(self.storage, Storage::Disc(_)) {
+            return Err(std::io::Error::other("disc mixes are read-only"));
+        }
         std::fs::create_dir(to)?;
         let charts = self.file.charts.values().map(|c| c.file.as_str());
         let files = self.file.audio.list().into_iter().flatten().chain(charts).chain(["song.json"]);
@@ -265,7 +315,10 @@ impl Song {
             .charts
             .get(&difficulty)
             .ok_or_else(|| SongError::invalid(&self.dir, format!("no {} chart", difficulty.name())))?;
-        let chart: Chart = self.json(&r.file)?;
+        let chart: Chart = match &self.storage {
+            Storage::Disc(mix) => mix.chart(&r.file).map_err(|e| SongError::invalid(&self.dir, e.to_string()))?.0,
+            _ => self.json(&r.file)?,
+        };
         chart.validate().map_err(|m| SongError::invalid(&self.source(&r.file).path(), m))?;
         Ok(chart)
     }

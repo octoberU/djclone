@@ -26,16 +26,20 @@ pub enum Phrase {
     Effects,
     /// Where the crossfader is free.
     Mixing,
+    GreenCue,
+    BlueCue,
 }
 
 impl Phrase {
-    pub const ALL: [Phrase; 3] = [Phrase::Euphoria, Phrase::Effects, Phrase::Mixing];
+    pub const ALL: [Phrase; 5] = [Phrase::Euphoria, Phrase::Effects, Phrase::Mixing, Phrase::GreenCue, Phrase::BlueCue];
 
     pub fn of(self, chart: &Chart) -> Vec<Span> {
         match self {
             Phrase::Euphoria => chart.euphoria.clone(),
             Phrase::Effects => chart.effects.iter().map(|e| e.span).collect(),
             Phrase::Mixing => chart.free_fader.clone(),
+            Phrase::GreenCue => chart.mix_green.clone(),
+            Phrase::BlueCue => chart.mix_blue.clone(),
         }
     }
     fn of_mut(self, chart: &mut Chart) -> Vec<&mut Span> {
@@ -43,6 +47,8 @@ impl Phrase {
             Phrase::Euphoria => chart.euphoria.iter_mut().collect(),
             Phrase::Effects => chart.effects.iter_mut().map(|e| &mut e.span).collect(),
             Phrase::Mixing => chart.free_fader.iter_mut().collect(),
+            Phrase::GreenCue => chart.mix_green.iter_mut().collect(),
+            Phrase::BlueCue => chart.mix_blue.iter_mut().collect(),
         }
     }
     fn retain(self, chart: &mut Chart, keep: impl Fn(&Span) -> bool) {
@@ -50,6 +56,8 @@ impl Phrase {
             Phrase::Euphoria => chart.euphoria.retain(keep),
             Phrase::Effects => chart.effects.retain(|e| keep(&e.span)),
             Phrase::Mixing => chart.free_fader.retain(keep),
+            Phrase::GreenCue => chart.mix_green.retain(keep),
+            Phrase::BlueCue => chart.mix_blue.retain(keep),
         }
     }
 }
@@ -567,6 +575,15 @@ pub fn mark_effect(chart: &Chart, zone: EffectZone) -> Result<Edit, Refused> {
     mark(chart, Phrase::Effects, zone.span, |c| c.effects.push(zone))
 }
 
+/// An authored indicator takes precedence over stem analysis for this section.
+pub fn mark_cue(chart: &Chart, lane: Lane, span: Span) -> Result<Edit, Refused> {
+    match lane {
+        Lane::Green => mark(chart, Phrase::GreenCue, span, |c| c.mix_green.push(span)),
+        Lane::Blue => mark(chart, Phrase::BlueCue, span, |c| c.mix_blue.push(span)),
+        Lane::Red => Err(Refused { why: Mistake::Mixed, tried: Chart::default() }),
+    }
+}
+
 /// Frees the crossfader. Its moves inside become suggestions.
 pub fn mark_mixing(chart: &Chart, span: Span) -> Result<Edit, Refused> {
     let tried = Chart { free_fader: vec![span], ..Default::default() };
@@ -669,6 +686,12 @@ pub fn paste(chart: &Chart, clip: &Clip, at: Tick) -> (Edit, Option<(usize, Mist
     for &e in &clip.part.effects {
         let marked = mark_effect(&next, EffectZone { span: later(e.span), ..e });
         take(&mut next, marked);
+    }
+    for (lane, spans) in [(Lane::Green, &clip.part.mix_green), (Lane::Blue, &clip.part.mix_blue)] {
+        for &s in spans {
+            let marked = mark_cue(&next, lane, later(s));
+            take(&mut next, marked);
+        }
     }
     for &s in &clip.part.free_fader {
         let marked = mark_mixing(&next, later(s));

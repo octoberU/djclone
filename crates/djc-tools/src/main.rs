@@ -99,7 +99,7 @@ fn demo_song(songs: &Path, t: &synth::Tune) -> Result<()> {
 
 /// Loads every song like the game does, and checks that a perfect run gets a full combo on every chart.
 fn check(songs: &Path) -> Result<()> {
-    let library = Library::scan(songs);
+    let library = Library::for_game(songs);
     let mut problems = library.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>();
     for song in &library.songs {
         println!("{} ({})", song.file.title(), song.id);

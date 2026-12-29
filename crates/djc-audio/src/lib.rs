@@ -3,6 +3,7 @@
 //! [`AudioEngine`] owns the output thread and sends it commands. [`mixer::Mixer`] runs on that thread and must not
 //! allocate, free or block.
 
+mod activity;
 mod clip;
 mod clock;
 mod effect;
