@@ -115,6 +115,7 @@ fn playback_start(chart: &Compiled, on_disc: bool, lead: f64) -> (f64, f32) {
             chart.notes.first().map(|n| n.start),
             chart.fader.first().map(|f| f.time),
             chart.spikes.first().map(|s| s.time),
+            chart.auto_fader.iter().find(|a| a.2 != djc_core::FaderPos::Center).map(|a| a.0),
             chart.free_fader.first().map(|z| z.0),
             chart.effects.first().map(|e| e.start),
         ]
@@ -877,6 +878,10 @@ mod tests {
         chart.fader.push(djc_core::FaderChange { tick: 15 * PPQ, pos: djc_core::FaderPos::Left });
         assert_eq!(start(&chart, true), (2.5, 1.0));
         chart.fader.clear();
+        let span = djc_core::Span { tick: 15 * PPQ, len: PPQ };
+        chart.auto_fader.push(djc_core::AutoFade { span, pos: djc_core::FaderPos::Left });
+        assert_eq!(start(&chart, true), (2.5, 1.0), "the same on every difficulty");
+        chart.auto_fader.clear();
         chart.notes[0].tick = 8 * PPQ;
         assert_eq!(start(&chart, true), (-1.0, 0.0));
         chart.notes[0].tick = 0;

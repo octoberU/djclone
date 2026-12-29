@@ -141,6 +141,13 @@ pub struct Span {
     pub len: Tick,
 }
 
+/// A crossfade the game makes for the player, who leaves the crossfader where [`Chart::fader`] has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoFade {
+    pub span: Span,
+    pub pos: FaderPos,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Difficulty {
@@ -174,6 +181,9 @@ pub struct Chart {
     /// Quick crossfades: over to `pos` and straight back to where `fader` has it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spikes: Vec<FaderChange>,
+    /// Only heard, never judged or shown. Easier charts from the discs have them, so they are not saved.
+    #[serde(skip)]
+    pub auto_fader: Vec<AutoFade>,
     /// Zones where the player mixes the two songs freely. Moves of the crossfader inside are only a suggestion.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub free_fader: Vec<Span>,
@@ -196,6 +206,7 @@ impl Default for Chart {
             notes: vec![],
             fader: vec![],
             spikes: vec![],
+            auto_fader: vec![],
             free_fader: vec![],
             mix_green: vec![],
             mix_blue: vec![],
@@ -216,6 +227,7 @@ impl Chart {
         let fader = std::mem::take(&mut self.fader);
         self.spikes.retain(|s| at(&fader, s.tick) != s.pos);
         self.fader = fader;
+        self.auto_fader.sort_by_key(|a| a.span.tick);
         self.free_fader.sort_by_key(|s| s.tick);
         self.mix_green.sort_by_key(|s| s.tick);
         self.mix_blue.sort_by_key(|s| s.tick);
@@ -279,9 +291,11 @@ impl Chart {
             return Err(format!("the crossfader has two moves at tick {}", s.tick));
         }
         let effects = self.effects.iter().map(|e| e.span).collect();
+        let auto_fader = self.auto_fader.iter().map(|a| a.span).collect();
         for (name, spans) in [
             ("euphoria", &self.euphoria),
             ("effects", &effects),
+            ("automatic crossfade", &auto_fader),
             ("free fader", &self.free_fader),
             ("green cues", &self.mix_green),
             ("blue cues", &self.mix_blue),
@@ -299,6 +313,7 @@ impl Chart {
         self.euphoria
             .iter()
             .chain(self.effects.iter().map(|e| &e.span))
+            .chain(self.auto_fader.iter().map(|a| &a.span))
             .chain(&self.free_fader)
             .chain(&self.mix_green)
             .chain(&self.mix_blue)
@@ -370,6 +385,8 @@ impl Chart {
             let next = next.min(spikes.get(i + 1).map_or(f64::INFINITY, |s: &CompiledSpike| s.time));
             spikes[i].until = spikes[i].until.min(time + (next - time) * 0.5);
         }
+        let auto_fader =
+            self.auto_fader.iter().map(|a| (sec(a.span.tick), sec(a.span.tick + a.span.len), a.pos)).collect();
         let free_fader = spans(&self.free_fader);
         let ends = notes.iter().map(|n: &CompiledNote| n.end).chain(free_fader.iter().map(|z| z.1));
         let end = ends.fold(0.0, f64::max);
@@ -396,7 +413,18 @@ impl Chart {
             mix_markers.extend(cues.iter().map(|s| (lane, sec(s.tick), sec(s.tick + s.len))));
         }
         mix_markers.sort_by(|a, b| a.1.total_cmp(&b.1));
-        Ok(Compiled { notes, fader, spikes, free_fader, mix_markers, euphoria, effects, end, tempo: tempo.clone() })
+        Ok(Compiled {
+            notes,
+            fader,
+            spikes,
+            auto_fader,
+            free_fader,
+            mix_markers,
+            euphoria,
+            effects,
+            end,
+            tempo: tempo.clone(),
+        })
     }
 }
 
@@ -452,6 +480,7 @@ pub struct Compiled {
     pub notes: Vec<CompiledNote>,
     pub fader: Vec<CompiledFade>,
     pub spikes: Vec<CompiledSpike>,
+    pub auto_fader: Vec<(f64, f64, FaderPos)>,
     pub free_fader: Vec<(f64, f64)>,
     pub mix_markers: Vec<(Lane, f64, f64)>,
     /// Start of the first note and end of the last note of each phrase.
@@ -472,6 +501,13 @@ impl Compiled {
     pub fn mix_at(&self, t: f64) -> FaderPos {
         let i = self.spikes.partition_point(|s| s.time <= t);
         self.spikes[..i].last().filter(|s| t < s.until).map_or_else(|| self.fader_at(t), |s| s.pos)
+    }
+
+    /// Where the game has the crossfader, if it moves it for the player now.
+    pub fn auto_at(&self, t: f64) -> Option<FaderPos> {
+        let i = self.auto_fader.partition_point(|a| a.0 <= t).checked_sub(1)?;
+        let (_, end, pos) = self.auto_fader[i];
+        (t < end).then_some(pos)
     }
 
     /// Index of the zone where the player mixes freely.

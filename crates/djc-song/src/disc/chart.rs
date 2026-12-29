@@ -2,8 +2,17 @@
 //! Event reference: shockdude/djhtools, djh_fsgmub_csv_convert/README.txt.
 use super::image::be;
 use anyhow::{Result, ensure};
-use djc_core::{Chart, Effect, EffectZone, FaderChange, FaderPos, Lane, Note, NoteKind, PPQ, ScratchDir, Span, Tick};
+use djc_core::{
+    AutoFade, Chart, Effect, EffectZone, FaderChange, FaderPos, Lane, Note, NoteKind, PPQ, ScratchDir, Span, Tick,
+};
 use std::collections::HashMap;
+
+/// A crossfade or spike. Each lasts until the next one.
+struct Move {
+    span: Span,
+    pos: FaderPos,
+    spike: bool,
+}
 
 fn ticks(data: &[u8]) -> Result<Tick> {
     let t = f32::from_bits(be(data)) * (PPQ * 4) as f32;
@@ -22,6 +31,7 @@ pub(super) fn decode(
     let mut chart = Chart::default();
     let mut effects = HashMap::new();
     let mut cues = HashMap::new();
+    let (mut moves, mut automatic) = (vec![], vec![]);
     let lanes = [Lane::Green, Lane::Blue, Lane::Red];
     for event in bytes[16..].as_chunks::<16>().0.iter().take(count) {
         let kind = be(&event[4..]);
@@ -54,7 +64,7 @@ pub(super) fn decode(
             }
             9..=11 => {
                 let pos = [FaderPos::Right, FaderPos::Center, FaderPos::Left][kind as usize - 9];
-                chart.fader.push(FaderChange { tick, pos });
+                moves.push(Move { span, pos, spike: false });
             }
             12..=14 | 22 | 50 => {
                 let lane = lanes.get(kind as usize - 12).copied();
@@ -72,8 +82,12 @@ pub(super) fn decode(
             32 if sequel => chart.mix_blue.push(span),
             27..=29 => {
                 let pos = [FaderPos::Left, FaderPos::Right, FaderPos::Center][kind as usize - 27];
-                chart.spikes.push(FaderChange { tick, pos });
+                moves.push(Move { span, pos, spike: true });
             }
+            // Every difficulty has the crossfades of Expert. These say which ones the game makes for the player: DJ Hero
+            // marks stretches, on Easy the whole song, and DJ Hero 2 each move. Found by comparing all charts.
+            23 if sequel => automatic.push(span),
+            51 if !sequel => automatic.push(span),
             0x06000000..=0x06000009 => {
                 let effect = match kind & 0xff {
                     0 => Effect::BeatRoll,
@@ -97,8 +111,27 @@ pub(super) fn decode(
             zone.effect = effect;
         }
     }
+    share(&mut chart, moves, &automatic);
     normalize(&mut chart);
     Ok((chart, cues))
+}
+
+/// Gives each move to the player or to the game.
+fn share(chart: &mut Chart, moves: Vec<Move>, automatic: &[Span]) {
+    // Some marks are a little off. The shortest moves are four times as long.
+    const SLACK: Tick = PPQ / 32;
+    let marked =
+        |s: Span| automatic.iter().any(|a| a.tick <= s.tick + SLACK && s.tick + s.len <= a.tick + a.len + SLACK);
+    // DJ Hero 2 hardly ever marks the middle. If that is all that is left, the player does not need the crossfader.
+    let unused = !automatic.is_empty() && moves.iter().all(|m| m.pos == FaderPos::Center || marked(m.span));
+    for Move { span, pos, spike } in moves {
+        let change = FaderChange { tick: span.tick, pos };
+        match spike {
+            _ if unused || marked(span) => chart.auto_fader.push(AutoFade { span, pos }),
+            true => chart.spikes.push(change),
+            false => chart.fader.push(change),
+        }
+    }
 }
 
 fn normalize(chart: &mut Chart) {
@@ -125,6 +158,8 @@ fn normalize(chart: &mut Chart) {
     chart.normalize();
     chart.spikes.dedup_by_key(|s| s.tick);
     chart.spikes.retain(|s| chart.fader.binary_search_by_key(&s.tick, |f| f.tick).is_err());
+    chart.auto_fader.dedup_by_key(|a| a.span.tick);
+    trim(chart.auto_fader.iter_mut().rev().map(|a| &mut a.span));
     chart.effects.dedup_by_key(|e| e.span.tick);
     trim(chart.effects.iter_mut().rev().map(|e| &mut e.span));
     for spans in [&mut chart.euphoria, &mut chart.free_fader, &mut chart.mix_green, &mut chart.mix_blue] {

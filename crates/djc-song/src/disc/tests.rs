@@ -1,5 +1,5 @@
 use super::*;
-use djc_core::{Effect, FaderPos, PPQ};
+use djc_core::{Effect, FaderChange, FaderPos, PPQ};
 use std::fs;
 
 const XML: &[u8] = br#"<TrackList><Track><FolderLocation>Audio\Audiotracks\DJH1234</FolderLocation>
@@ -56,6 +56,46 @@ fn interprets_bars_directions_effects_and_spikes() {
     assert_eq!(c.notes[2].kind, NoteKind::Hold { len: PPQ });
     assert!(chart::decode(&bytes[..bytes.len() - 1], true, &HashMap::new()).is_err());
     assert!(chart::decode(&markup(&[(f32::NAN, 1, 0.0, 0)]), false, &HashMap::new()).is_err());
+}
+
+#[test]
+fn crossfades_marked_as_automatic_are_not_for_the_player() {
+    use FaderPos::*;
+    let auto = |c: &Chart| c.auto_fader.iter().map(|a| (a.span.tick, a.span.len, a.pos)).collect::<Vec<_>>();
+    let decode = |events: &[_], sequel| chart::decode(&markup(events), sequel, &HashMap::new()).unwrap().0;
+    // As on Medium: the player goes left, the game to the right and back, with a spike.
+    let mut events = vec![
+        (0.0, 10, 1.0, 0),
+        (1.0, 11, 1.0, 0),
+        (2.0, 9, 0.25, 0),
+        (2.25, 28, 0.0625, 0),
+        (2.3125, 11, 0.6875, 0),
+        (3.0, 10, 1.0, 0),
+    ];
+    let all = decode(&events, true);
+    assert_eq!((all.fader.len(), all.auto_fader.len()), (4, 0), "Expert has no marks");
+    events.extend([(2.0, 23, 0.25, 0), (2.25, 23, 0.0625, 0)]);
+    let c = decode(&events, true);
+    let by_hand = [FaderChange { tick: 4 * PPQ, pos: Left }, FaderChange { tick: 12 * PPQ, pos: Center }];
+    assert_eq!((&c.fader[..], c.spikes.len()), (&by_hand[..], 0));
+    assert_eq!(auto(&c), [(8 * PPQ, PPQ, Right), (9 * PPQ, PPQ / 4, Right)]);
+    c.check().unwrap();
+
+    // Without a side left to go to, the crossfader is not used at all.
+    events.extend([(1.0, 23, 1.0, 0), (2.3125, 23, 0.6875, 0)]);
+    let c = decode(&events, true);
+    assert!(c.fader.is_empty() && c.spikes.is_empty());
+    assert_eq!(auto(&c).len(), 6);
+
+    // DJ Hero marks stretches. A move that goes on after one belongs to the player.
+    events.truncate(6);
+    events.push((1.0, 51, 2.5, 0));
+    let c = decode(&events, false);
+    assert_eq!(auto(&c).len(), 6, "only the middle is left");
+    events.push((4.0, 9, 1.0, 0));
+    let c = decode(&events, false);
+    assert_eq!((auto(&c).len(), &c.fader[..]), (4, &[FaderChange { tick: 16 * PPQ, pos: Right }][..]));
+    assert!(decode(&events, true).auto_fader.is_empty(), "the number means nothing in the second game");
 }
 
 fn entry(buf: &mut [u8], name: &str, block: u32, size: u32, dir: bool) -> usize {

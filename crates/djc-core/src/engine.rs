@@ -397,9 +397,13 @@ impl Session {
     fn automatic(&self) -> bool {
         self.euphoria_active() && self.free_fader().is_none()
     }
-    /// Where the crossfader is heard and shown.
+    /// Where the crossfader is shown, and heard unless the game plays a crossfade itself.
     pub fn mix(&self) -> FaderPos {
         if self.automatic() { self.chart.mix_at(self.time) } else { self.fader }
+    }
+    fn heard(&self) -> FaderPos {
+        let auto = self.chart.auto_at(self.time).filter(|_| self.free_fader().is_none());
+        auto.unwrap_or_else(|| self.mix())
     }
     pub fn note(&self, index: usize) -> &NoteState {
         &self.notes[index]
@@ -447,7 +451,7 @@ impl Session {
     }
     /// Not cut by a miss or by the crossfader.
     pub fn lane_audible(&self, lane: Lane) -> bool {
-        self.lane_cut[lane.index()].is_none() && self.mix().lane_audible(lane)
+        self.lane_cut[lane.index()].is_none() && self.heard().lane_audible(lane)
     }
     pub fn lane_state(&self, lane: Lane) -> LaneState {
         match (self.lane_cut[lane.index()].is_some(), self.lane_started[lane.index()]) {
@@ -873,8 +877,10 @@ impl Session {
         let next = self.chart.fader.partition_point(|f| f.time <= t);
         let early =
             self.chart.fader.get(next).is_some_and(|f| f.pos == self.fader && f.time - t <= self.rules.fade_window);
-        // Free, or just until now.
-        let free = self.chart.free_at(t).or_else(|| self.chart.free_at(t - self.rules.fade_window)).is_some();
+        // Free or moved by the game, or just until now.
+        let free = [t, t - self.rules.fade_window]
+            .into_iter()
+            .any(|t| self.chart.free_at(t).is_some() || self.chart.auto_at(t).is_some());
         if self.fader == wanted || early || free || self.euphoria_active() || self.on_a_spike(t) {
             if self.mix_lost && !self.euphoria_active() {
                 self.switch_on(self.fader_before, self.fader);

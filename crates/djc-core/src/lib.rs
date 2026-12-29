@@ -12,8 +12,8 @@ pub mod time;
 
 pub use bot::perfect_run;
 pub use chart::{
-    Chart, Compiled, CompiledNote, CompiledSpike, Difficulty, FaderChange, FaderPos, Lane, Note, NoteKind, ScratchDir,
-    Span,
+    AutoFade, Chart, Compiled, CompiledNote, CompiledSpike, Difficulty, FaderChange, FaderPos, Lane, Note, NoteKind,
+    ScratchDir, Span,
 };
 pub use effect::{CompiledEffect, Effect, EffectZone};
 pub use engine::{Action, Event, Input, LaneState, Phase, Session, Stats};

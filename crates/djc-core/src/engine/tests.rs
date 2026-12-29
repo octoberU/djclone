@@ -1,6 +1,6 @@
 use super::*;
 use crate::bot::perfect_run;
-use crate::chart::{Chart, FaderChange, Note, Span};
+use crate::chart::{AutoFade, Chart, FaderChange, Note, Span};
 use crate::effect::EffectZone;
 use crate::time::{PPQ, TempoMap, Tick};
 
@@ -98,6 +98,48 @@ fn a_cut_lane_comes_back_after_a_second_without_another_miss() {
     s.advance(2.65);
     assert!(s.lane_audible(Lane::Red));
     assert_eq!((s.lane_state(Lane::Red), s.streak()), (LaneState::Playing, 0));
+}
+
+#[test]
+fn the_game_makes_automatic_crossfades_alone() {
+    use FaderPos::*;
+    let auto = |beat: f64, len: f64, pos| AutoFade {
+        span: Span { tick: (beat * PPQ as f64) as Tick, len: (len * PPQ as f64) as Tick },
+        pos,
+    };
+    let chart = Chart {
+        notes: vec![note(5.0, Lane::Blue, NoteKind::Tap), note(12.0, Lane::Red, NoteKind::Tap)],
+        fader: vec![FaderChange { tick: 2 * PPQ, pos: Left }, FaderChange { tick: 10 * PPQ, pos: Center }],
+        auto_fader: vec![auto(4.0, 2.0, Right), auto(6.0, 1.0, Center)],
+        ..Default::default()
+    };
+    let heard = |s: &Session| [Lane::Green, Lane::Blue].map(|l| s.lane_audible(l));
+    let mut s = session(chart.clone());
+    s.input(at(1.0, Action::Fader(Left)));
+    s.advance(1.9);
+    assert_eq!(heard(&s), [true, false]);
+    s.advance(2.1);
+    assert_eq!((heard(&s), s.mix()), ([false, true], Left), "heard, but the player stays on the left");
+    s.input(at(2.5, Action::Down(Lane::Blue)));
+    assert_eq!(s.note(0).phase, Phase::Hit, "although the player's crossfader is on the other side");
+    s.advance(3.1);
+    assert_eq!(heard(&s), [true, true]);
+    s.advance(3.6);
+    assert_eq!((heard(&s), s.streak(), s.stats().fades_total), ([true, false], 2, 2));
+
+    // Whoever follows what is heard is not punished, if they come back.
+    let mut s = session(chart.clone());
+    s.input(at(1.0, Action::Fader(Left)));
+    s.input(at(2.0, Action::Fader(Right)));
+    s.advance(3.6);
+    assert!(!s.mix_lost());
+    s.advance(4.0);
+    assert!(s.mix_lost());
+
+    let mut s = session(chart);
+    perfect_run(&s.chart.clone()).into_iter().for_each(|i| s.input(i));
+    s.advance(20.0);
+    assert!(s.stats().full_combo());
 }
 
 /// Three quick crossfades to the right, an eighth of a beat apart, and one from the left to the middle.
