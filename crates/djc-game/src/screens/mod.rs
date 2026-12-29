@@ -28,7 +28,7 @@ pub use settings::SettingsScreen;
 pub use songs::SongSelect;
 pub use title::Title;
 pub use tools::ToolsScreen;
-pub use update::UpdateScreen;
+pub use update::{Stage as UpdateStage, UpdateScreen};
 
 use crate::app::{Cx, Go, Nav};
 use djc_ui::anim::{Ease, Spring};

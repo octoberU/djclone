@@ -61,9 +61,10 @@ If it runs slowly, turn off "3D background" and "Background in songs" in Setting
 
 UPDATING
 
-At the start, the game asks GitHub for the number of the newest version. If there is a new one, "UPDATE" appears in the
-main menu. It downloads the new version, puts it in the place of the old one and starts it. Your songs, exports, scores,
-replays and settings stay. To turn this off, use Settings > Player > Look for updates.
+At the start, the game asks GitHub for the newest version. If there is a new one, "UPDATE" appears in the main menu. It
+shows what is new and asks whether you want it. If you do, the game downloads the new version, puts it in the place of
+the old one and starts it. Your songs, exports, scores, replays and settings stay. To turn this off, use
+Settings > Player > Look for updates.
 
 By hand: close the game and unpack the new zip over the old folder. Choose to replace the files.
 

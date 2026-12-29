@@ -1,9 +1,9 @@
-use super::{Credits, DeckTest, EditList, List, SettingsScreen, SongSelect, UpdateScreen, update};
+use super::{Credits, DeckTest, EditList, List, SettingsScreen, SongSelect, UpdateScreen};
 use crate::app::{Cx, Go, Nav, Screen};
 use crate::look::{self, Hang};
 use crate::street::Spot;
 use crate::theme;
-use djc_jobs::update::{Release, possible};
+use djc_jobs::update::Release;
 use djc_ui::anim::{Ease, Timeline};
 use djc_ui::{Align, Canvas, Color, Rect, vec2};
 
@@ -48,11 +48,7 @@ impl MainMenu {
 
     fn update_game(&self, cx: &mut Cx) -> Go {
         let Some(release) = &self.offer else { return Go::Stay };
-        if possible(&cx.root, release) {
-            return Go::Push(Box::new(UpdateScreen::new(cx, release)));
-        }
-        update::open_page();
-        Go::Stay
+        Go::Push(Box::new(UpdateScreen::new(cx, release)))
     }
 }
 

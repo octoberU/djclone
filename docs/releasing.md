@@ -28,7 +28,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-This makes a draft release with the zip. Try it, then publish the draft on GitHub, with **Set as the latest release** on. Players get it from that moment on.
+This makes a draft release with the zip. Write what is new into its description: the game shows it before it asks the player to update. Headings, lists, bold text, code and links work there; pictures, tables and emoji do not. Try the zip, then publish the draft on GitHub, with **Set as the latest release** on. Players get it from that moment on.
 
 Do not start with **Draft a new release** on GitHub's page. Publishing that makes the tag, and only then is the zip built and added, without anyone having tried it. It works, but until then the release is empty. The game ignores a release without a zip.
 

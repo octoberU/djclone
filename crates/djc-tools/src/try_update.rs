@@ -12,6 +12,25 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const ADDRESS: &str = "127.0.0.1:47811";
 /// Bytes per second, slow enough to see the download and to cancel it.
 const SPEED: usize = 12_000_000;
+/// Enough to scroll, with everything the game knows how to show.
+const NOTES: &str = "\
+Not a real version, only one to **try the updater** with.
+
+## What's new
+- Scratches respond faster when changing direction
+- Sparks and glow follow the scratch bar
+- Imported mixes skip long song intros, which is a line that is long enough to need a second one
+  - A point below another one
+
+## What's Changed
+* Make scratches respond faster by @someone in https://github.com/octoberU/djclone/pull/3
+* Shorten long intros by @someone in https://github.com/octoberU/djclone/pull/4
+
+1. The first of two steps
+2. The second one, with a [link](https://github.com/octoberU/djclone) and `code`
+
+**Full Changelog**: https://github.com/octoberU/djclone/compare/v0.0.1...v0.0.2
+";
 
 pub fn run() -> Result<()> {
     let root = std::env::current_dir()?;
@@ -36,7 +55,7 @@ fn serve(server: &TcpListener, zip: &Path) -> Result<()> {
     let mut hash = Sha256::new()?;
     hash.add(&zip)?;
     let release = serde_json::json!({
-        "tag_name": "v0.0.2", "draft": false, "prerelease": false,
+        "tag_name": "v0.0.2", "draft": false, "prerelease": false, "body": NOTES,
         "assets": [{
             "name": "DJ-Clone-0.0.2.zip", "size": zip.len(), "digest": format!("sha256:{}", hash.finish()?),
             "browser_download_url": format!("http://{ADDRESS}/DJ-Clone-0.0.2.zip"),

@@ -23,6 +23,8 @@ pub type Version = [u32; 3];
 #[derive(Clone, Debug)]
 pub struct Release {
     pub version: Version,
+    /// What the release says about itself, in Markdown. May be empty.
+    pub notes: String,
     /// Missing if the game cannot check or use it. The player can still get it from the page.
     pub(super) package: Option<File>,
 }
@@ -33,8 +35,8 @@ impl Release {
     }
 
     /// For captures.
-    pub fn pretend(version: Version) -> Self {
-        Self { version, package: None }
+    pub fn pretend(version: Version, notes: &str) -> Self {
+        Self { version, notes: notes.into(), package: None }
     }
 }
 
@@ -43,6 +45,8 @@ struct Answer {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    /// Null if nothing was written.
+    body: Option<String>,
     assets: Vec<Asset>,
 }
 
@@ -94,7 +98,7 @@ fn read(text: &[u8], downloads: &str) -> anyhow::Result<Option<Release>> {
     let zip = zips.next().context("the release has no zip file yet")?;
     ensure!(zips.next().is_none(), "the release has more than one zip file");
     let package = package(version, zip, downloads).inspect_err(|e| log::warn!("the new version: {e:#}")).ok();
-    Ok(Some(Release { version, package }))
+    Ok(Some(Release { version, notes: answer.body.unwrap_or_default(), package }))
 }
 
 fn package(version: Version, zip: Asset, downloads: &str) -> anyhow::Result<File> {
@@ -150,6 +154,14 @@ mod tests {
         let file = found.package.unwrap();
         assert_eq!((file.name.as_str(), file.size, file.sha256), ("0.2.0.zip", 45_000_000, "ab".repeat(32)));
         assert!(file.url.ends_with("v0.2.0/DJ-Clone-0.2.0-20270101-1200.zip"));
+    }
+
+    #[test]
+    fn notes_are_optional() {
+        let notes = |change: fn(&mut serde_json::Value)| read(&answer(change), DOWNLOADS).unwrap().unwrap().notes;
+        assert_eq!(notes(|v| v["body"] = "- Faster\r\n- Louder".into()), "- Faster\r\n- Louder");
+        assert_eq!(notes(|_| {}), "");
+        assert_eq!(notes(|v| _ = v.as_object_mut().unwrap().remove("body")), "");
     }
 
     #[test]

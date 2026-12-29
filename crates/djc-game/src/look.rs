@@ -245,6 +245,17 @@ pub fn board(
     });
 }
 
+/// Along the right edge of a view of something `length` high. Nothing if all of it fits.
+pub fn scrollbar(c: &mut Canvas, view: Rect, length: f32, scroll: f32) {
+    let most = length - view.h;
+    if most > 0.0 {
+        let track = Rect::new(view.right() - 6.0, view.y + 6.0, 5.0, view.h - 12.0);
+        let h = track.h * view.h / length;
+        c.rect(track, 2.0, rgba(0xffffff, 0.07));
+        c.rect(Rect::new(track.x, track.y + (track.h - h) * scroll / most, track.w, h), 2.0, rgb(0x8a8a8a));
+    }
+}
+
 /// A number with fixed digit widths, so it does not jump while counting. It ends at `at`.
 pub fn tally(c: &mut Canvas, fonts: &mut Fonts, text: &str, at: Vec2, size: f32, color: Color) {
     let digit = fonts.width(Face::Poster, "0", size);

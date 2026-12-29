@@ -259,7 +259,7 @@ mod tests {
         let body = zip(&root);
         let (address, _) = serve(vec![("2.0.0.zip".into(), body.clone())], moods);
         let package = Some(describe(&address, "2.0.0.zip", &body));
-        (root, Release { version: [2, 0, 0], package })
+        (root, Release { version: [2, 0, 0], notes: String::new(), package })
     }
 
     #[test]

@@ -6,7 +6,7 @@ Drag in **one or two songs** and **mix between them** within the game's **built 
 
 The editor also has built in **stem separation** and **automatic timing** to let you quickly setup and mix your songs.
 
-**[Download](https://github.com/octoberU/djclone/releases/latest)** the zip, unpack it anywhere and start `DJ Clone.exe`. New versions show up in the main menu and install with one press.
+**[Download](https://github.com/octoberU/djclone/releases/latest)** the zip, unpack it anywhere and start `DJ Clone.exe`. New versions show up in the main menu, with what is new in them, and install with one press.
 
 To play your own **DJ Hero or DJ Hero 2 PS3 disc rips**, place the .iso files next to DJ Clone.exe and open Play. The first disc preview or play downloads the [vgmstream](https://github.com/vgmstream/vgmstream) audio decoder (4.6 MB). [Disc support and limitations](docs/song-format.md#ps3-disc-mixes)
 

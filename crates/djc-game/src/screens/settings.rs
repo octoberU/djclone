@@ -335,12 +335,7 @@ impl SettingsScreen {
                 });
             }
         });
-        if most > 0.0 {
-            let track = Rect::new(VIEW.right() - 6.0, VIEW.y + 6.0, 5.0, VIEW.h - 12.0);
-            let h = track.h * VIEW.h / length;
-            c.rect(track, 2.0, rgba(0xffffff, 0.07));
-            c.rect(Rect::new(track.x, track.y + (track.h - h) * scroll / most, track.w, h), 2.0, rgb(0x8a8a8a));
-        }
+        look::scrollbar(c, VIEW, length, scroll);
         c.rect(Rect::new(VIEW.x, VIEW.bottom() + 4.0, VIEW.w, 2.0), 0.0, rgba(0xffffff, 0.10));
         let help = Self::describe(self.item(), cx).2;
         for (i, line) in cx.fonts.wrap(Face::Regular, &help, 25.0, VIEW.w - 40.0).iter().take(2).enumerate() {
