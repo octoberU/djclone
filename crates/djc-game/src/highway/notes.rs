@@ -209,11 +209,12 @@ pub(super) fn scratch(c: &mut Canvas, path: &Path, steps: &[Stroke], skin: Skin)
         return bidirectional(c, path, steps[0].angle, steps[last].end.unwrap(), skin);
     }
     let pad = turn(STROKE + if steps.len() == 1 { 4.0 } else { 12.0 });
-    let near = (steps[0].angle - pad).max(camera::PLAY_ANGLE);
-    // Ease the ink onto the face just above the needle. Spread the inset
-    // over the approach so dense arrows cannot pile up on the rim.
+    // Keep the arrows locked to the music right up to the contact line.
+    // A fixed inset keeps their spacing constant during rapid reversals.
     let contact = camera::PLAY_ANGLE + turn(STROKE);
-    let position = |a: f32| a.max(contact + (a - camera::PLAY_ANGLE) * 0.8);
+    let position = |a: f32| a + turn(STROKE);
+    let first = if steps[0].end.is_some() { steps[0].angle } else { position(steps[0].angle) };
+    let near = (first - pad).max(camera::PLAY_ANGLE);
     let far = steps[last].end.unwrap_or(position(steps[last].angle).max(contact) + pad);
     if far <= near || near > camera::FAR {
         return;
@@ -225,12 +226,12 @@ pub(super) fn scratch(c: &mut Canvas, path: &Path, steps: &[Stroke], skin: Skin)
         let after = steps.get(i + 1).map_or(f32::INFINITY, |s| s.angle - a);
         if !step.hit {
             if let Some(end) = step.end {
-                let from = (a - pad.min(before * 0.5)).max(near);
+                let from = if i == 0 { near } else { (position(a) - pad.min(before * 0.5)).max(near) };
                 let to = if i == last { far } else { (end + turn(8.0)).min((end + a + after) * 0.5) };
                 slow_arrow(c, path, (from, to), step.dir, skin);
             } else {
                 let center = position(a).max(contact);
-                let pitch = (position(a) - position(a - before)).min(position(a + after) - position(a));
+                let pitch = before.min(after);
                 // A late triangle yields to the incoming one before they touch.
                 if position(a + after) - center >= pitch.min(turn(88.0)) * 0.75 {
                     mark(c, path.radius(center), center, step.dir, pitch * ALONG);

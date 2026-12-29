@@ -38,6 +38,12 @@ impl Hand {
         if !counts {
             return 0;
         }
+        // The filter integrated the previous reading up to this instant.
+        // Give the audio mixer the new direction on the very first frame
+        // of a definite stroke, while still smoothing slow nudges.
+        if raw.abs() > 1 && (self.speed.abs() < 0.1 || self.speed * (raw as f64) < 0.0) {
+            self.speed = raw as f64 * 0.5;
+        }
         self.turned = time;
         raw
     }
@@ -97,6 +103,17 @@ mod tests {
         }
         let speed = hand.speed(1.0 + readings.len() as f64 * 0.01);
         (counted, speed, thrown)
+    }
+
+    #[test]
+    fn a_firm_stroke_is_audible_on_the_first_report_in_each_direction() {
+        let mut hand = Hand::default();
+        hand.read(4, 1.0);
+        assert!(hand.speed(1.0) > 0.0);
+        hand.read(-3, 1.04);
+        assert!(hand.speed(1.04) < 0.0);
+        hand.read(3, 1.05);
+        assert!(hand.speed(1.05) > 0.0);
     }
 
     #[test]

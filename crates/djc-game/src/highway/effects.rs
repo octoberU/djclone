@@ -1,9 +1,9 @@
 //! Sparks, lightning and light. Visual only: nothing here feeds back into play.
 
-use super::camera::PLAY_ANGLE;
-use super::draw::on_record;
+use super::camera::{self, PLAY_ANGLE};
+use super::draw::{ALONG, on_record};
 use djc_core::ScratchDir;
-use djc_ui::{Align, Canvas, Color, Face, Fonts, Paint, Vec2, icon, rgb, vec2};
+use djc_ui::{Align, Canvas, Color, Face, Fonts, Paint, Rect, Vec2, icon, rgb, vec2};
 
 /// Deterministic generator, so captures are repeatable.
 #[derive(Clone, Copy)]
@@ -84,10 +84,45 @@ const WEDGE: f32 = 0.22;
 /// Cap on particles, to protect the frame rate.
 const MOST: usize = 500;
 
+/// One moving reflection per platter. Reversals redirect the same light
+/// immediately, even when there isn't a new scoring step.
+#[derive(Default)]
+struct Contact {
+    dir: Option<ScratchDir>,
+    intensity: f32,
+    travel: f32,
+    spray_wait: f32,
+    glyph_wait: f32,
+}
+
+impl Contact {
+    fn update(&mut self, dt: f32) {
+        self.spray_wait -= dt;
+        self.glyph_wait -= dt;
+        self.intensity = (self.intensity - dt / 0.16).max(0.0);
+        self.travel = (self.travel + dt / 0.095).min(1.0);
+    }
+
+    fn touch(&mut self, dir: ScratchDir) -> bool {
+        let fresh = self.dir != Some(dir) || self.intensity == 0.0;
+        if fresh {
+            self.dir = Some(dir);
+            self.travel = 0.0;
+            self.intensity = 1.0;
+        } else {
+            self.intensity = self.intensity.max(0.55);
+        }
+        if !fresh && self.spray_wait > 0.0 {
+            return false;
+        }
+        self.spray_wait = self.spray_wait.clamp(-0.012, 0.0) + 0.028;
+        true
+    }
+}
+
 pub struct Effects {
     particles: Vec<Particle>,
-    spray_wait: [f32; 2],
-    glyph_wait: [f32; 2],
+    contact: [Contact; 2],
     bolts: Vec<Bolt>,
     flashes: Vec<Flash>,
     waves: Vec<Wave>,
@@ -98,9 +133,8 @@ pub struct Effects {
 impl Default for Effects {
     fn default() -> Self {
         Self {
-            glyph_wait: [0.0; 2],
+            contact: Default::default(),
             particles: vec![],
-            spray_wait: [0.0; 2],
             bolts: vec![],
             flashes: vec![],
             waves: vec![],
@@ -112,14 +146,13 @@ impl Default for Effects {
 
 impl Effects {
     pub fn update(&mut self, dt: f32) {
-        self.spray_wait.iter_mut().for_each(|t| *t -= dt);
+        self.contact.iter_mut().for_each(|s| s.update(dt));
         for p in &mut self.particles {
             p.angle += p.spin * dt;
             p.age += dt;
             p.at += p.velocity * dt;
             p.velocity *= (-p.drag * dt).exp();
         }
-        self.glyph_wait.iter_mut().for_each(|t| *t -= dt);
         self.bolts.iter_mut().for_each(|b| b.age += dt);
         self.flashes.iter_mut().for_each(|b| b.age += dt);
         self.waves.iter_mut().for_each(|b| b.age += dt);
@@ -162,19 +195,44 @@ impl Effects {
     /// One impact per judged stroke. The flash sits over the scratch strip,
     /// while its wave spreads underneath and the fan leaves the next cue clear.
     pub fn stroke(&mut self, at: Vec2, radius: f32, side: f32, dir: ScratchDir, color: Color) {
-        self.flashes.push(Flash { at, color, size: 68.0, age: 0.0, life: 0.16 });
+        self.flashes.push(Flash { at, color, size: 42.0, age: 0.0, life: 0.105 });
         let seed = self.seed();
-        self.waves.push(Wave { radius, color, seed, age: 0.04 });
+        self.waves.push(Wave { radius, color: color.fade(0.48), seed, age: 0.04 });
         let edge = at + vec2(side * 43.0, 0.0);
-        self.dots(edge + vec2(side * 26.0, 0.0), 4, color);
         for i in -1..=1 {
             let aim = fan(side, dir, i as f32 * 0.52);
             let tip = edge + aim * self.dice.range(105.0, 172.0);
             let life = self.dice.range(0.085, 0.15);
-            self.bolt(edge, tip, life, color.fade(0.67));
+            self.bolt(edge, tip, life, color.fade(0.5));
         }
-        self.sparks(at, side, dir, color, 11, 1.0);
-        self.spray(at, side, dir, color);
+        self.sparks(at, side, dir, color, 7, 1.0);
+        self.spray(radius, side, dir, color);
+        self.contact[usize::from(side > 0.0)].intensity = 1.0;
+        self.embers(radius, dir, color, 10);
+    }
+
+    /// Start across the face of the strip and follow the stroke, leaving
+    /// room for the next arrow above the contact point.
+    fn embers(&mut self, radius: f32, dir: ScratchDir, color: Color, count: usize) {
+        let mut d = self.dice;
+        let up = dir == ScratchDir::Up;
+        for j in 0..count {
+            let x = (j as f32 + d.unit()) / count as f32 - 0.5;
+            let angle = PLAY_ANGLE + (if up { 28.0 } else { 82.0 } + d.range(-18.0, 18.0)) / ALONG;
+            self.add(Particle {
+                look: Look::Dot,
+                at: camera::screen(radius - x * 0.1, angle, 0.016),
+                velocity: vec2(x * 540.0 + d.range(-100.0, 100.0), d.range(300.0, 990.0) * if up { -1.0 } else { 1.0 }),
+                drag: 6.0,
+                size: d.range(1.6, 4.2),
+                angle: 0.0,
+                spin: 0.0,
+                age: 0.0,
+                life: d.range(0.10, 0.21),
+                color,
+            });
+        }
+        self.dice = d;
     }
 
     fn sparks(&mut self, at: Vec2, side: f32, dir: ScratchDir, color: Color, count: usize, power: f32) {
@@ -254,17 +312,17 @@ impl Effects {
 
     /// A lighter stream between hits and during free scratches. Sensor
     /// reports and scored strokes share one emission clock per side.
-    pub fn spray(&mut self, at: Vec2, side: f32, dir: ScratchDir, color: Color) {
+    pub fn spray(&mut self, radius: f32, side: f32, dir: ScratchDir, color: Color) {
         let i = usize::from(side > 0.0);
-        if self.spray_wait[i] > 0.0 {
+        if !self.contact[i].touch(dir) {
             return;
         }
-        // Keep fractional time at low frame rates, without banking missed bursts.
-        self.spray_wait[i] = self.spray_wait[i].max(-0.016) + 0.036;
-        self.sparks(at, side, dir, color, 3, 0.53);
-        let glyph = self.glyph_wait[i] <= 0.0;
+        let at = camera::screen(radius, PLAY_ANGLE + 48.0 / ALONG, 0.016);
+        self.embers(radius, dir, color, 5);
+        self.sparks(at, side, dir, color, 2, 0.53);
+        let glyph = self.contact[i].glyph_wait <= 0.0;
         if glyph {
-            self.glyph_wait[i] = 0.13;
+            self.contact[i].glyph_wait = 0.13;
         }
         let mut d = self.dice;
         for j in 0..3 {
@@ -354,6 +412,33 @@ impl Effects {
                 );
             }
         }
+    }
+
+    /// Project onto the top of the scratch tile, following the moving knob
+    /// through bends. The short reflection survives the last arrow clearing.
+    pub fn draw_contact(&self, c: &mut Canvas, radius: f32, side: f32, color: Color) {
+        let s = &self.contact[usize::from(side > 0.0)];
+        let k = s.intensity;
+        if k <= 0.0 {
+            return;
+        }
+        on_record(c, radius, PLAY_ANGLE, 0.016, |c| {
+            let t = if s.dir == Some(ScratchDir::Up) { s.travel } else { 1.0 - s.travel };
+            let y = -20.0 - 60.0 * t;
+            c.rect(
+                Rect::new(-51.0, -143.0, 102.0, 141.0),
+                15.0,
+                Paint::vertical(color.fade(0.0), color.fade(k * 0.46)).soft(6.0).additive(),
+            );
+            c.light(vec2(0.0, y), 72.0, color.fade(0.56 * k));
+            let hot = color.mix(Color::WHITE, 0.82);
+            c.line(
+                vec2(-49.0, y),
+                vec2(49.0, y),
+                4.0,
+                Paint::from(hot.fade(0.74 * k)).glow(11.0, color.fade(0.7 * k)).additive(),
+            );
+        });
     }
 
     pub fn draw(&self, c: &mut Canvas, fonts: &mut Fonts) {
@@ -484,6 +569,33 @@ mod tests {
     }
 
     #[test]
+    fn reversing_mid_step_immediately_relights_the_face_and_redirects_the_sparks() {
+        let mut fx = Effects::default();
+        let radius = 5.0;
+        fx.spray(radius, 1.0, ScratchDir::Up, Color::WHITE);
+        fx.update(0.01);
+        let before = fx.particles.len();
+        fx.spray(radius, 1.0, ScratchDir::Down, Color::WHITE);
+        assert_eq!(fx.contact[1].intensity, 1.0);
+        assert_eq!(fx.contact[1].travel, 0.0);
+        let mut count = 0;
+        for p in fx.particles[before..].iter().filter(|p| matches!(p.look, Look::Dot)) {
+            let (r, angle) = camera::unproject(p.at).unwrap();
+            assert!((r - radius).abs() < 0.066 && angle > PLAY_ANGLE);
+            assert!(p.velocity.y > 0.0);
+            count += 1;
+        }
+        assert!(count > 0);
+        for _ in 0..20 {
+            fx.update(0.016);
+            fx.spray(radius, 1.0, ScratchDir::Down, Color::WHITE);
+        }
+        assert_eq!(fx.contact[1].intensity, 0.55);
+        fx.update(0.10);
+        assert_eq!(fx.contact[1].intensity, 0.0);
+    }
+
+    #[test]
     fn scratch_spray_is_visible_and_rate_limited_per_side() {
         let mut fx = Effects::default();
         fx.stroke(Vec2::ZERO, 5.0, 1.0, ScratchDir::Up, Color::WHITE);
@@ -491,15 +603,15 @@ mod tests {
         assert!(fx.particles.iter().any(|p| matches!(p.look, Look::Haze)));
         let count = fx.particles.len();
         assert_eq!(arrows(&fx), 1);
-        fx.spray(Vec2::ZERO, 1.0, ScratchDir::Up, Color::WHITE);
+        fx.spray(5.0, 1.0, ScratchDir::Up, Color::WHITE);
         assert_eq!(fx.particles.len(), count);
-        fx.spray(Vec2::ZERO, -1.0, ScratchDir::Down, Color::WHITE);
+        fx.spray(5.0, -1.0, ScratchDir::Down, Color::WHITE);
         assert_eq!(arrows(&fx), 2);
         fx.update(0.06);
-        fx.spray(Vec2::ZERO, 1.0, ScratchDir::Up, Color::WHITE);
+        fx.spray(5.0, 1.0, ScratchDir::Up, Color::WHITE);
         assert_eq!(arrows(&fx), 2, "glyphs are less frequent than sparks");
         fx.update(0.08);
-        fx.spray(Vec2::ZERO, 1.0, ScratchDir::Down, Color::WHITE);
+        fx.spray(5.0, 1.0, ScratchDir::Down, Color::WHITE);
         assert_eq!(arrows(&fx), 3);
         fx.update(1.0);
         assert!(fx.particles.is_empty());

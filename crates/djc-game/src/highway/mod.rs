@@ -461,6 +461,21 @@ impl Highway {
         track::radius(lane, FaderPos::Center) + self.slide[lane.index()].value / UNIT
     }
 
+    /// Called on input as well as on frames so even a flick that stops
+    /// between two frames leaves a visible trace.
+    pub fn platter(&mut self, session: &Session) {
+        if let Some(dir) = session.platter_direction()
+            && let Some(n) = crate::rub::scratching(session)
+            && n.kind.dir().is_none_or(|d| d == ScratchDir::Any || d == dir)
+        {
+            let color = if self.euphoria > 0.5 { palette::SPARK } else { palette::vivid(n.lane) };
+            self.fx.spray(self.knob_radius(n.lane), away(n.lane), dir, color);
+            if matches!(n.kind, NoteKind::FreeScratch { .. }) {
+                self.tone[n.lane.index()].pulse = 0.0;
+            }
+        }
+    }
+
     pub fn update(&mut self, dt: f32, session: &Session) {
         self.clock += dt;
         self.fx.update(dt);
@@ -481,15 +496,7 @@ impl Highway {
             let away = track::radius(lane, session.fader()) != track::radius(lane, self.chart.fader_at(session.time()));
             self.tone[i].update(dt, state, session.mix_lost() && (away || silent));
         }
-        if let Some(dir) = session.platter_direction()
-            && let Some(n) = crate::rub::scratching(session)
-        {
-            let color = if self.euphoria > 0.5 { palette::SPARK } else { palette::vivid(n.lane) };
-            self.fx.spray(self.receptor(n.lane), away(n.lane), dir, color);
-            if matches!(n.kind, NoteKind::FreeScratch { .. }) {
-                self.tone[n.lane.index()].pulse = 0.0;
-            }
-        }
+        self.platter(session);
         self.mixing(dt, session);
         let toward = |v: f32, on: bool, up: f32, down: f32| {
             if on { (v + dt / up).min(1.0) } else { (v - dt / down).max(0.0) }
@@ -577,19 +584,23 @@ impl Highway {
             }
         }
         // Lanes whose knob is not where the chart wants it.
-        let away =
+        let displaced =
             LANES.map(|l| !free && track::radius(l, session.mix()) != track::radius(l, self.chart.fader_at(now)));
-        let wrong = |l: Lane| session.mix_lost() && away[l.index()];
+        let wrong = |l: Lane| session.mix_lost() && displaced[l.index()];
         LANES
             .iter()
             .for_each(|&l| notes::knob(c, l, self.slide[l.index()].value, self.press[l.index()].value, wrong(l)));
-        LANES.iter().for_each(|&l| self.lane(c, l, session, now, !away[l.index()]));
+        LANES.iter().for_each(|&l| self.lane(c, l, session, now, !displaced[l.index()]));
         LANES.iter().for_each(|&l| {
             notes::led(c, l, self.slide[l.index()].value, self.press[l.index()].value.clamp(0.0, 1.0), wrong(l))
         });
         self.fx.draw_under(c);
         let zones = self.zones(session, now);
         self.notes(c, session, now);
+        for lane in [Lane::Green, Lane::Blue] {
+            let color = if self.euphoria > 0.5 { palette::SPARK } else { palette::vivid(lane) };
+            self.fx.draw_contact(c, self.knob_radius(lane), away(lane), color);
+        }
         zones.iter().for_each(|z| zones::arc(c, z));
         self.meter.draw(c, fonts, session);
         self.fx.draw(c, fonts);

@@ -269,6 +269,9 @@ impl Play {
         }
         if let Some(lane) = self.scratching() {
             self.scratched[lane.index()] |= turned != 0;
+            if turned != 0 {
+                self.highway.platter(&self.session);
+            }
         }
         if self.scratch_near() || self.session.rewinds() == 0 {
             self.hand.scratched();
