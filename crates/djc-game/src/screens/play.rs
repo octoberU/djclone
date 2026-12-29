@@ -107,6 +107,28 @@ pub struct Play {
     night: Night,
 }
 
+/// Disc mixes can start with music intended for the previous song's outro.
+/// Seek the transport only, keeping chart, input and replay times in song seconds.
+fn playback_start(chart: &Compiled, on_disc: bool, lead: f64) -> (f64, f32) {
+    if on_disc {
+        let first = [
+            chart.notes.first().map(|n| n.start),
+            chart.fader.first().map(|f| f.time),
+            chart.spikes.first().map(|s| s.time),
+            chart.free_fader.first().map(|z| z.0),
+            chart.effects.first().map(|e| e.start),
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(f64::min);
+        if let Some(t) = first {
+            let start = (t - 5.0).max(-lead);
+            return (start, if start >= 0.0 { 1.0 } else { 0.0 });
+        }
+    }
+    (-lead, 0.0)
+}
+
 impl Play {
     /// Fails if the chart cannot be read.
     pub fn new(cx: &mut Cx, song: &Song, difficulty: Difficulty, mode: Mode) -> anyhow::Result<Self> {
@@ -187,7 +209,6 @@ impl Play {
         });
         self.face(cx);
         (self.spin, self.hand) = (None, Hand::default());
-        self.view = -LEAD_IN;
         self.dive = None;
         self.start(cx, LEAD_IN);
     }
@@ -199,7 +220,6 @@ impl Play {
         self.hud.flipped = cx.settings.input.flipped;
     }
 
-    /// The music starts after `lead` seconds.
     fn start(&mut self, cx: &mut Cx, lead: f64) {
         let Some(music) = &self.music else { return };
         if !self.song.on_disc() {
@@ -213,10 +233,12 @@ impl Play {
         for stem in 0..3 {
             cx.audio.scratch(stem, None);
         }
-        cx.audio.play(music.clone(), -lead, 0.0);
+        let (at, fade) = playback_start(&self.chart, self.song.on_disc(), lead);
+        self.view = at;
+        cx.audio.play(music.clone(), at, fade);
         cx.audio.stem_gains(self.gains);
         self.state = State::Playing;
-        self.find_fader(cx, -lead);
+        self.find_fader(cx, at);
     }
 
     /// The crossfader may have been moved while no input was processed.
@@ -843,6 +865,24 @@ impl Screen for Play {
 mod tests {
     use super::*;
     use djc_core::{Chart, Note, NoteKind, PPQ, Phase, ScratchDir, TempoMap};
+
+    #[test]
+    fn disc_intro_leaves_five_seconds_before_the_first_playable_cue() {
+        let tempo = TempoMap::constant(120.0, 0.0);
+        let note = Note { tick: 135 * PPQ, lane: Lane::Blue, kind: NoteKind::Tap };
+        let mut chart = Chart { notes: vec![note], ..Default::default() };
+        let start = |chart: &Chart, disc| playback_start(&chart.compile(&tempo).unwrap(), disc, LEAD_IN);
+        assert_eq!(start(&chart, true), (62.5, 1.0));
+        assert_eq!(start(&chart, false), (-LEAD_IN, 0.0));
+        chart.fader.push(djc_core::FaderChange { tick: 15 * PPQ, pos: djc_core::FaderPos::Left });
+        assert_eq!(start(&chart, true), (2.5, 1.0));
+        chart.fader.clear();
+        chart.notes[0].tick = 8 * PPQ;
+        assert_eq!(start(&chart, true), (-1.0, 0.0));
+        chart.notes[0].tick = 0;
+        assert_eq!(start(&chart, true), (-LEAD_IN, 0.0));
+        assert_eq!(start(&Chart::default(), true), (-LEAD_IN, 0.0));
+    }
 
     /// A performance on the real deck, in real time.
     struct Rig {
