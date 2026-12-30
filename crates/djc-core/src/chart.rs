@@ -197,6 +197,25 @@ pub struct Chart {
     pub euphoria: Vec<Span>,
     #[serde(default)]
     pub effects: Vec<EffectZone>,
+    /// Who plays what in a battle mix from the discs. Not saved, and empty for all other charts.
+    #[serde(skip)]
+    pub turns: Vec<Turn>,
+    /// Where the parts of a mix from the discs begin. Not saved.
+    #[serde(skip)]
+    pub sections: Vec<Tick>,
+    /// Stretches of each lane that belong to the other player of a battle mix. See [`Chart::side`].
+    #[serde(skip)]
+    pub rests: [Vec<Span>; 3],
+}
+
+/// From a tick on, which of the two players has which lane in a battle mix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Turn {
+    pub tick: Tick,
+    /// By lane, then by player.
+    pub lanes: [[bool; 2]; 3],
+    /// A checkpoint ends here, and the next one begins.
+    pub checkpoint: bool,
 }
 
 impl Default for Chart {
@@ -212,11 +231,96 @@ impl Default for Chart {
             mix_blue: vec![],
             euphoria: vec![],
             effects: vec![],
+            turns: vec![],
+            sections: vec![],
+            rests: Default::default(),
         }
     }
 }
 
+/// Some notes of the battle mixes come a little before the turn they belong to.
+const EARLY: Tick = PPQ / 32;
+
 impl Chart {
+    /// The part of one player, 0 or 1, in a battle mix. Any other chart is the same for both.
+    pub fn side(&self, who: usize) -> Self {
+        let mut c = self.clone();
+        if self.turns.is_empty() {
+            return c;
+        }
+        let has = |tick: Tick, lane: usize| {
+            let now = self.turns.partition_point(|t| t.tick <= tick + EARLY).max(1) - 1;
+            self.turns[now].lanes[lane][who]
+        };
+        c.notes.retain(|n| has(n.tick, n.lane.index()));
+        // Beyond the last turn nothing changes any more.
+        let edges: Vec<_> = self.turns.iter().map(|t| t.tick).chain([MAX_TICK]).collect();
+        let stretches = |keep: &dyn Fn(&Turn) -> bool| {
+            let mut out: Vec<Span> = vec![];
+            for (turn, edge) in self.turns.iter().zip(edges.windows(2)).filter(|(t, _)| keep(t)) {
+                match out.last_mut() {
+                    Some(last) if last.tick + last.len == turn.tick => last.len += edge[1] - edge[0],
+                    _ if edge[1] > edge[0] => out.push(Span { tick: edge[0], len: edge[1] - edge[0] }),
+                    _ => {}
+                }
+            }
+            out
+        };
+        c.rests = std::array::from_fn(|lane| stretches(&|t| !t.lanes[lane][who]));
+        let cut = |span: Span, own: &[Span]| -> Vec<Span> {
+            let parts = own.iter().map(|o| (o.tick.max(span.tick), (o.tick + o.len).min(span.tick + span.len)));
+            // Shorter ones cannot be played.
+            parts.filter(|(from, to)| to - from >= PPQ / 2).map(|(tick, to)| Span { tick, len: to - tick }).collect()
+        };
+        let own: [Vec<Span>; 3] = std::array::from_fn(|lane| stretches(&|t| t.lanes[lane][who]));
+        let any = stretches(&|t| t.lanes.iter().any(|l| l[who]));
+        let sides = stretches(&|t| t.lanes[0][who] || t.lanes[2][who]);
+        c.free_fader = self.free_fader.iter().flat_map(|&s| cut(s, &sides)).collect();
+        c.effects = self
+            .effects
+            .iter()
+            .flat_map(|e| {
+                let own = e.lane.map_or(&any, |l| &own[l.index()]);
+                cut(e.span, own).into_iter().map(|span| EffectZone { span, ..*e })
+            })
+            .collect();
+        let mine = |tick: Tick| has(tick, 0) || has(tick, 2);
+        c.euphoria.retain(|p| {
+            let inside = |t: Tick| (p.tick..p.tick + p.len).contains(&t);
+            c.notes.iter().any(|n| inside(n.tick) && !n.kind.is_free())
+                || self.fader.iter().chain(&self.spikes).any(|f| inside(f.tick) && mine(f.tick))
+        });
+        c
+    }
+
+    /// Ticks at which the checkpoints of a battle end. The last one ends with the mix.
+    pub fn checkpoints(&self) -> Vec<Tick> {
+        let end = self.notes.iter().map(|n| n.tick + n.kind.len().max(1)).max().unwrap_or(0);
+        let turns: Vec<_> = self.turns.iter().filter(|t| t.checkpoint).map(|t| t.tick).collect();
+        let bars = PPQ * 4;
+        let mut marks = if !turns.is_empty() {
+            turns
+        } else if self.sections.len() > 3 {
+            self.sections.clone()
+        } else {
+            (1..).map(|i| i * 8 * bars).take_while(|&t| t < end).collect()
+        };
+        marks.sort_unstable();
+        // Each needs something to play, for whoever has it.
+        let mut from = Tick::MIN;
+        marks.retain(|&to| {
+            let some = to >= 2 * bars
+                && end - to >= bars
+                && self.notes.iter().filter(|n| (from..to).contains(&n.tick) && !n.kind.is_free()).count() >= 6;
+            if some {
+                from = to;
+            }
+            some
+        });
+        marks.push(end);
+        marks
+    }
+
     /// Sorts everything by time and drops crossfades that change nothing. Call before saving.
     pub fn normalize(&mut self) {
         self.notes.sort_by_key(|n| (n.tick, n.lane.index()));
@@ -331,7 +435,11 @@ impl Chart {
         let spans = |v: &[Span]| v.iter().map(|s| (sec(s.tick), sec(s.tick + s.len))).collect::<Vec<_>>();
         let phrase_of = |t: Tick| self.euphoria.iter().position(|s| (s.tick..s.tick + s.len).contains(&t));
         // Nothing in a freestyle can go wrong.
-        let move_in = |t: Tick| (self.free_at(t), phrase_of(t).filter(|_| !self.free_at(t)));
+        let rests = |lane: usize, t: Tick| self.rests[lane].iter().any(|s| (s.tick..s.tick + s.len).contains(&t));
+        let move_in = |t: Tick| {
+            let free = self.free_at(t) || (rests(0, t) && rests(2, t));
+            (free, phrase_of(t).filter(|_| !free))
+        };
         let notes = self
             .notes
             .iter()
@@ -422,6 +530,7 @@ impl Chart {
             mix_markers,
             euphoria,
             effects,
+            rests: self.rests.each_ref().map(|r| spans(r)),
             end,
             tempo: tempo.clone(),
         })
@@ -486,6 +595,8 @@ pub struct Compiled {
     /// Start of the first note and end of the last note of each phrase.
     pub euphoria: Vec<(f64, f64)>,
     pub effects: Vec<CompiledEffect>,
+    /// When each lane belongs to the other player of a battle mix.
+    pub rests: [Vec<(f64, f64)>; 3],
     pub end: f64,
     pub tempo: TempoMap,
 }
@@ -514,6 +625,18 @@ impl Compiled {
     pub fn free_at(&self, t: f64) -> Option<usize> {
         let i = self.free_fader.partition_point(|z| z.0 <= t).checked_sub(1)?;
         (t < self.free_fader[i].1).then_some(i)
+    }
+
+    /// Whether a lane belongs to the other player now.
+    pub fn resting(&self, lane: Lane, t: f64) -> bool {
+        let rests = &self.rests[lane.index()];
+        let i = rests.partition_point(|r| r.0 <= t);
+        i > 0 && t < rests[i - 1].1
+    }
+
+    /// Whether the other player has both lanes that the crossfader moves, so that it does not matter where it is.
+    pub fn fader_rests(&self, t: f64) -> bool {
+        self.resting(Lane::Green, t) && self.resting(Lane::Blue, t)
     }
 
     /// Index of the effect zone.

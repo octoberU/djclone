@@ -11,7 +11,8 @@ pub mod zones;
 
 use camera::{FAR, NEAR, PLAY_ANGLE, TURN_RATE, UNIT};
 use djc_core::{
-    Compiled, CompiledNote, CompiledSpike, Event, FaderPos, Lane, LaneState, NoteKind, Phase, ScratchDir, Session,
+    Compiled, CompiledNote, CompiledSpike, Event, FaderPos, Freestyle, Lane, LaneState, NoteKind, Phase, ScratchDir,
+    Session,
 };
 use djc_ui::anim::{Ease, Spring};
 use djc_ui::{Beam, Canvas, Color, Fonts, Paint, ShapeKind, Vec2, rgb, vec2};
@@ -126,6 +127,24 @@ pub struct Highway {
     pub trial: Option<Trial>,
     /// Lanes have their colors even before their first note.
     awake: bool,
+    /// Set in battles, with the ends of checkpoints.
+    pub team: Option<Team>,
+    pub marks: Vec<f64>,
+    /// Animated: the glow of whoever leads, a lockout, and the cross on each knob.
+    leads: f32,
+    locked: f32,
+    shut: [f32; 3],
+}
+
+/// How the record of one of two players looks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Team {
+    pub who: usize,
+    pub leads: bool,
+    /// The other player is rewinding.
+    pub locked: bool,
+    /// How much of the streak that earns the rewind is there, 0 to 1.
+    pub earned: f32,
 }
 
 /// Notes from a song time on are shown a little see-through, and appear one after the other.
@@ -180,6 +199,11 @@ impl Highway {
             clock: 0.0,
             trial: None,
             awake: false,
+            team: None,
+            marks: vec![],
+            leads: 0.0,
+            locked: 0.0,
+            shut: [0.0; 3],
         }
     }
 
@@ -524,7 +548,37 @@ impl Highway {
             self.crawl = 0.045;
             EDGES.iter().for_each(|e| self.fx.crawl(e.0, palette::SPARK));
         }
+        if let Some(team) = self.team {
+            (self.meter.second, self.meter.earned) = (team.who == 1, team.earned);
+            self.leads = toward(self.leads, team.leads, 0.4, 0.4);
+            self.locked = toward(self.locked, team.locked, 0.15, 0.3);
+            self.shut = LANES.map(|l| {
+                let shut = team.locked || self.lost(session, l, session.time());
+                toward(self.shut[l.index()], shut, 0.12, 0.2)
+            });
+        }
         self.meter.update(dt, session);
+    }
+
+    /// Whether the other player was first in the freestyle that a lane is in.
+    fn lost(&self, session: &Session, lane: Lane, now: f64) -> bool {
+        let inside = |a: f64, b: f64| (a..b).contains(&now);
+        let zone = self.chart.free_fader.iter().position(|z| inside(z.0, z.1)).filter(|_| lane != Lane::Red);
+        if zone.is_some_and(|i| session.is_taken(Freestyle::Fader, i)) {
+            return true;
+        }
+        let from = self.chart.notes.partition_point(|n| n.start < now - self.longest - 1.0);
+        let near = self.chart.notes[from..].iter().enumerate().take_while(|(_, n)| n.start <= now);
+        near.filter(|(_, n)| n.lane == lane && inside(n.start, n.end))
+            .any(|(i, n)| self.note_lost(session, i + from, n))
+    }
+
+    fn note_lost(&self, session: &Session, index: usize, n: &CompiledNote) -> bool {
+        match n.kind {
+            NoteKind::Freestyle { .. } => session.is_taken(Freestyle::Sampler, index),
+            NoteKind::FreeScratch { .. } => session.is_taken(Freestyle::Scratch, index),
+            _ => false,
+        }
     }
 
     /// The scratch whose strip is being used up at the hit line, if the player is on it: the button is down and no
@@ -641,7 +695,9 @@ impl Highway {
         self.ticks(c, now);
         self.freestyles(c, session, now);
         self.free_mixes(c, session, now);
-        LANES.iter().for_each(|&l| notes::pocket(c, l));
+        self.lines(c, now);
+        let team = self.team.map_or(Color::WHITE, |t| palette::TEAMS[t.who]);
+        LANES.iter().for_each(|&l| notes::pocket(c, l, team, self.leads));
         let free = self.chart.free_at(now).is_some();
         if free && session.free_fader().is_some() {
             for lane in [Lane::Green, Lane::Blue] {
@@ -653,12 +709,25 @@ impl Highway {
         let displaced =
             LANES.map(|l| !free && track::radius(l, session.mix()) != track::radius(l, self.chart.fader_at(now)));
         let wrong = |l: Lane| session.mix_lost() && displaced[l.index()];
-        LANES
-            .iter()
-            .for_each(|&l| notes::knob(c, l, self.slide[l.index()].value, self.press[l.index()].value, wrong(l)));
+        // Knobs of lanes that the other player has are out of the light.
+        let dim = LANES.map(|l| if self.chart.resting(l, now) { 0.45 } else { 1.0 - 0.45 * self.locked });
+        LANES.iter().for_each(|&l| {
+            let i = l.index();
+            c.scope(|c| {
+                c.fade(dim[i]);
+                notes::knob(c, l, self.slide[i].value, self.press[i].value, wrong(l));
+            });
+        });
         LANES.iter().for_each(|&l| self.lane(c, l, session, now, !displaced[l.index()]));
         LANES.iter().for_each(|&l| {
-            notes::led(c, l, self.slide[l.index()].value, self.press[l.index()].value.clamp(0.0, 1.0), wrong(l))
+            let i = l.index();
+            c.scope(|c| {
+                c.fade(dim[i]);
+                notes::led(c, l, self.slide[i].value, self.press[i].value.clamp(0.0, 1.0), wrong(l));
+            });
+            if self.shut[i] > 0.0 {
+                notes::cap(c, l, self.slide[i].value, self.shut[i]);
+            }
         });
         self.fx.draw_under(c);
         let zones = self.zones(session, now);
@@ -671,6 +740,31 @@ impl Highway {
         zones.iter().for_each(|z| zones::arc(c, z));
         self.meter.draw(c, fonts, session);
         self.fx.draw(c, fonts);
+    }
+
+    /// The ends of checkpoints: a line across the record with an arrow on either side.
+    fn lines(&self, c: &mut Canvas, now: f64) {
+        for &mark in self.marks.iter().filter(|&&m| m > now - 1.0 && m < now + self.ahead()) {
+            let a = self.angle(mark, now);
+            if a < NEAR {
+                continue;
+            }
+            let ends = TICKS.map(|r| camera::screen(r, a, 0.0));
+            let strength = camera::haze(a);
+            c.line(
+                ends[0],
+                ends[1],
+                2.6,
+                Paint::from(rgb(0xf4f4f4).fade(0.85 * strength)).glow(5.0, rgb(0xffffff).fade(0.25 * strength)),
+            );
+            for (r, way) in [(TICKS[0], -1.0), (TICKS[1], 1.0)] {
+                draw::on_record(c, r + 0.05 * -way, a, 0.0, |c| {
+                    c.rotate_at(Vec2::ZERO, way * std::f32::consts::FRAC_PI_2);
+                    let size = djc_ui::Rect::centered(Vec2::ZERO, 26.0, 20.0);
+                    c.shape(ShapeKind::Triangle, size, 0.0, [0.0; 4], Paint::from(rgb(0xffffff)));
+                });
+            }
+        }
     }
 
     /// The angles between which effect zones change a lane.
@@ -781,6 +875,20 @@ impl Highway {
             to = end + BLEND;
         }
         fill(&mut marks, to, f32::MAX);
+        if self.locked > 0.0 {
+            marks.iter_mut().for_each(|m| m.1 = m.1.mix(palette::dull(lane).mix(palette::SILVER, 0.7), self.locked));
+        }
+        // The other player's turns.
+        for &(a, b) in &self.chart.rests[lane.index()] {
+            if b < now - 1.0 || a > now + self.ahead() {
+                continue;
+            }
+            let (from, to) = (self.angle(a, now), self.angle(b, now));
+            let after = marks[marks.partition_point(|m| m.0 <= to).max(1) - 1].1;
+            marks.retain(|m| m.0 < from || m.0 > to);
+            let at = marks.partition_point(|m| m.0 < from);
+            marks.splice(at..at, [(from, palette::resting(lane)), (to, after)]);
+        }
         marks
     }
 
@@ -970,6 +1078,14 @@ impl Highway {
             {
                 continue;
             }
+            // A free scratch that belongs to the other player.
+            if self.note_lost(session, index, n) {
+                c.scope(|c| {
+                    c.fade(0.35);
+                    self.note(c, n, &NoteLook { white: false, phase: Phase::Missed }, now);
+                });
+                continue;
+            }
             let look = NoteLook { white: n.phrase.is_some_and(|p| session.phrase_alive(p)), phase: state.phase };
             let Some(trial) = self.trial.filter(|t| n.start >= t.from - 1e-6) else {
                 self.note(c, n, &look, now);
@@ -998,12 +1114,14 @@ impl Highway {
     fn freestyles(&self, c: &mut Canvas, session: &Session, now: f64) {
         for (n, angles) in self.free(now) {
             // Lights up with every tap.
-            let playing = angles.0 <= PLAY_ANGLE && angles.1 > PLAY_ANGLE && session.time() > n.start - 0.2;
+            let index = self.chart.notes.iter().position(|m| std::ptr::eq(m, n)).unwrap_or(0);
+            let lost = self.note_lost(session, index, n);
+            let playing = !lost && angles.0 <= PLAY_ANGLE && angles.1 > PLAY_ANGLE && session.time() > n.start - 0.2;
             let lit = if playing { (-5.0 * self.tone[n.lane.index()].pulse).exp() } else { 0.0 };
             let skin = Skin::new(n.lane, false, false).bleach(self.euphoria);
             let shown = self.trial.filter(|t| n.start >= t.from - 1e-6).map_or(1.0, |t| t.look(n.start - now).1);
             c.scope(|c| {
-                c.fade(shown);
+                c.fade(if lost { 0.35 } else { shown });
                 notes::freestyle(c, track::radius(n.lane, FaderPos::Center), angles, skin, lit);
             });
         }
@@ -1026,8 +1144,10 @@ impl Highway {
         for angles in self.free_faders(now) {
             let playing = angles.0 <= PLAY_ANGLE && angles.1 > PLAY_ANGLE && session.free_fader().is_some();
             let shown = self.trial.map_or(1.0, |t| t.look(((angles.0 - PLAY_ANGLE) / TURN_RATE / self.speed) as f64).1);
+            let lost = playing && self.lost(session, Lane::Green, now);
+            let playing = playing && !lost;
             c.scope(|c| {
-                c.fade(shown);
+                c.fade(if lost { 0.35 } else { shown });
                 for lane in [Lane::Green, Lane::Blue] {
                     let skin = Skin::new(lane, false, false).bleach(self.euphoria);
                     let lit = if playing { self.mix_light(lane, session) } else { 0.0 };

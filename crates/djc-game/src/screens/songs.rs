@@ -1,7 +1,10 @@
 mod alphabet;
 
+use super::campaign::nearest;
+use super::duel::{Control, Duel, Setup};
 use super::{List, Mode, Play, Scores};
 use crate::app::{Cx, Go, Loading, Nav, Screen, load_music};
+use crate::highway::palette::TEAMS;
 use crate::look::{self, Hang};
 use crate::street::Spot;
 use crate::theme;
@@ -86,6 +89,10 @@ pub struct SongSelect {
     clicked: bool,
     /// A preview has played, so keep the menu music off between songs.
     heard: bool,
+    /// The mix is for a battle.
+    battle: Option<Setup>,
+    /// The device that spoke last.
+    last: Option<Source>,
 }
 
 fn unreadable(errors: &[djc_song::SongError]) -> Option<String> {
@@ -97,7 +104,19 @@ fn unreadable(errors: &[djc_song::SongError]) -> Option<String> {
 }
 
 impl SongSelect {
+    /// Chooses a mix for a battle.
+    pub fn for_battle(cx: &mut Cx, setup: Setup) -> Self {
+        let mode = setup.mode;
+        let mut screen = Self::with(cx, |song| mode != djc_core::battle::Mode::DjBattle || song.is_battle_mix());
+        screen.battle = Some(setup);
+        screen
+    }
+
     pub fn new(cx: &mut Cx) -> Self {
+        Self::with(cx, |_| true)
+    }
+
+    fn with(cx: &mut Cx, wanted: impl Fn(&Song) -> bool) -> Self {
         if !cx.offline {
             // Songs may have been added since the start.
             cx.library = djc_song::Library::for_game(&cx.root.join("songs"));
@@ -106,6 +125,7 @@ impl SongSelect {
             .library
             .songs
             .iter()
+            .filter(|s| wanted(s))
             .map(|s| Row {
                 charts: s
                     .file
@@ -134,18 +154,27 @@ impl SongSelect {
             message: unreadable(&cx.library.errors),
             clicked: false,
             heard: false,
+            battle: None,
+            last: None,
         }
     }
 
     /// Film a menu selection with the real preview loader, without saving settings.
     pub fn for_film(cx: &mut Cx, first: usize) -> Self {
         let mut screen = Self::new(cx);
-        screen.previews = true;
-        screen.list.index = first;
-        screen.list.bar.snap(first as f32);
-        screen.list.now = first;
-        screen.list.was = first;
+        screen.start_at(first);
         screen
+    }
+
+    /// For films: with a row selected, and previews.
+    pub fn start_at(&mut self, row: usize) {
+        self.previews = true;
+        self.list.jump(row);
+    }
+
+    /// Whether a device belongs to the second player of a battle.
+    fn second(&self, source: Source) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.players[1].control == Control::Device(source))
     }
 
     fn row(&self) -> Option<&Row> {
@@ -190,13 +219,23 @@ impl SongSelect {
 
     fn play(&mut self, cx: &mut Cx, mode: Mode) -> Go {
         let (Some(row), Some(d)) = (self.row(), self.chart(cx).map(|c| c.0)) else { return Go::Stay };
-        match Play::new(cx, &row.song, d, mode) {
+        let screen: anyhow::Result<Box<dyn Screen>> = match &self.battle {
+            None => Play::new(cx, &row.song, d, mode).map(|p| Box::new(p) as _),
+            Some(setup) => {
+                let mut setup = setup.clone();
+                let two = &mut setup.players[1];
+                two.difficulty = if two.control.human() { nearest(&row.song, two.difficulty) } else { d };
+                setup.players[0].difficulty = d;
+                Duel::new(cx, &row.song, setup).map(|p| Box::new(p) as _)
+            }
+        };
+        match screen {
             Ok(p) => {
                 cx.save_settings();
                 self.preview = None;
                 self.playing = None;
                 self.still.restart();
-                Go::Push(Box::new(p))
+                Go::Push(p)
             }
             Err(e) => {
                 self.message = Some(e.to_string());
@@ -277,6 +316,8 @@ impl Screen for SongSelect {
     }
 
     fn input(&mut self, cx: &mut Cx, e: &Event) -> Go {
+        self.last = Some(e.source);
+        let second = self.second(e.source);
         if let Source::Pad(slot) = e.source
             && let Some(dial) = self.dials.get_mut(usize::from(slot))
         {
@@ -288,6 +329,8 @@ impl Screen for SongSelect {
                     }
                     self.letters(cx, steps);
                 }
+                // The second player's slider is not for the first one's chart.
+                Kind::Fader { .. } if second => {}
                 Kind::Fader { delta, .. } => self.slide_difficulty(cx, usize::from(slot), delta),
                 Kind::Connected(_) => {
                     *dial = Dial::default();
@@ -304,13 +347,20 @@ impl Screen for SongSelect {
             self.moved(cx);
         }
         match nav {
+            Nav::Left | Nav::Right if self.last.is_some_and(|s| self.second(s)) => {
+                let two = &mut self.battle.as_mut().expect("there is a second player").players[1];
+                let step = if nav == Nav::Left { -1 } else { 1 };
+                let i = (two.difficulty as usize).saturating_add_signed(step).min(Difficulty::ALL.len() - 1);
+                two.difficulty = Difficulty::ALL[i];
+                cx.play_sfx(|s| &s.tick);
+            }
             Nav::Left | Nav::Right => {
                 self.fader_travel.fill(0.0);
                 self.change_difficulty(cx, if nav == Nav::Left { -1 } else { 1 });
             }
             Nav::Confirm | Nav::Start => return self.play(cx, Mode::Player),
-            Nav::Alt => return self.play(cx, Mode::Demo),
-            Nav::Select | Nav::Euphoria => {
+            Nav::Alt if self.battle.is_none() => return self.play(cx, Mode::Demo),
+            Nav::Select | Nav::Euphoria if self.battle.is_none() => {
                 if let (Some(row), Some((d, _, Ok(id)))) = (self.row(), self.chart(cx)) {
                     let screen = Scores::new(row.song.clone(), *d, *id);
                     cx.play_sfx(|s| &s.confirm);
@@ -415,6 +465,13 @@ impl Screen for SongSelect {
             self.draw_sleeve(cx, c);
             self.draw_details(cx, c);
         });
+        if self.battle.is_some() {
+            let mut hints = vec![("BATTLE", theme::GREEN, "Enter"), ("BACK", theme::RED, "Esc")];
+            if cx.controller.is_none() {
+                hints.extend([("A-Z", Color::WHITE, "Scroll wheel"), ("DIFFICULTY", Color::WHITE, "Left / Right")]);
+            }
+            return look::hints(cx, c, &hints);
+        }
         draw_hints(cx, c, self.chart(cx).map(|ch| ch.0));
     }
 }
@@ -738,6 +795,29 @@ impl SongSelect {
                         Align::Left,
                         theme::RED,
                     );
+                }
+                return;
+            }
+            if let Some(setup) = &self.battle {
+                // Who plays what.
+                let half = (w - 56.0) / 2.0;
+                for (who, p) in setup.players.iter().enumerate() {
+                    let d = match (who, p.control.human()) {
+                        (1, true) => nearest(&row.song, p.difficulty),
+                        _ => current.unwrap_or(p.difficulty),
+                    };
+                    let at = vec2(x + 28.0 + half * who as f32, y - 24.0);
+                    c.rect(
+                        Rect::new(at.x, at.y, 8.0, 48.0),
+                        0.0,
+                        Paint::from(TEAMS[who]).glow(8.0, TEAMS[who].fade(0.5)),
+                    );
+                    let name = cx.fonts.fit(Face::Bold, &p.name, 34.0, half - 150.0);
+                    let pen = at.x + 24.0;
+                    let end =
+                        theme::label(c, &mut cx.fonts, &name, vec2(pen, at.y + 36.0), 34.0, Align::Left, theme::TEXT);
+                    let text = vec2(pen + end + 18.0, at.y + 35.0);
+                    c.text(&mut cx.fonts, Face::Bold, d.name(), text, 27.0, Align::Left, theme::difficulty(d));
                 }
                 return;
             }

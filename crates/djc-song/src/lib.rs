@@ -4,13 +4,15 @@ mod archive;
 mod disc;
 mod library;
 mod package;
+mod progress;
 mod replays;
 mod scores;
 
 pub use archive::{Archive, Packer};
-pub use disc::SampleCue;
+pub use disc::{Campaign, Club, PowerDeck, Recording, SampleCue, Set, SetKind};
 pub use library::{Library, find};
 pub use package::{ChartRef, MAX_LENGTH, SONG_VERSION, Song, SongFile, Source, Stems, Track, stays_inside};
+pub use progress::Progress;
 pub use scores::{Placement, ScoreBook, ScoreEntry, fingerprint};
 
 use std::path::{Path, PathBuf};
@@ -38,6 +40,20 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, SongE
 pub(crate) fn parse<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T, SongError> {
     serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
         .map_err(|source| SongError::Json { path: path.into(), source })
+}
+
+/// Reads a file that the game keeps. A damaged one is renamed to `*.damaged-1.json`, and the result is empty.
+pub(crate) fn read_or_set_aside<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, SongError> {
+    match read_json(path) {
+        Err(e @ SongError::Json { .. }) => {
+            let names = (1..).map(|i| path.with_extension(format!("damaged-{i}.json")));
+            let aside = names.into_iter().find(|p| !p.exists()).expect("there are endless names");
+            log::error!("{} is damaged ({e}); keeping it as {}", path.display(), aside.display());
+            std::fs::rename(path, &aside).map_err(|source| SongError::Io { path: path.into(), source })?;
+            Ok(T::default())
+        }
+        other => other,
+    }
 }
 
 /// Writes to a temporary file and renames it, so a crash cannot leave half a file.

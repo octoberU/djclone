@@ -3,6 +3,7 @@
 
 use crate::chart::{Compiled, CompiledNote, CompiledSpike, FaderPos, Lane, NoteKind, ScratchDir};
 use crate::effect::Dial;
+use crate::power::Power;
 use crate::rules::Rules;
 use std::sync::Arc;
 
@@ -191,6 +192,31 @@ pub struct Stats {
     pub mean_error: f64,
 }
 
+/// What was hit in one part of a song, for the checkpoints of a battle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub hit: u32,
+    /// Judged so far, hit or not.
+    pub judged: u32,
+    pub total: u32,
+    pub perfects: u32,
+}
+
+impl Tally {
+    /// Of what has been judged so far.
+    pub fn percent(&self) -> f32 {
+        if self.judged == 0 { 0.0 } else { self.hit as f32 * 100.0 / self.judged as f32 }
+    }
+}
+
+/// The things in a freestyle section that only one player of a battle can have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Freestyle {
+    Sampler,
+    Fader,
+    Scratch,
+}
+
 impl Stats {
     pub fn percent(&self) -> f32 {
         let total = self.notes_total + self.fades_total;
@@ -227,6 +253,8 @@ pub struct Session {
     lane_cut: [Option<f64>; 3],
     lane_started: [bool; 3],
     score: u32,
+    /// Hundredths of a point that are left over from the bonus of a deck.
+    rest: u32,
     streak: u32,
     best_streak: u32,
     /// No mistake yet, for the hot start.
@@ -240,8 +268,10 @@ pub struct Session {
     double_until: f64,
     /// Where the last rewind led to.
     landed: f64,
+    /// Freestyle sections that the other player of a battle has taken, by index of the note or zone.
+    taken: Vec<(Freestyle, usize)>,
     errors: Vec<f64>,
-    max_score: u32,
+    pub(crate) max_score: u32,
     stars: u32,
     finished: bool,
     events: Vec<Event>,
@@ -265,6 +295,12 @@ impl Session {
     pub fn new(chart: Arc<Compiled>, rules: Rules) -> Self {
         let max_score = Self::perfect_score(&chart, &rules);
         Self::with_max(chart, rules, max_score)
+    }
+
+    /// With a power deck.
+    pub fn with_power(chart: Arc<Compiled>, rules: Rules, power: Option<Power>) -> Self {
+        let max_score = Self::perfect_score(&chart, &rules);
+        Self::with_max(chart, rules.powered(power), max_score)
     }
 
     fn with_max(chart: Arc<Compiled>, rules: Rules, max_score: u32) -> Self {
@@ -309,6 +345,7 @@ impl Session {
             lane_cut: [None; 3],
             lane_started: [false; 3],
             score: 0,
+            rest: 0,
             streak: 0,
             best_streak: 0,
             clean: true,
@@ -319,6 +356,7 @@ impl Session {
             rewinds: 0,
             double_until: f64::NEG_INFINITY,
             landed: f64::NEG_INFINITY,
+            taken: vec![],
             errors: vec![],
             max_score,
             stars: 0,
@@ -515,6 +553,59 @@ impl Session {
         }
     }
 
+    /// Counts what starts in a part of the song. Nothing in a freestyle is counted.
+    pub fn tally(&self, from: f64, to: f64) -> Tally {
+        let mut tally = Tally::default();
+        let mut count = |time: f64, phase: Phase, perfect: bool| {
+            if (from..to).contains(&time) {
+                tally.total += 1;
+                tally.judged += (phase != Phase::Pending) as u32;
+                tally.hit += matches!(phase, Phase::Hit | Phase::Active) as u32;
+                tally.perfects += perfect as u32;
+            }
+        };
+        let c = &self.chart;
+        for (i, (n, s)) in c.notes.iter().zip(&self.notes).enumerate() {
+            if !n.kind.is_free() && !self.taken.contains(&(Freestyle::Scratch, i)) {
+                count(n.start, s.phase, s.perfect);
+            }
+        }
+        c.fader.iter().zip(&self.fades).filter(|(f, _)| !f.free).for_each(|(f, &p)| count(f.time, p, false));
+        c.spikes.iter().zip(&self.spikes).filter(|(s, _)| !s.free).for_each(|(s, &p)| count(s.time, p, false));
+        tally
+    }
+
+    /// The other player of a battle was faster, so this section gives no points any more.
+    pub fn take(&mut self, what: Freestyle, index: usize) {
+        if self.taken.contains(&(what, index)) {
+            return;
+        }
+        self.taken.push((what, index));
+        if what == Freestyle::Scratch {
+            // Neither a miss nor a hit.
+            self.notes[index].phase = Phase::Hit;
+        }
+    }
+
+    pub fn is_taken(&self, what: Freestyle, index: usize) -> bool {
+        self.taken.contains(&(what, index))
+    }
+
+    /// For battles, where the players share one rewind.
+    pub fn set_rewinds(&mut self, count: u32) {
+        self.rewinds = count;
+    }
+
+    /// For battles, where the bars show how often a streak can still be banked.
+    pub fn set_bars(&mut self, count: u32) {
+        self.bars = count;
+    }
+
+    /// Ends the streak on purpose and returns its length, for battles in which streaks are banked.
+    pub fn bank(&mut self) -> u32 {
+        std::mem::take(&mut self.streak)
+    }
+
     pub fn drain_events(&mut self) -> std::vec::Drain<'_, Event> {
         self.events.drain(..)
     }
@@ -689,6 +780,9 @@ impl Session {
     /// The crossfader has just moved where it is free. Going on from the middle to the other side is a single cut.
     fn cut(&mut self, t: f64) {
         let Some(index) = self.chart.free_at(t) else { return };
+        if self.is_taken(Freestyle::Fader, index) {
+            return;
+        }
         // Whoever brings a lane in wants to hear it, also after a miss.
         self.switch_on(self.fader_before, self.fader);
         let tick = self.chart.tempo.ticks(t);
@@ -712,8 +806,7 @@ impl Session {
                 break;
             }
             if t >= end && !std::mem::replace(&mut self.pots[index].paid, true) {
-                let points = self.pots[index].points;
-                self.add(points);
+                let points = self.add(self.pots[index].points);
                 self.events.push(Event::Mixed { index, points });
             }
         }
@@ -880,7 +973,7 @@ impl Session {
         // Free or moved by the game, or just until now.
         let free = [t, t - self.rules.fade_window]
             .into_iter()
-            .any(|t| self.chart.free_at(t).is_some() || self.chart.auto_at(t).is_some());
+            .any(|t| self.chart.free_at(t).is_some() || self.chart.auto_at(t).is_some() || self.chart.fader_rests(t));
         if self.fader == wanted || early || free || self.euphoria_active() || self.on_a_spike(t) {
             if self.mix_lost && !self.euphoria_active() {
                 self.switch_on(self.fader_before, self.fader);
@@ -898,7 +991,7 @@ impl Session {
     fn keep_mixing(&mut self, t: f64) {
         let wanted = self.chart.fader_at(t);
         let fader = if self.euphoria_active() { wanted } else { self.fader };
-        let free = self.chart.free_at(t).is_some();
+        let free = self.chart.free_at(t).is_some() || self.chart.fader_rests(t);
         let side = wanted != FaderPos::Center && fader == wanted && !self.mix_lost && !free;
         let rate = side as u32 * self.rules.side_points_per_beat
             + self.effect_turned() as u32 * self.rules.dial_points_per_beat;
@@ -980,6 +1073,9 @@ impl Session {
             forgiven |= !matches!(n.kind, NoteKind::Tap) && t >= n.start - lead && t <= n.end + 0.15;
         }
         if let Some(index) = free {
+            if self.is_taken(Freestyle::Sampler, index) {
+                return;
+            }
             self.sound(lane);
             let points = self.award(self.rules.freestyle_points);
             self.events.push(Event::Freestyle { index, lane, points });
@@ -1125,18 +1221,21 @@ impl Session {
     }
 
     fn award(&mut self, base: u32) -> u32 {
-        let points = base * self.multiplier();
-        self.add(points);
-        points
+        self.add(base * self.multiplier())
     }
 
-    fn add(&mut self, points: u32) {
+    /// Returns how much it was after the bonus of a deck.
+    fn add(&mut self, points: u32) -> u32 {
+        let hundredths = points * self.rules.percent + self.rest;
+        self.rest = hundredths % 100;
+        let points = hundredths / 100;
         self.score = self.score.saturating_add(points);
         let stars = self.star_progress().floor() as u32;
         while self.stars < stars {
             self.stars += 1;
             self.events.push(Event::Star { count: self.stars });
         }
+        points
     }
 
     fn extend_streak(&mut self) {
@@ -1152,8 +1251,8 @@ impl Session {
         }
         if self.clean && self.streak == self.rules.hot_start.0 {
             self.clean = false;
-            self.add(self.rules.hot_start.1);
-            self.events.push(Event::HotStart { points: self.rules.hot_start.1 });
+            let points = self.add(self.rules.hot_start.1);
+            self.events.push(Event::HotStart { points });
         }
         if self.rules.rewind_streak > 0 && self.streak.is_multiple_of(self.rules.rewind_streak) && self.rewinds == 0 {
             self.rewinds = 1;
@@ -1195,7 +1294,11 @@ impl Session {
         let tempo = &self.chart.tempo;
         let to = tempo.seconds_f(tempo.ticks(t) - self.rules.rewind_beats * crate::PPQ as f64).max(0.0);
         self.rewinds -= 1;
-        for (n, s) in self.chart.notes.iter().zip(&mut self.notes) {
+        let taken = std::mem::take(&mut self.taken);
+        for (i, (n, s)) in self.chart.notes.iter().zip(&mut self.notes).enumerate() {
+            if taken.contains(&(Freestyle::Scratch, i)) {
+                continue;
+            }
             // Notes that started before the landing point stay as they were.
             if n.start > to + self.rules.tap_window || (n.kind.is_free() && n.end > to) {
                 *s = NoteState {
@@ -1208,6 +1311,7 @@ impl Session {
                 };
             }
         }
+        self.taken = taken;
         for (f, s) in self.chart.fader.iter().zip(&mut self.fades) {
             if f.time > to + self.rules.fade_window {
                 *s = Phase::Pending;

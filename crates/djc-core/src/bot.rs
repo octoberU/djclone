@@ -1,28 +1,48 @@
 //! Generates a flawless run, for the demo, star thresholds and tests.
 
-use crate::chart::{Compiled, NoteKind, ScratchDir};
+use crate::chart::{Compiled, CompiledFade, CompiledNote, CompiledSpike, NoteKind, ScratchDir};
 use crate::engine::{Action, Input};
 
 /// Seconds between movements of the platter or the dial.
 const REPORT: f64 = 0.025;
 
 pub fn perfect_run(chart: &Compiled) -> Vec<Input> {
-    let mut out: Vec<Input> =
-        chart.fader.iter().map(|f| Input { time: f.time, action: Action::Fader(f.pos) }).collect();
+    run(chart, |_| Some(0.0))
+}
+
+/// Something a bot can get right or wrong.
+#[derive(Clone, Copy, Debug)]
+pub enum Task<'a> {
+    Note(&'a CompiledNote),
+    Fade(&'a CompiledFade),
+    Spike(&'a CompiledSpike),
+}
+
+/// A run in which `play` decides about each note and crossfade: how many seconds late it is, or `None` to leave it out.
+pub fn run(chart: &Compiled, mut play: impl FnMut(Task) -> Option<f64>) -> Vec<Input> {
+    let mut out: Vec<Input> = vec![];
+    for (i, f) in chart.fader.iter().enumerate() {
+        let late = play(Task::Fade(f)).unwrap_or(0.45);
+        let next = chart.fader.get(i + 1).map_or(f64::INFINITY, |n| n.time);
+        out.push(Input { time: (f.time + late).min((f.time + next) / 2.0), action: Action::Fader(f.pos) });
+    }
     for s in &chart.spikes {
+        let Some(late) = play(Task::Spike(s)) else { continue };
         let fader = |time, pos| Input { time, action: Action::Fader(pos) };
-        out.extend([fader(s.time, s.pos), fader(s.until, s.from)]);
+        out.extend([fader(s.time + late, s.pos), fader(s.until + late, s.from)]);
     }
     let mut platter = 1;
     for (i, n) in chart.notes.iter().enumerate() {
         if n.kind.is_free() {
-            for (k, &tap) in n.steps.iter().enumerate() {
+            let Some(late) = play(Task::Note(n)) else { continue };
+            for (k, &tap) in n.steps.iter().enumerate().filter(|(_, tap)| **tap >= n.start + late) {
                 let next = n.steps.get(k + 1).copied().unwrap_or(n.end);
                 out.push(Input { time: tap, action: Action::Down(n.lane) });
                 out.push(Input { time: tap + (next - tap).min(0.12) * 0.7, action: Action::Up(n.lane) });
             }
             continue;
         }
+        let Some(late) = play(Task::Note(n)) else { continue };
         let next = chart.notes[i + 1..].iter().find(|m| m.lane == n.lane).map_or(f64::INFINITY, |m| m.start);
         let scratch = n.kind.dir().is_some();
         let up = match n.kind {
@@ -34,7 +54,7 @@ pub fn perfect_run(chart: &Compiled) -> Vec<Input> {
         // immediately by a new direction.
         let last = if scratch { n.steps[n.steps.len() - 2] } else { n.start };
         let up = up.min(last + (next - last) * 0.9);
-        out.push(Input { time: n.start, action: Action::Down(n.lane) });
+        out.push(Input { time: n.start + late, action: Action::Down(n.lane) });
         if let NoteKind::Scratch { dir, .. } = n.kind {
             for w in n.steps.windows(2) {
                 platter = match dir {
@@ -60,7 +80,7 @@ pub fn perfect_run(chart: &Compiled) -> Vec<Input> {
                 action: Action::Motion(if k / 5 % 2 == 0 { 4 } else { -4 }),
             }));
         }
-        out.push(Input { time: up, action: Action::Up(n.lane) });
+        out.push(Input { time: up.max(n.start + late + 0.01), action: Action::Up(n.lane) });
     }
     for e in &chart.effects {
         // Back and forth, 1.5 s per cycle.

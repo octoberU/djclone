@@ -1,7 +1,7 @@
 //! Player preferences, saved as `userdata/settings.json`.
 
 use djc_audio::Backend;
-use djc_core::Difficulty;
+use djc_core::{Difficulty, Power};
 use djc_gfx::Sync;
 use djc_input::InputConfig;
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,10 @@ pub struct Settings {
     /// Look for a new version of the game at the start.
     pub updates: bool,
     pub difficulty: Difficulty,
+    /// Of the computer in battles, from 0 to 4.
+    pub skill: u8,
+    /// The power deck for the campaign and for battles with them.
+    pub deck: Option<Power>,
     pub input: InputConfig,
 }
 
@@ -71,6 +75,8 @@ impl Default for Settings {
             show_fps: false,
             updates: true,
             difficulty: Difficulty::Medium,
+            skill: 1,
+            deck: None,
             input: InputConfig::default(),
         }
     }
@@ -108,6 +114,7 @@ impl Settings {
         fix(&mut self.music, 0.0, 1.0, 0.9);
         fix(&mut self.sfx, 0.0, 1.0, 0.7);
         fix(&mut self.lane_speed, 0.5, 2.5, 1.0);
+        self.skill = self.skill.min(crate::screens::SKILLS - 1);
         self.player = self.player.trim().chars().take(10).collect();
         if self.player.is_empty() {
             self.player = "PLAYER".into();

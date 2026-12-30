@@ -1,3 +1,4 @@
+use super::decks::{power_color, power_name};
 use super::{List, Play};
 use crate::app::{Cx, Go, Nav, Screen};
 use crate::look;
@@ -92,7 +93,13 @@ pub fn board(
             );
             let Some(e) = entries.get(i) else { return };
             let name = cx.fonts.fit(Face::Bold, &e.player, 30.0, r.w * 0.29);
-            c.text(&mut cx.fonts, Face::Bold, &name, vec2(row.x + 64.0, base), 30.0, Align::Left, theme::TEXT);
+            let up = if e.power.is_some() { 9.0 } else { 0.0 };
+            c.text(&mut cx.fonts, Face::Bold, &name, vec2(row.x + 64.0, base - up), 30.0, Align::Left, theme::TEXT);
+            if let Some(power) = e.power {
+                let color = if mine == Some(i) { Color::WHITE } else { power_color(power) };
+                let at = vec2(row.x + 64.0, base + 13.0);
+                c.text(&mut cx.fonts, Face::Bold, power_name(power), at, 18.0, Align::Left, color);
+            }
             for s in 0..5 {
                 let at = vec2(row.x + r.w * 0.41 + 25.0 * s as f32, base - 10.0);
                 c.star(

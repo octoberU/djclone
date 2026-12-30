@@ -44,6 +44,15 @@ pub fn dull(lane: Lane) -> Beam {
     Beam { band: b.band.scale(0.62), core: b.core.scale(0.66), light: b.light.scale(0.8) }
 }
 
+/// Where the other player of a battle has the lane.
+pub fn resting(lane: Lane) -> Beam {
+    let b = beam(lane);
+    Beam { band: b.band.scale(0.20), core: b.core.scale(0.26), light: b.light.scale(0.25) }
+}
+
+/// The two players.
+pub const TEAMS: [Color; 2] = [rgb(0x2468f4), rgb(0xf47a18)];
+
 /// A lane the crossfader has cut out.
 pub const fn dim(lane: Lane) -> Color {
     match lane {

@@ -198,6 +198,57 @@ fn shots(cx: &mut Cx, out: &Path, names: &[String]) -> anyhow::Result<Vec<Shot>>
         s.nav(cx, Nav::Down);
         add("menu", 2.0, Box::new(s));
     }
+    if wanted("versus") {
+        add("versus", 2.0, Box::new(Versus::new(cx)));
+        add("versus-two", 2.0, Box::new(Versus::new(cx).joined(Source::Pad(1))));
+        let power = djc_core::battle::Mode::PowerDecks;
+        add("versus-power", 2.0, Box::new(Versus::new(cx).with_mode(power)));
+        let songs = SongSelect::for_battle(cx, bots(djc_core::battle::Mode::Stars, Difficulty::Hard));
+        add("versus-songs", 2.0, Box::new(songs));
+    }
+    if wanted("campaign") {
+        if cx.library.campaigns.len() > 1 {
+            add("campaign-games", 2.0, campaigns(cx));
+        }
+        // Some progress, in a file that does not matter.
+        let file = out.join("campaign-progress.json");
+        let mut progress = djc_song::Progress::open(&file);
+        for campaign in &cx.library.campaigns {
+            for (i, (_, set, _)) in campaign.sets().enumerate().take(7) {
+                for (k, mix) in set.mixes.iter().enumerate().take(if i == 6 { 2 } else { 9 }) {
+                    progress.add(campaign, &set.id, mix, Difficulty::Hard, 3 + ((i + k) % 3) as u32)?;
+                }
+            }
+        }
+        _ = std::fs::remove_file(&file);
+        cx.progress = progress;
+        cx.settings.deck = Some(djc_core::Power::TapMaster);
+        for campaign in cx.library.campaigns.clone() {
+            let id = campaign.id();
+            add(&format!("campaign-{id}-levels"), 2.0, Box::new(Levels::new(campaign.clone(), cx)));
+            let club = if campaign.clubs.len() > 1 {
+                add(&format!("campaign-{id}-venues"), 2.0, Box::new(Venues::new(campaign.clone(), cx)));
+                let mut closed = Venues::new(campaign.clone(), cx);
+                closed.nav(cx, Nav::Down);
+                closed.nav(cx, Nav::Down);
+                add(&format!("campaign-{id}-venues-closed"), 2.0, Box::new(closed));
+                1
+            } else {
+                0
+            };
+            add(&format!("campaign-{id}"), 2.0, Box::new(CampaignScreen::new(campaign.clone(), club, cx)));
+            if !campaign.decks.is_empty() {
+                add(&format!("campaign-{id}-decks"), 2.0, Box::new(PowerDecks::new(campaign.clone())));
+                add(&format!("campaign-{id}-decks-locked"), 2.0, Box::new(PowerDecks::new(campaign.clone()).at(1)));
+            }
+            let mut inside = CampaignScreen::new(campaign.clone(), club, cx);
+            inside.nav(cx, Nav::Confirm);
+            add(&format!("campaign-{id}-inside"), 2.0, Box::new(inside));
+            let mut closed = CampaignScreen::new(campaign, 2 * club, cx);
+            (0..if club == 0 { 9 } else { 3 }).for_each(|_| _ = closed.nav(cx, Nav::Down));
+            add(&format!("campaign-{id}-closed"), 2.0, Box::new(closed));
+        }
+    }
     if wanted("menu-update") {
         let new = djc_jobs::update::Release::pretend([0, 2, 0], "");
         let mut s = MainMenu::new();
@@ -400,6 +451,10 @@ fn shots(cx: &mut Cx, out: &Path, names: &[String]) -> anyhow::Result<Vec<Shot>>
             p.show_rewind();
         }
         add(name, 0.0, Box::new(Still(p)));
+    }
+    for name in names.iter().filter(|n| n.starts_with("duel-")) {
+        let screen = duel(cx, &name[5..])?;
+        add(name, if name.ends_with("-results") { 5.0 } else { 0.0 }, screen);
     }
     if wanted("pause") {
         let mut p = Play::new(cx, &song, Difficulty::Hard, Mode::Demo)?;
@@ -739,7 +794,8 @@ fn best_run(cx: &mut Cx, song: &djc_song::Song) -> anyhow::Result<Results> {
         let run = Stats { score: (all.score as f64 * k) as u32, stars: (k * 5.0) as u32, notes_hit: 200, ..all };
         // Only a name: nothing is played from this board.
         let replay = (k > 0.6).then(|| "picture.replay".into());
-        let entry = djc_song::ScoreEntry { replay, ..djc_song::ScoreEntry::new(name, &run) };
+        let power = (name == "MO").then_some(djc_core::Power::Hyperdeck);
+        let entry = djc_song::ScoreEntry { replay, power, ..djc_song::ScoreEntry::new(name, &run) };
         scores.add(&song.id, Difficulty::Hard, 7, entry, None)?;
     }
     let placement = scores.add(&song.id, Difficulty::Hard, 7, djc_song::ScoreEntry::new("YOU", &all), None)?;
@@ -768,6 +824,117 @@ impl Screen for Still {
     fn draw(&mut self, cx: &mut Cx, c: &mut Canvas) {
         self.0.draw(cx, c);
     }
+}
+
+/// The same for a battle.
+struct StillDuel(Duel);
+
+impl Screen for StillDuel {
+    fn update(&mut self, _: &mut Cx, _: f32) -> Go {
+        Go::Stay
+    }
+    fn draw(&mut self, cx: &mut Cx, c: &mut Canvas) {
+        self.0.draw(cx, c);
+    }
+}
+
+/// Two bots, of which the first one is a little better.
+fn bots(mode: djc_core::battle::Mode, difficulty: Difficulty) -> Setup {
+    let player =
+        |name: &str, level, power| Player { name: name.into(), difficulty, control: Control::Cpu(level), power };
+    use djc_core::Power::*;
+    Setup { mode, players: [player("KIT", 0.75, Some(Multiplier)), player("DEADMAU5", 0.6, Some(Hyperdeck))] }
+}
+
+/// Somebody who plays a chart on a device of their own, for films.
+struct Performer {
+    source: Source,
+    inputs: Vec<djc_core::Input>,
+    next: usize,
+    fader: f32,
+    at: f64,
+}
+
+impl Performer {
+    /// Leaves out what is within `slips`, in seconds of the song.
+    fn new(source: Source, chart: &djc_core::Compiled, slips: &[(f64, f64)]) -> Self {
+        let mut inputs = djc_core::perfect_run(chart);
+        inputs.retain(|i| {
+            let down = matches!(i.action, djc_core::Action::Down(_));
+            !(down && slips.iter().any(|s| (s.0..s.1).contains(&i.time)))
+        });
+        Self { source, inputs, next: 0, fader: 0.0, at: f64::MIN }
+    }
+
+    /// Everything that is due at a time of the song. `now` is the time of the computer.
+    fn play(&mut self, now: f64, at: f64) -> Vec<Event> {
+        use djc_core::Action;
+        if at < self.at - 0.1 {
+            // Rewound.
+            self.next = self.inputs.partition_point(|i| i.time < at);
+        }
+        self.at = at;
+        let mut events = vec![];
+        while let Some(i) = self.inputs.get(self.next).filter(|i| i.time <= at) {
+            self.next += 1;
+            let kind = match i.action {
+                Action::Down(lane) | Action::Up(lane) => Kind::Button {
+                    button: [Button::Green, Button::Red, Button::Blue][lane.index()],
+                    down: matches!(i.action, Action::Down(_)),
+                },
+                Action::Motion(m) => Kind::Platter { raw: m.signum() * m.abs().max(2), dt: 0.01 },
+                Action::Fader(zone) => {
+                    let position = zone as i32 as f32 - 1.0;
+                    let delta = position - std::mem::replace(&mut self.fader, position);
+                    Kind::Fader { position, delta, zone }
+                }
+                Action::Dial(x) => Kind::Effects(x),
+                Action::Euphoria | Action::Rewind => continue,
+            };
+            events.push(Event { source: self.source, time: now + i.time - at, kind });
+        }
+        events
+    }
+}
+
+/// One press of a button.
+fn tap(source: Source, button: Button) -> Vec<Event> {
+    let time = djc_platform::host_time();
+    [true, false].map(|down| Event { time, source, kind: Kind::Button { button, down } }).to_vec()
+}
+
+/// `<mode>-<song id>-<difficulty>`
+fn battle_of_bots(cx: &mut Cx, spec: &str) -> anyhow::Result<Duel> {
+    use djc_core::battle::Mode::*;
+    let modes = [
+        ("check", Checkpoint),
+        ("dj", DjBattle),
+        ("stars", Stars),
+        ("power", PowerDecks),
+        ("streak", Streak),
+        ("bank", Accumulator),
+    ];
+    let (name, spec) = spec.split_once('-').context("missing mode")?;
+    let mode = modes.iter().find(|m| m.0 == name).context("unknown mode")?.1;
+    let spec = format!("{spec}-0");
+    let (id, difficulty, _) = mix_spec(&spec)?;
+    let song = cx.library.songs.iter().find(|s| s.id == id).context("unknown mix")?.clone();
+    Duel::new(cx, &song, bots(mode, difficulty))
+}
+
+/// `duel-<mode>-<song id>-<difficulty>-<seconds>`, where the seconds can also be `end` or `results`.
+fn duel(cx: &mut Cx, spec: &str) -> anyhow::Result<Box<dyn Screen>> {
+    let (rest, at) = spec.trim_end_matches("-wide").rsplit_once('-').context("missing time")?;
+    let mut duel = battle_of_bots(cx, rest)?;
+    match at {
+        "end" => duel.show_end(cx, 1.6),
+        "results" => {
+            duel.show_end(cx, 1.0);
+            return Ok(Box::new(duel.results()));
+        }
+        t => duel.skip_to(cx, t.parse()?),
+    }
+    Ok(Box::new(StillDuel(duel)))
 }
 
 /// A performance that advances exactly one frame of the film at a time.
@@ -1069,6 +1236,179 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
         }));
         film(out, "film-assist", &mut renderer, &mut app, &mut canvas, 28.0, |_, _| vec![])?;
         app.cx.offline = true;
+    }
+    // A battle between two bots from its start on, with its real sound, such as `film-duel-dj-djh2-2211-expert-45`.
+    for name in names.iter().filter(|n| n.starts_with("film-duel-")) {
+        let (spec, seconds) = name[10..].rsplit_once('-').context("missing duration")?;
+        let screen = battle_of_bots(&mut app.cx, spec)?;
+        app.show(Box::new(screen));
+        film(out, name, &mut renderer, &mut app, &mut canvas, seconds.parse()?, |_, _| vec![])?;
+    }
+    // Through the menus into a battle of a campaign, and two players with a rewind. Both need the second disc.
+    for name in names.iter().filter(|n| ["film-campaign", "film-two-players"].contains(&n.as_str())) {
+        use Button::*;
+        let two = name == "film-two-players";
+        let (a, b) = (Source::Pad(0), Source::Pad(1));
+        let id = if two { "djh2-2167" } else { "djh2-2193" };
+        let song = app.cx.library.songs.iter().find(|s| s.id == id).context("the disc is missing")?.clone();
+        let difficulty = if two { Difficulty::Medium } else { Difficulty::Hard };
+        app.cx.settings.difficulty = difficulty;
+        app.cx.settings.player = if two { "PLAYER 1" } else { "KIT" }.into();
+        let chart = song.chart(difficulty)?;
+        let (charts, _) = djc_core::battle::prepare([&chart, &chart], &song.file.tempo).map_err(anyhow::Error::msg)?;
+        let mut keys: Vec<(f32, Source, Button)> = vec![];
+        let mut performers = vec![];
+        if two {
+            keys.extend([(1.0, a, Down), (1.4, a, Down), (2.4, a, Green), (4.6, b, Green), (5.8, b, Right)]);
+            keys.extend([(6.8, a, Down), (7.2, a, Down), (8.6, a, Green)]);
+            performers.push(Performer::new(a, &charts[0], &[]));
+            performers.push(Performer::new(b, &charts[1], &[(8.0, 9.5), (14.0, 15.0), (20.0, 21.0), (26.0, 27.0)]));
+        } else {
+            let campaign = app.cx.library.campaigns.iter().find(|c| c.game == 2).context("the disc is missing")?;
+            let file = out.join("campaign-progress.json");
+            let mut progress = djc_song::Progress::open(&file);
+            for (i, (_, set, _)) in campaign.sets().enumerate().take(7) {
+                for (k, mix) in set.mixes.iter().enumerate().take(if i == 6 { 2 } else { 9 }) {
+                    progress.add(campaign, &set.id, mix, Difficulty::Hard, 3 + ((i + k) % 3) as u32)?;
+                }
+            }
+            _ = std::fs::remove_file(&file);
+            app.cx.progress = progress;
+            keys.extend([(1.2, a, Down), (2.4, a, Green), (4.4, a, Right), (5.6, a, Green)]);
+            // The difficulty, the venue, and a set.
+            keys.extend([(7.4, a, Up), (8.2, a, Down), (9.4, a, Green), (11.4, a, Down), (12.4, a, Up)]);
+            keys.extend([(13.6, a, Green), (16.0, a, Down), (17.4, a, Green)]);
+            performers.push(Performer::new(a, &charts[0], &[(15.0, 15.6), (31.0, 32.2)]));
+        }
+        let index = app.cx.library.songs.iter().position(|s| s.id == id).unwrap_or(0);
+        app.cx.controller = Some(0);
+        app.show(Box::new(MainMenu::new()));
+        let mut left = keys.into_iter().peekable();
+        let (mut placed, mut rewound) = (!two, false);
+        film(out, name, &mut renderer, &mut app, &mut canvas, if two { 84.0 } else { 56.0 }, |app, t| {
+            let now = djc_platform::host_time();
+            let mut events = vec![];
+            while let Some((_, source, button)) = left.next_if(|k| k.0 <= t) {
+                events.extend(tap(source, button));
+            }
+            if !placed && t > 9.8 {
+                // The list is long, so the film starts close to the mix.
+                placed = true;
+                let setup = Setup {
+                    mode: djc_core::battle::Mode::Stars,
+                    players: [("PLAYER 1", a), ("PLAYER 2", b)].map(|(name, source)| Player {
+                        name: name.into(),
+                        difficulty,
+                        control: Control::Device(source),
+                        power: None,
+                    }),
+                };
+                let mut songs = SongSelect::for_battle(&mut app.cx, setup);
+                songs.start_at(index - 2);
+                app.show(Box::new(songs));
+            }
+            for (at, button) in [(10.8, Down), (11.4, Down), (12.8, Green)] {
+                if two && t >= at && t < at + 1.0 / 60.0 {
+                    events.extend(tap(a, button));
+                }
+            }
+            if app.cx.audio.current().is_some() && t > if two { 14.0 } else { 18.8 } {
+                let at = app.cx.audio.clock().at(now);
+                for p in &mut performers {
+                    events.extend(p.play(now, at));
+                }
+                if two && at > 46.0 && !rewound {
+                    rewound = true;
+                    events.extend(tap(a, Rewind));
+                }
+            }
+            events
+        })?;
+    }
+    // A DJ battle that gives a power deck, the screen for them, and a battle with power decks. It needs the second disc.
+    if names.iter().any(|n| n == "film-decks") {
+        use Button::*;
+        let a = Source::Pad(0);
+        app.cx.settings.difficulty = Difficulty::Medium;
+        app.cx.settings.player = "KIT".into();
+        app.cx.controller = Some(0);
+        let campaign = app.cx.library.campaigns.iter().find(|c| c.game == 2).context("the disc is missing")?.clone();
+        let file = out.join("campaign-progress.json");
+        app.cx.progress = djc_song::Progress::open(&file);
+        for (_, set, _) in campaign.sets().take(3) {
+            for mix in &set.mixes {
+                app.cx.progress.add(&campaign, &set.id, mix, Difficulty::Medium, 4)?;
+            }
+        }
+        // With turns or without, as the mode has it.
+        let performer = |app: &App, id: &str, turns: bool| -> anyhow::Result<(usize, Performer)> {
+            let songs = &app.cx.library.songs;
+            let at = songs.iter().position(|s| s.id == id).context("the disc is missing")?;
+            let mut chart = songs[at].chart(Difficulty::Medium)?;
+            if !turns {
+                chart.turns.clear();
+            }
+            let tempo = &songs[at].file.tempo;
+            let (charts, _) = djc_core::battle::prepare([&chart, &chart], tempo).map_err(anyhow::Error::msg)?;
+            Ok((at, Performer::new(a, &charts[0], &[])))
+        };
+        let (_, mut first) = performer(&app, "djh2-2211", true)?;
+        let (at, mut second) = performer(&app, "djh2-2234", false)?;
+        let screen = CampaignScreen::new(campaign.clone(), 0, &mut app.cx);
+        app.show(Box::new(screen));
+        const WON: f32 = 30.0;
+        const BATTLE: f32 = WON + 14.0;
+        let mut keys = vec![(2.6, Green)];
+        let unlocks = [(5.0, Blue), (7.2, Green), (9.2, Down), (11.4, Red)];
+        keys.extend(unlocks.map(|(t, b)| (WON + t, b)));
+        let power =
+            [(0.8, Down), (1.2, Down), (1.6, Down), (3.6, Euphoria), (4.6, Euphoria), (6.4, Green), (8.4, Green)];
+        keys.extend(power.map(|(t, b)| (BATTLE + t, b)));
+        let mut left = keys.into_iter().peekable();
+        let mut cuts = 0;
+        film(out, "film-decks", &mut renderer, &mut app, &mut canvas, BATTLE + 26.0, |app, t| {
+            if cuts == 0 && t >= WON {
+                cuts = 1;
+                app.cx.audio.stop(0.3);
+                let screen = CampaignScreen::new(campaign.clone(), 0, &mut app.cx).won(&mut app.cx, 3);
+                app.show(Box::new(screen));
+            }
+            if cuts == 1 && t >= BATTLE {
+                cuts = 2;
+                // All power decks are there by now.
+                for (_, set, _) in campaign.sets().filter(|s| s.1.kind == djc_song::SetKind::DjBattle) {
+                    _ = app.cx.progress.add(&campaign, &set.id, &set.mixes[0], Difficulty::Medium, 5);
+                }
+                let screen = Versus::new(&mut app.cx);
+                app.show(Box::new(screen));
+            }
+            if cuts == 2 && t >= BATTLE + 6.9 {
+                cuts = 3;
+                // The list is long, so the film starts at the mix.
+                let player =
+                    |name: String, control, power| Player { name, difficulty: Difficulty::Medium, control, power };
+                let players = [
+                    player("KIT".into(), Control::Any, app.cx.settings.deck),
+                    player("COMPUTER".into(), Control::Cpu(0.5), Some(djc_core::Power::Hyperdeck)),
+                ];
+                let setup = Setup { mode: djc_core::battle::Mode::PowerDecks, players };
+                let mut songs = SongSelect::for_battle(&mut app.cx, setup);
+                songs.start_at(at);
+                app.show(Box::new(songs));
+            }
+            let now = djc_platform::host_time();
+            let mut events = vec![];
+            while let Some((_, button)) = left.next_if(|k| k.0 <= t) {
+                events.extend(tap(a, button));
+            }
+            let playing = app.cx.audio.current().is_some();
+            let who = if t < WON { &mut first } else { &mut second };
+            if playing && (t < WON && t > 5.0 || t > BATTLE + 10.0) {
+                events.extend(who.play(now, app.cx.audio.clock().at(now)));
+            }
+            events
+        })?;
+        _ = std::fs::remove_file(&file);
     }
     // From the title through the menus into a song.
     if names.iter().any(|n| n == "film-menus") {

@@ -35,7 +35,19 @@ The loader reads the on-disc track list, credits and difficulty charts. It index
 
 On the first preview or play, the game downloads [vgmstream for Windows x64](https://github.com/vgmstream/vgmstream/releases/tag/r2168) from GitHub and checks its SHA-256 before installing it under %LOCALAPPDATA%\DJ Clone\decoders. Later plays work offline. Only the selected audio bank is staged temporarily, and decoded samples go straight to the mixer.
 
-Easy through Expert use the DJ part. Easier charts have the crossfades of Expert and mark the ones the game makes for the player: every one on Easy, quick ones and nearly all spikes on Medium. The loader keeps those out of the chart, and they are only heard. Guitar parts play as backing, and battle charts use solo rules. Tutorials, calibration, vocals, multiplayer switching and automatic megamix transitions are omitted. Difficulty ratings are estimates. Times in the list come from the disc metadata and can differ from the audio duration. Missing freestyle samples leave the original lane audio in place. The reader expects contiguous files and readable disc data.
+Easy through Expert use the DJ part. Easier charts have the crossfades of Expert and mark the ones the game makes for the player: every one on Easy, quick ones and nearly all spikes on Medium. The loader keeps those out of the chart, and they are only heard. Guitar parts play as backing, and Play gives battle mixes solo rules. Tutorials, calibration, vocals and automatic megamix transitions are omitted. Difficulty ratings are estimates. Times in the list come from the disc metadata and can differ from the audio duration. Missing freestyle samples leave the original lane audio in place. The reader expects contiguous files and readable disc data.
+
+### Campaigns
+
+Each disc adds its own campaign, with the clubs, sets, opponents and star gates on it: `setlisting.xml` in `DJHERO.FAR` for DJ Hero, `EMPIREMODE.XML` for DJ Hero 2. The menu row is only there while a disc is. Sets with a mix that is missing and venues are left out. Stars are kept in `userdata/campaign.json` for each difficulty, apart from the scoreboard. Each difficulty has its own way through a campaign: only stars earned on it or on a harder one open sets there. A battle has to be won to count.
+
+### Power decks
+
+`Campaign::decks` are the power decks of DJ Hero 2, each with the set that gives it (`EMPIREMODE.XML`, and the `DECKS` folder of the archive). What is unlocked follows from the progress and is not saved. DJs, outfits, headphones and ordinary decks are left out until the game can show them. They are in `DJLIST.XML` files.
+
+### Battles
+
+DJ battle mixes come with `CHUNKREMIX.XML`, which says who has which lane when, and where the checkpoints end (`Chart::turns`). Other mixes get a checkpoint every eight bars. The disc also has recordings of people playing every campaign battle, at three strengths for each difficulty. Those are what an opponent plays in the campaign; elsewhere the computer makes its own mistakes.
 
 ## song.json
 

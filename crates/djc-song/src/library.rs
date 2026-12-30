@@ -8,6 +8,8 @@ pub struct Library {
     pub songs: Vec<Song>,
     /// Songs that failed to load.
     pub errors: Vec<SongError>,
+    /// Those of the discs that were found.
+    pub campaigns: Vec<crate::Campaign>,
 }
 
 /// Levels of subfolders to search.

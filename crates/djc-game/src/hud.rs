@@ -36,14 +36,14 @@ pub struct Hud {
 }
 
 /// Draws in a flat box whose corners are given in perspective.
-fn panel(c: &mut Canvas, size: Vec2, corners: [Vec2; 4], draw: impl FnOnce(&mut Canvas)) {
+pub fn panel(c: &mut Canvas, size: Vec2, corners: [Vec2; 4], draw: impl FnOnce(&mut Canvas)) {
     c.scope(|c| {
         c.transform(homography(Rect::new(0.0, 0.0, size.x, size.y), corners));
         draw(c);
     });
 }
 
-fn carbon(top: u32, bottom: u32) -> Paint {
+pub fn carbon(top: u32, bottom: u32) -> Paint {
     Paint::vertical(rgb(top), rgb(bottom)).pattern(Pattern::Carbon(8.0, 0.055))
 }
 

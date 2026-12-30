@@ -87,6 +87,7 @@ fn scores_rank_persist_and_survive_damage() {
         full_combo: false,
         when: 0,
         replay: None,
+        power: None,
     };
     let mut book = ScoreBook::open(&path);
     assert!(book.add("s", Difficulty::Hard, 7, entry(100), None).unwrap().is_record(100));

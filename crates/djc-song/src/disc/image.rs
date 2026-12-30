@@ -89,7 +89,8 @@ impl Image {
                     let relevant = [
                         "PS3_GAME/USRDIR/COMMON/AUDIO/AUDIOTRACKS/",
                         "PS3_GAME/USRDIR/PS3/AUDIO/AUDIOTRACKS/",
-                        "PS3_GAME/USRDIR/PS3/TEXT/TRAC/",
+                        "PS3_GAME/USRDIR/PS3/TEXT/",
+                        "PS3_GAME/USRDIR/PS3/FAR/",
                     ];
                     if sub.matches('/').count() <= 10
                         && relevant.iter().any(|base| base.starts_with(&sub) || sub.starts_with(base))
@@ -144,9 +145,34 @@ impl Image {
         }
     }
 
-    pub fn text(&mut self, path: &str) -> Result<String> {
+    pub fn bytes(&mut self, path: &str) -> Result<Vec<u8>> {
         let range = self.get(path).with_context(|| format!("missing {path}"))?;
-        Ok(String::from_utf8_lossy(&range.read(&mut self.file)?).into_owned())
+        range.read(&mut self.file)
+    }
+
+    pub fn text(&mut self, path: &str) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.bytes(path)?).into_owned())
+    }
+
+    /// Names of the files in a folder of the second game, in capitals. Other files are found by a hash of their path.
+    pub fn list(&mut self, folder: &str) -> Vec<String> {
+        self.entries(folder, b'F')
+    }
+
+    /// Names of the folders in it.
+    pub fn folders(&mut self, folder: &str) -> Vec<String> {
+        self.entries(folder, b'D')
+    }
+
+    fn entries(&mut self, folder: &str, kind: u8) -> Vec<String> {
+        const LONGEST: u64 = 32 << 10;
+        let Some(range) = self.get(folder).filter(|_| self.sequel()) else { return vec![] };
+        // The size in the index is not that of the list, which ends with an empty name.
+        let left = self.file.metadata().map_or(0, |m| m.len().saturating_sub(range.offset));
+        let range = Range { size: left.min(LONGEST), ..range };
+        let bytes = range.read(&mut self.file).unwrap_or_default();
+        let names = bytes.split(|&b| b == 0).take_while(|n| !n.is_empty());
+        names.filter_map(|n| n.strip_prefix(&[kind])).map(|n| String::from_utf8_lossy(n).to_ascii_uppercase()).collect()
     }
 }
 

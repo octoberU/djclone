@@ -18,7 +18,7 @@ fn markup(events: &[(f32, u32, f32, u32)]) -> Vec<u8> {
 #[test]
 fn freestyle_stem_markers_are_visual_only() {
     let bytes = markup(&[(0.0, 17, 1.0, 0), (0.0, 31, 0.25, 0), (0.125, 32, 0.5, 0), (0.5, 31, 0.25, 0)]);
-    let (mut c, _) = chart::decode(&bytes, true, &HashMap::new()).unwrap();
+    let mut c = chart::decode(&bytes, true, &HashMap::new()).unwrap().chart;
     let compiled = c.compile(&djc_core::TempoMap::constant(120.0, 0.0)).unwrap();
     assert_eq!(compiled.mix_markers, [(Lane::Green, 0.0, 0.5), (Lane::Blue, 0.25, 1.25), (Lane::Green, 1.0, 1.5)]);
     assert!(compiled.notes.is_empty() && compiled.fader.is_empty());
@@ -43,7 +43,7 @@ fn interprets_bars_directions_effects_and_spikes() {
         (3.0, 15, 1.0, 0),
         (3.0, 1, 0.25, 0),
     ]);
-    let (c, _) = chart::decode(&bytes, true, &HashMap::new()).unwrap();
+    let c = chart::decode(&bytes, true, &HashMap::new()).unwrap().chart;
     c.validate().unwrap();
     assert_eq!(c.notes[0].lane, Lane::Red);
     assert_eq!(c.notes[1].tick, PPQ);
@@ -62,7 +62,7 @@ fn interprets_bars_directions_effects_and_spikes() {
 fn crossfades_marked_as_automatic_are_not_for_the_player() {
     use FaderPos::*;
     let auto = |c: &Chart| c.auto_fader.iter().map(|a| (a.span.tick, a.span.len, a.pos)).collect::<Vec<_>>();
-    let decode = |events: &[_], sequel| chart::decode(&markup(events), sequel, &HashMap::new()).unwrap().0;
+    let decode = |events: &[_], sequel| chart::decode(&markup(events), sequel, &HashMap::new()).unwrap().chart;
     // As on Medium: the player goes left, the game to the right and back, with a spike.
     let mut events = vec![
         (0.0, 10, 1.0, 0),

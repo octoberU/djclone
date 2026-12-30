@@ -1,6 +1,13 @@
 //! Read-only PS3 mixes. Read the catalogue during discovery, charts on selection and audio on playback.
+mod battle;
+mod campaign;
 mod chart;
+mod decks;
 mod image;
+
+pub use battle::Recording;
+pub use campaign::{Campaign, Club, Set, SetKind};
+pub use decks::PowerDeck;
 
 use crate::{ChartRef, Library, SONG_VERSION, Song, SongError, SongFile, Source, Stems, Track};
 use anyhow::{Context, Result, ensure};
@@ -8,7 +15,10 @@ use djc_core::{Chart, Difficulty, Lane, NoteKind, TempoMap, Tick};
 use image::Image;
 use roxmltree::Node;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Says who plays what in a battle mix.
+const CHUNKS: &str = "CHUNKREMIX.XML";
 
 #[derive(Debug)]
 pub(crate) struct Mix {
@@ -28,7 +38,12 @@ pub struct SampleCue {
 
 impl Mix {
     pub fn chart(&self, name: &str) -> Result<(Chart, HashMap<(Tick, usize), u32>)> {
-        chart::decode(&self.files.get(name).context("missing disc chart")?.read()?, self.sequel, &self.samples)
+        let bytes = self.files.get(name).context("missing disc chart")?.read()?;
+        let mut d = chart::decode(&bytes, self.sequel, &self.samples)?;
+        if let Some(chunks) = self.files.get(CHUNKS).filter(|_| !d.switches.is_empty()) {
+            d.chart.turns = battle::turns(&String::from_utf8_lossy(&chunks.read()?), &d.switches)?;
+        }
+        Ok((d.chart, d.cues))
     }
 }
 
@@ -67,16 +82,21 @@ impl Library {
     /// Editor projects and ordinary songs still use scan() without looking outside their folder.
     pub fn for_game(songs: &Path) -> Self {
         let mut library = if matches!(songs.try_exists(), Ok(false)) { Self::default() } else { Self::scan(songs) };
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-            && let Err(e) = library.discs(dir)
+        // Builds from source have their discs elsewhere.
+        let dir = std::env::var_os("DJC_DISCS").map(PathBuf::from).or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            exe.parent().map(Path::to_path_buf)
+        });
+        if let Some(dir) = dir
+            && let Err(e) = library.discs(&dir)
         {
             log::warn!("looking for discs: {e}");
         }
         library
     }
 
-    fn discs(&mut self, dir: &Path) -> std::io::Result<()> {
+    /// Adds the mixes and campaigns of all disc images in a folder.
+    pub fn discs(&mut self, dir: &Path) -> std::io::Result<()> {
         let mut paths: Vec<_> = std::fs::read_dir(dir)?
             .flatten()
             .map(|e| e.path())
@@ -86,6 +106,7 @@ impl Library {
             return Ok(());
         }
         paths.sort();
+        let mut found: Vec<Campaign> = vec![];
         let mut known: HashSet<_> = self.songs.iter().map(|s| s.id.to_lowercase()).collect();
         for path in paths {
             let before = self.songs.len();
@@ -98,16 +119,25 @@ impl Library {
                 }
             });
             match result {
-                Ok(()) => log::info!("{}: {} new mixes", path.display(), self.songs.len() - before),
+                Ok(mut image) => {
+                    log::info!("{}: {} new mixes", path.display(), self.songs.len() - before);
+                    match campaign::read(&mut image, &self.songs) {
+                        Ok(c) if found.iter().all(|f| f.game != c.game) => found.push(c),
+                        Ok(_) => {}
+                        Err(e) => log::warn!("no campaign on {}: {e:#}", path.display()),
+                    }
+                }
                 Err(e) => log::warn!("ignoring {}: {e:#}", path.display()),
             }
         }
+        found.sort_by_key(|c| c.game);
+        self.campaigns = found;
         self.songs.sort_by_key(|s| (s.disc_game(), s.file.title().to_lowercase(), s.id.clone()));
         Ok(())
     }
 }
 
-fn catalogue(path: &Path, mut add: impl FnMut(Result<Song>)) -> Result<()> {
+fn catalogue(path: &Path, mut add: impl FnMut(Result<Song>)) -> Result<Image> {
     let mut image = Image::open(path)?;
     let xml = image.text("AUDIO/AUDIOTRACKS/TRACKLISTING.XML")?;
     let document = roxmltree::Document::parse(&xml)?;
@@ -130,9 +160,9 @@ fn catalogue(path: &Path, mut add: impl FnMut(Result<Song>)) -> Result<()> {
         {
             continue;
         }
-        add(song(&image, path, &folder, id, track, &strings).with_context(|| format!("DJH{id}")));
+        add(song(&mut image, path, &folder, id, track, &strings).with_context(|| format!("DJH{id}")));
     }
-    Ok(())
+    Ok(image)
 }
 
 fn field<'a>(track: Node<'a, '_>, tag: &str) -> &'a str {
@@ -140,7 +170,7 @@ fn field<'a>(track: Node<'a, '_>, tag: &str) -> &'a str {
 }
 
 fn song(
-    image: &Image,
+    image: &mut Image,
     path: &Path,
     folder: &str,
     number: &str,
@@ -184,6 +214,7 @@ fn song(
             samples.insert(index, lane);
         }
     }
+    let recordings: Vec<_> = image.list(folder).into_iter().filter(|n| n.ends_with(".AIS")).collect();
     let mut files = HashMap::new();
     let mut include = |name: String, is_chart: bool| {
         let range = image.get(&format!("{folder}/{name}"))?;
@@ -209,6 +240,11 @@ fn song(
     let audio = Stems { green: Some(bank.clone()), red: Some(bank.clone()), blue: Some(bank), backing };
     if sequel {
         include("FSS.FSB".into(), false);
+        // One mix has a leftover list, although it was not made for two.
+        if track.descendants().any(|n| n.has_tag_name("LeaderboardID") && n.attribute("custombattle").is_some()) {
+            include(CHUNKS.into(), true);
+        }
+        recordings.into_iter().for_each(|name| _ = include(name, true));
     }
     let mut charts = BTreeMap::new();
     let complexity = if sequel {

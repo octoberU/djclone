@@ -28,6 +28,8 @@ pub struct Rules {
     pub side_points_per_beat: u32,
     /// While the dial turns in an effect zone, on top of doubling everything.
     pub dial_points_per_beat: u32,
+    /// Applied to everything that is earned.
+    pub percent: u32,
     /// Streak from the very first note, and the bonus for it. Not multiplied.
     pub hot_start: (u32, u32),
     pub streak_per_level: u32,
@@ -67,6 +69,7 @@ impl Default for Rules {
             free_fade_points: 150,
             side_points_per_beat: 40,
             dial_points_per_beat: 70,
+            percent: 100,
             hot_start: (15, 2000),
             streak_per_level: 8,
             max_multiplier: 4,

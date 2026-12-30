@@ -480,7 +480,10 @@ pub fn stripe(c: &mut Canvas, lane: Lane, angles: (f32, f32), skin: Skin, select
 }
 
 /// The slot a crossfader knob slides in, or the round seat of the red knob.
-pub fn pocket(c: &mut Canvas, lane: Lane) {
+///
+/// With a `team` color, `lit` tells how strongly its edges glow in it.
+pub fn pocket(c: &mut Canvas, lane: Lane, team: Color, lit: f32) {
+    let edge = |v: u32| rgb(v).mix(team.mix(Color::WHITE, 0.25), lit);
     let r = track::radius(lane, FaderPos::Center);
     // Negative throw is to the right.
     let reach = -track::throw(lane);
@@ -489,16 +492,18 @@ pub fn pocket(c: &mut Canvas, lane: Lane) {
         c.rect(
             capsule(57.0),
             57.0,
-            Paint::vertical(rgba(0x0c0c0c, 0.92), rgba(0x2e2e2e, 0.92)).stroke(3.6, rgb(0xe4e4e4)),
+            Paint::vertical(rgba(0x0c0c0c, 0.92), rgba(0x2e2e2e, 0.92))
+                .stroke(3.6 + 1.6 * lit, edge(0xe4e4e4))
+                .glow(15.0 * lit, team.fade(0.85 * lit)),
         );
         if reach == 0.0 {
             return;
         }
         c.scope(|c| {
             c.translate(0.0, 5.0);
-            c.rect(capsule(49.0), 49.0, Paint::vertical(rgb(0x101010), rgb(0x303030)).stroke(2.4, rgb(0xb2b2b2)));
+            c.rect(capsule(49.0), 49.0, Paint::vertical(rgb(0x101010), rgb(0x303030)).stroke(2.4, edge(0xb2b2b2)));
             c.translate(0.0, 4.0);
-            c.rect(capsule(22.0), 22.0, Paint::vertical(rgb(0x050505), rgb(0x161616)).stroke(2.6, rgb(0xa0a0a0)));
+            c.rect(capsule(22.0), 22.0, Paint::vertical(rgb(0x050505), rgb(0x161616)).stroke(2.6, edge(0xa0a0a0)));
         });
     });
 }
@@ -519,6 +524,26 @@ pub fn knob(c: &mut Canvas, lane: Lane, offset: f32, press: f32, wrong: bool) {
         c.shape(ShapeKind::Metal, ring(51.0), 51.0, [0.72, 0.0, 0.0, 0.0], rgb(0xffffff));
         c.shape(ShapeKind::Metal, ring(38.0), 38.0, [0.0; 4], rgb(if wrong { 0xb01008 } else { 0x4a4a4a }));
         c.circle(Vec2::ZERO, 38.0, Paint::none().stroke(2.0, rgba(0, 0.7)));
+    });
+}
+
+/// The cross on a knob that cannot be used.
+pub fn cap(c: &mut Canvas, lane: Lane, offset: f32, shut: f32) {
+    let r = track::radius(lane, FaderPos::Center) + offset / UNIT;
+    on_record(c, r, camera::PLAY_ANGLE, mm(11.0), |c| {
+        c.fade(shut).scale_at(Vec2::ZERO, 1.5 - 0.5 * shut, 1.5 - 0.5 * shut);
+        c.circle(Vec2::ZERO, 40.0, Paint::from(rgb(0x121214)).stroke(2.0, rgb(0x050505)));
+        for turn in [0.25, -0.25] {
+            c.scope(|c| {
+                c.rotate_at(Vec2::ZERO, turn * std::f32::consts::PI);
+                c.rect(
+                    Rect::centered(Vec2::ZERO, 84.0, 15.0),
+                    4.0,
+                    Paint::vertical(rgb(0xd8d8dc), rgb(0x808088)).stroke(2.0, rgb(0x2a2a2e)),
+                );
+            });
+        }
+        c.circle(Vec2::ZERO, 15.0, Paint::vertical(rgb(0x5a5a60), rgb(0x26262a)).stroke(3.0, rgb(0xb8b8be)));
     });
 }
 

@@ -7,6 +7,14 @@ use djc_core::{
 };
 use std::collections::HashMap;
 
+pub(super) struct Decoded {
+    pub chart: Chart,
+    /// Samples in freestyle sections, by tick and lane.
+    pub cues: HashMap<(Tick, usize), u32>,
+    /// Where the players of a battle mix change.
+    pub switches: Vec<Tick>,
+}
+
 /// A crossfade or spike. Each lasts until the next one.
 struct Move {
     span: Span,
@@ -20,17 +28,14 @@ fn ticks(data: &[u8]) -> Result<Tick> {
     Ok(t.round() as Tick)
 }
 
-pub(super) fn decode(
-    bytes: &[u8],
-    sequel: bool,
-    samples: &HashMap<u32, Lane>,
-) -> Result<(Chart, HashMap<(Tick, usize), u32>)> {
+pub(super) fn decode(bytes: &[u8], sequel: bool, samples: &HashMap<u32, Lane>) -> Result<Decoded> {
     ensure!(bytes.len() >= 16 && matches!(be(bytes), 1 | 2), "unrecognized disc chart");
     let count = be(&bytes[8..]) as usize;
     ensure!(count <= (bytes.len() - 16) / 16, "incomplete disc chart");
     let mut chart = Chart::default();
     let mut effects = HashMap::new();
     let mut cues = HashMap::new();
+    let mut switches = vec![];
     let (mut moves, mut automatic) = (vec![], vec![]);
     let lanes = [Lane::Green, Lane::Blue, Lane::Red];
     for event in bytes[16..].as_chunks::<16>().0.iter().take(count) {
@@ -103,7 +108,9 @@ pub(super) fn decode(
                 };
                 effects.insert(tick, effect);
             }
-            _ => {} // Visual, vocal, section, beat grid and battle cues.
+            26 if sequel => switches.push(tick),
+            0x09ffffff => chart.sections.push(tick),
+            _ => {} // Visual and vocal cues and the beat grid.
         }
     }
     for zone in &mut chart.effects {
@@ -113,7 +120,8 @@ pub(super) fn decode(
     }
     share(&mut chart, moves, &automatic);
     normalize(&mut chart);
-    Ok((chart, cues))
+    switches.sort_unstable();
+    Ok(Decoded { chart, cues, switches })
 }
 
 /// Gives each move to the player or to the game.

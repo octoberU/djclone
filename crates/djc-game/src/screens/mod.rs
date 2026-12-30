@@ -1,6 +1,10 @@
 mod calibrate;
+mod campaign;
 mod credits;
 mod deck;
+mod decks;
+mod duel;
+mod duel_results;
 mod edit;
 pub mod editor;
 mod menu;
@@ -12,12 +16,18 @@ mod settings;
 mod songs;
 mod title;
 mod tools;
+mod tour;
 mod update;
+mod versus;
 mod work;
 
 pub use calibrate::Calibrate;
+pub use campaign::CampaignScreen;
 pub use credits::Credits;
 pub use deck::DeckTest;
+pub use decks::PowerDecks;
+pub use duel::{Control, Duel, Player, Setup, mode_name};
+pub use duel_results::DuelResults;
 pub use edit::EditList;
 pub use menu::MainMenu;
 pub use new_song::NewSong;
@@ -28,7 +38,9 @@ pub use settings::SettingsScreen;
 pub use songs::SongSelect;
 pub use title::Title;
 pub use tools::ToolsScreen;
+pub use tour::{Levels, Venues, campaigns};
 pub use update::{Stage as UpdateStage, UpdateScreen};
+pub use versus::{SKILLS, Versus};
 
 use crate::app::{Cx, Go, Nav};
 use djc_ui::anim::{Ease, Spring};
@@ -65,6 +77,11 @@ impl List {
         self.index = (self.index + step) % self.len;
         cx.play_sfx(|s| &s.tick);
         true
+    }
+    /// Selects a row without any movement.
+    pub fn jump(&mut self, row: usize) {
+        (self.index, self.was, self.now) = (row, row, row);
+        self.bar.snap(row as f32);
     }
     pub fn tick(&mut self, dt: f32) {
         self.bar.target = self.index as f32;

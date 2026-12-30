@@ -1,6 +1,6 @@
 use crate::replays;
-use crate::{SongError, read_json, write_json};
-use djc_core::{Chart, Difficulty, Replay, Stats};
+use crate::{SongError, read_or_set_aside, write_json};
+use djc_core::{Chart, Difficulty, Power, Replay, Stats};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,9 @@ pub struct ScoreEntry {
     /// Name of the file with the replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<String>,
+    /// The power deck it was played with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power: Option<Power>,
 }
 
 impl ScoreEntry {
@@ -34,6 +37,7 @@ impl ScoreEntry {
             full_combo: stats.full_combo(),
             when,
             replay: None,
+            power: None,
         }
     }
 }
@@ -91,17 +95,7 @@ impl ScoreBook {
     }
 
     fn read(&mut self) -> Result<(), SongError> {
-        match read_json(&self.path) {
-            Ok(boards) => self.boards = boards,
-            Err(e @ SongError::Json { .. }) => {
-                let names = (1..).map(|i| self.path.with_extension(format!("damaged-{i}.json")));
-                let aside = names.into_iter().find(|p| !p.exists()).expect("there are endless names");
-                log::error!("scoreboard is damaged ({e}); keeping it as {}", aside.display());
-                std::fs::rename(&self.path, &aside)
-                    .map_err(|source| SongError::Io { path: self.path.clone(), source })?;
-            }
-            Err(e) => return Err(e),
-        }
+        self.boards = read_or_set_aside(&self.path)?;
         self.unread = false;
         Ok(())
     }

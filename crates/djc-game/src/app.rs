@@ -12,7 +12,7 @@ use djc_gfx::{Shift, Style};
 use djc_input::{Button, Event, InputSystem, Kind, Snapshot};
 use djc_jobs::update::{Release, Updates};
 use djc_platform::host_time;
-use djc_song::{Library, ScoreBook, Song, Source};
+use djc_song::{Library, Progress, ScoreBook, Song, Source};
 use djc_ui::{Align, Canvas, Desk, Face, Fonts, Vec2, rgb, vec2};
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,8 @@ pub struct Cx {
     pub input: InputSystem,
     /// Last reported crossfader position. Only reported when it moves.
     pub fader: FaderPos,
+    /// The same for each device.
+    faders: [FaderPos; DEVICES],
     /// Last controller used to operate a menu. None shows PC prompts.
     pub controller: Option<u8>,
     /// Mouse, keys and typing, for screens that use them. Only valid while drawing.
@@ -34,6 +36,8 @@ pub struct Cx {
     pub window: isize,
     pub library: Library,
     pub scores: ScoreBook,
+    /// Stars of the campaigns.
+    pub progress: Progress,
     pub fonts: Fonts,
     pub sfx: Sfx,
     /// Menu music.
@@ -53,6 +57,28 @@ pub struct Cx {
     updates: Updates,
     /// Frames are being captured: nothing may depend on real time or devices.
     pub offline: bool,
+    /// Songs that were played to the end, for the campaign to pick up.
+    pub finished: Vec<Finished>,
+}
+
+/// A song that was played to the end.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finished {
+    pub song: String,
+    pub difficulty: djc_core::Difficulty,
+    pub stars: u32,
+    /// Only for battles.
+    pub won: Option<bool>,
+}
+
+/// Every slot of a controller, and the keyboard.
+const DEVICES: usize = djc_input::PS3_SLOT as usize + 2;
+
+fn device(source: djc_input::Source) -> usize {
+    match source {
+        djc_input::Source::Pad(slot) => usize::from(slot).min(DEVICES - 2),
+        djc_input::Source::Keyboard => DEVICES - 1,
+    }
 }
 
 /// Menu actions, from any device.
@@ -202,15 +228,22 @@ impl Cx {
             text += &s.file.title();
             text += &s.file.artist();
         }
+        for c in &library.campaigns {
+            let sets = c.sets().flat_map(|(club, set, _)| [Some(&club.name), Some(&set.name), set.opponent.as_ref()]);
+            sets.flatten().for_each(|name| text += &(name.to_uppercase() + name));
+        }
         fonts.prepare(&text);
         Ok(Self {
             input: InputSystem::new(settings.input.clone()),
             fader: FaderPos::Center,
+            faders: [FaderPos::Center; DEVICES],
+            finished: vec![],
             controller: None,
             desk: Desk::default(),
             window: 0,
             library,
             scores: ScoreBook::open(&root.join("userdata/scores.json")),
+            progress: Progress::open(&root.join("userdata/campaign.json")),
             fonts,
             root: root.into(),
             settings,
@@ -226,6 +259,10 @@ impl Cx {
             updates: Updates::default(),
             offline,
         })
+    }
+
+    pub fn fader_of(&self, source: djc_input::Source) -> FaderPos {
+        self.faders[device(source)]
     }
 
     pub fn play_sfx(&mut self, pick: impl Fn(&Sfx) -> &Arc<Clip>) {
@@ -458,6 +495,7 @@ impl App {
             }
             if let Kind::Fader { zone, .. } = e.kind {
                 self.cx.fader = zone;
+                self.cx.faders[device(e.source)] = zone;
             }
             if !open || !matches!(go, Go::Stay) {
                 continue;
@@ -725,6 +763,83 @@ mod tests {
         _ = std::fs::remove_dir_all(root);
     }
 
+    /// A second device joins on the battle screen, both play, and the results lead back.
+    #[test]
+    fn two_players() {
+        use crate::screens::{Control, Setup};
+        let root = std::env::temp_dir().join(format!("djclone-two-{}", std::process::id()));
+        crate::capture::sampler_song(&root.join("songs")).unwrap();
+        let mut app = App::new(Cx::new(&root, true).unwrap(), Box::new(crate::screens::MainMenu::new()));
+        let mut canvas = Canvas::new(vec2(1920.0, 1200.0));
+        let press = |source, button| {
+            [true, false].map(|down| Event { time: host_time(), source, kind: Kind::Button { button, down } }).to_vec()
+        };
+        let mut run = |app: &mut App, mut events: Vec<Event>, seconds: f32| {
+            for _ in 0..(seconds / 0.01) as u32 {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                app.cx.audio.update();
+                app.step(&events, 0.01);
+                app.draw(&mut canvas, (1920, 1200));
+                events.clear();
+            }
+        };
+        let (keys, deck) = (Source::Keyboard, Source::Pad(1));
+        run(&mut app, vec![], 0.5);
+        run(&mut app, press(keys, Button::Down), 0.1);
+        run(&mut app, press(keys, Button::Confirm), 1.2);
+        assert_eq!(app.stack.len(), 2, "without a disc there is no campaign, so Battle comes second");
+        // The other device joins with green, which does not start anything, and only changes its own difficulty.
+        run(&mut app, press(deck, Button::Green), 0.1);
+        assert_eq!(app.stack.len(), 2);
+        let before = app.cx.settings.difficulty;
+        run(&mut app, press(deck, Button::Right), 0.1);
+        assert_eq!(app.cx.settings.difficulty, before);
+        run(&mut app, press(deck, Button::Red), 0.1);
+        assert_eq!(app.stack.len(), 2, "red leaves the battle, not the screen");
+        run(&mut app, press(deck, Button::Green), 0.1);
+        run(&mut app, press(keys, Button::Confirm), 1.2);
+        assert_eq!(app.stack.len(), 3, "song select");
+        run(&mut app, press(deck, Button::Blue), 0.1);
+        assert_eq!(app.stack.len(), 3, "no demo of a battle");
+        run(&mut app, press(keys, Button::Confirm), 1.2);
+        assert_eq!(app.stack.len(), 4, "the battle opens");
+        let limit = host_time() + 10.0;
+        while !app.cx.audio.clock().running() && host_time() < limit {
+            run(&mut app, vec![], 0.1);
+        }
+        assert!(app.cx.audio.clock().running());
+        run(&mut app, press(deck, Button::Start), 0.3);
+        assert!(!app.stack.last().unwrap().raw(), "either of them can pause");
+        run(&mut app, press(keys, Button::Up), 0.1);
+        run(&mut app, press(keys, Button::Confirm), 1.2);
+        assert_eq!(app.stack.len(), 3, "quit returns to song select");
+
+        // To the end without waiting for the music.
+        let song = app.cx.library.songs[0].clone();
+        let player = |name: &str, control| crate::screens::Player {
+            name: name.into(),
+            difficulty: djc_core::Difficulty::Hard,
+            control,
+            power: None,
+        };
+        let players = [player("A", Control::Device(keys)), player("B", Control::Cpu(0.5))];
+        let setup = Setup { mode: djc_core::battle::Mode::Stars, players };
+        let mut duel = crate::screens::Duel::new(&mut app.cx, &song, setup).unwrap();
+        duel.show_end(&mut app.cx, 3.3);
+        app.apply(Go::Push(Box::new(duel)));
+        run(&mut app, vec![], 1.5);
+        let finished = std::mem::take(&mut app.cx.finished);
+        assert_eq!(
+            finished,
+            [Finished { song: song.id, difficulty: djc_core::Difficulty::Hard, stars: 0, won: Some(false) }]
+        );
+        assert_eq!(app.stack.len(), 4, "the results took its place");
+        run(&mut app, press(keys, Button::Confirm), 0.1);
+        run(&mut app, press(keys, Button::Confirm), 0.5);
+        assert_eq!(app.stack.len(), 3);
+        _ = std::fs::remove_dir_all(root);
+    }
+
     /// Mouse and typing only: a new song from a file, renamed, saved, undone, played and left.
     #[test]
     fn making_a_song_with_the_mouse() {
@@ -760,7 +875,7 @@ mod tests {
         };
 
         run(&mut app, 0.6);
-        click(&mut app, 400.0, 456.0);
+        click(&mut app, 400.0, 555.0);
         run(&mut app, 1.0);
         assert_eq!(app.stack.len(), 2, "Edit opens the list");
         click(&mut app, 400.0, 340.0);

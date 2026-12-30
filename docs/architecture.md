@@ -75,6 +75,20 @@ The input thread timestamps every change (1000 Hz polling for controllers and ke
 
 - **Free crossfader:** in `Chart::free_fader` the player mixes green and blue as they like. The crossfades and spikes inside are not judged (`CompiledFade::free`); the highway shows them as stripes and the bot follows them, as in footage of the original. Every cut puts `Rules::free_fade_points` in a pot, at most one per sixteenth, and the pot is paid at the end. How the original counts could not be measured, only that it pays at the end, and about as much. `Session::mix` is the crossfader that is heard, also in euphoria, which does not take it over here.
 
+### Battles
+
+`Battle` (`djc-core/src/battle.rs`) holds one `Session` for each player and everything between them. It is as deterministic as a `Session` and knows nothing about devices: `input(who, ..)`, `advance(time)`, and then its `Clash`es and the `Event`s of both.
+
+- **Checkpoints:** whoever hits a higher percentage wins one, and precision breaks a tie. In a checkpoint battle more than half of them is a knockout. A DJ battle goes on to the end.
+- **Turns:** in a DJ battle each player gets a chart of their own from `Chart::side`. `Compiled::rests` is where a lane belongs to the other player: nothing is judged there, and the crossfader may be anywhere if both of its lanes rest.
+- **Rewind:** there is only one, in star battles. A streak earns it, and a new one of full length takes it from the other player. Using it locks the other player out until the song is back where it was.
+- **Freestyles:** a section belongs to whoever is first (`Session::take`).
+- **Power decks:** `Rules::powered` (`djc-core/src/power.rs`) changes the rules of one player. Stars are still measured against the best score without a deck. Decks count in power deck battles and in the sets of DJ Hero 2's campaign. A score on the board and its replay remember theirs.
+- **Banks:** in streak battles and the accumulator, euphoria banks the streak instead. Each phrase adds a bank to the three at the start.
+- **Rival:** the computer plays through the same `input` as a person. It follows a recording from the disc, or misses in small groups until it comes to its percentage.
+
+`screens/duel.rs` plays them. Both hear one song, so a lane is quiet when one of the two active players has dropped it, and out when both have. The record follows the first who scratches, people before the computer, and the effect dial whoever turned it first. In the original only the picture could be measured, so the sound is our own choice.
+
 To add an effect, extend `djc_core::Effect` and `Rack::run` in `djc-audio/src/effect.rs`.
 
 ## Rendering

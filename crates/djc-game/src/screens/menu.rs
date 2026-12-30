@@ -1,4 +1,4 @@
-use super::{Credits, DeckTest, EditList, List, SettingsScreen, SongSelect, UpdateScreen};
+use super::{DeckTest, EditList, List, SettingsScreen, SongSelect, UpdateScreen, Versus, campaigns};
 use crate::app::{Cx, Go, Nav, Screen};
 use crate::look::{self, Hang};
 use crate::street::Spot;
@@ -7,15 +7,62 @@ use djc_jobs::update::Release;
 use djc_ui::anim::{Ease, Timeline};
 use djc_ui::{Align, Canvas, Color, Rect, vec2};
 
-const ITEMS: [&str; 6] = ["PLAY", "EDIT", "TEST TURNTABLE", "SETTINGS", "CREDITS", "QUIT"];
-/// Short versions for the posters.
-const POSTERS: [&str; 6] = ["PLAY", "EDIT", "TURNTABLE", "SETTINGS", "CREDITS", "QUIT"];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Item {
+    Play,
+    /// Only with a disc that has one.
+    Campaign,
+    Battle,
+    Edit,
+    Turntable,
+    Settings,
+    Credits,
+    /// Only if there is a new version.
+    Update,
+    Quit,
+}
+
+use Item::*;
+
+const ITEMS: [Item; 9] = [Play, Campaign, Battle, Edit, Turntable, Settings, Credits, Update, Quit];
+
+impl Item {
+    fn name(self) -> &'static str {
+        match self {
+            Play => "PLAY",
+            Campaign => "CAMPAIGN",
+            Battle => "BATTLE",
+            Edit => "EDIT",
+            Turntable => "TEST TURNTABLE",
+            Settings => "SETTINGS",
+            Credits => "CREDITS",
+            Update => "UPDATE",
+            Quit => "QUIT",
+        }
+    }
+    /// The short version for its poster, and the picture on it. There are six.
+    fn poster(self) -> (&'static str, usize) {
+        match self {
+            Play | Update => (self.name(), 0),
+            Campaign => (self.name(), 4),
+            Battle => (self.name(), 2),
+            Edit => (self.name(), 1),
+            Turntable => ("TURNTABLE", 2),
+            Settings => (self.name(), 3),
+            Credits => (self.name(), 4),
+            Quit => (self.name(), 5),
+        }
+    }
+}
+
 const TOP: f32 = 330.0;
+/// All rows together.
+const ROWS: f32 = 624.0;
+/// Height of a row, unless there are too many.
 const PITCH: f32 = 104.0;
-/// Row of a new version, if there is one, above QUIT.
-const UPDATE: usize = 5;
 
 pub struct MainMenu {
+    items: Vec<Item>,
     list: List,
     t: Timeline,
     clicked: bool,
@@ -25,25 +72,35 @@ pub struct MainMenu {
 
 impl MainMenu {
     pub fn new() -> Self {
-        Self { list: List::new(ITEMS.len()), t: Timeline::default(), clicked: false, offer: None }
+        let mut menu = Self { items: vec![], list: List::new(0), t: Timeline::default(), clicked: false, offer: None };
+        menu.fill(false);
+        menu
     }
 
-    /// Adds the row for a new version. What is selected stays selected.
+    /// Puts the rows together. What is selected stays selected.
+    fn fill(&mut self, campaign: bool) {
+        let shown = |i: &Item| match i {
+            Campaign => campaign,
+            Update => self.offer.is_some(),
+            _ => true,
+        };
+        let items: Vec<Item> = ITEMS.into_iter().filter(shown).collect();
+        if items == self.items {
+            return;
+        }
+        let now = self.items.get(self.list.index).and_then(|now| items.iter().position(|i| i == now));
+        let index = now.unwrap_or(self.list.index.min(items.len() - 1));
+        self.list.len = items.len();
+        if index != self.list.index {
+            self.list.jump(index);
+        }
+        self.items = items;
+    }
+
+    /// Adds the row for a new version.
     pub fn offer(&mut self, release: Release) {
         self.offer = Some(release);
-        self.list.len = ITEMS.len() + 1;
-        if self.list.index >= UPDATE {
-            self.list.index += 1;
-        }
-    }
-
-    /// The item of a row, which has nothing for the new version.
-    fn item(&self, row: usize) -> Option<usize> {
-        match &self.offer {
-            Some(_) if row == UPDATE => None,
-            Some(_) if row > UPDATE => Some(row - 1),
-            _ => Some(row),
-        }
+        self.fill(self.items.contains(&Campaign));
     }
 
     fn update_game(&self, cx: &mut Cx) -> Go {
@@ -58,14 +115,16 @@ impl Screen for MainMenu {
         match nav {
             Nav::Confirm | Nav::Start => {
                 cx.play_sfx(|s| &s.confirm);
-                let Some(item) = self.item(self.list.index) else { return self.update_game(cx) };
-                match item {
-                    0 => Go::Push(Box::new(SongSelect::new(cx))),
-                    1 => Go::Push(Box::new(EditList::new(cx))),
-                    2 => Go::Push(Box::new(DeckTest::new(cx.settings.input.flipped))),
-                    3 => Go::Push(Box::new(SettingsScreen::new())),
-                    4 => Go::Push(Box::new(Credits::new())),
-                    _ => Go::Quit,
+                match self.items[self.list.index] {
+                    Play => Go::Push(Box::new(SongSelect::new(cx))),
+                    Campaign => Go::Push(campaigns(cx)),
+                    Battle => Go::Push(Box::new(Versus::new(cx))),
+                    Edit => Go::Push(Box::new(EditList::new(cx))),
+                    Turntable => Go::Push(Box::new(DeckTest::new(cx.settings.input.flipped))),
+                    Settings => Go::Push(Box::new(SettingsScreen::new())),
+                    Credits => Go::Push(Box::new(super::Credits::new())),
+                    Update => self.update_game(cx),
+                    Quit => Go::Quit,
                 }
             }
             Nav::Back => super::pop(cx),
@@ -75,9 +134,8 @@ impl Screen for MainMenu {
 
     fn resume(&mut self, cx: &mut Cx) {
         // Turned off in the settings.
-        if !cx.settings.updates && self.offer.take().is_some() {
-            self.list.len = ITEMS.len();
-            self.list.index -= (self.list.index > UPDATE) as usize;
+        if !cx.settings.updates {
+            self.offer = None;
         }
         self.t.restart();
     }
@@ -89,6 +147,8 @@ impl Screen for MainMenu {
         {
             self.offer(release);
         }
+        // Discs are looked for whenever songs are.
+        self.fill(!cx.library.campaigns.is_empty());
         self.list.tick(dt);
         if self.list.since == 0.0 {
             cx.play_sfx(|s| &s.page);
@@ -103,9 +163,9 @@ impl Screen for MainMenu {
         let board = Rect::new(150.0, 250.0, 760.0, 740.0);
         look::hang(cx, c, board.center(), Hang::new(0.16, t.ease(0.0, 0.55, Ease::OutQuint)), |cx, c| {
             look::slab(c, board, look::PINK, 2.0);
-            // One more row takes the same room.
-            let pitch = PITCH * ITEMS.len() as f32 / self.list.len as f32;
-            let view = Rect::new(board.x + 24.0, TOP, board.w - 48.0, PITCH * ITEMS.len() as f32);
+            // However many rows there are, they take the same room.
+            let pitch = PITCH.min(ROWS / self.list.len as f32);
+            let view = Rect::new(board.x + 24.0, TOP, board.w - 48.0, ROWS);
             self.clicked |= self.list.mouse(cx, view, TOP, pitch);
             let row = Rect { h: pitch, ..view };
             look::rows(
@@ -119,9 +179,9 @@ impl Screen for MainMenu {
                     let k = t.stagger(i, 0.14, 0.045, 0.35, Ease::OutQuint);
                     c.fade(k).translate(-70.0 * (1.0 - k), 0.0);
                     let size = (66.0 + 8.0 * near) * (pitch / PITCH).sqrt();
-                    let (text, color) = match (self.item(i), &self.offer) {
-                        (None, Some(new)) => (&*format!("UPDATE {}", new.name()), look::ACID),
-                        (item, _) => (ITEMS[item.unwrap_or(0)], look::PAPER.scale(0.72)),
+                    let (text, color) = match (self.items[i], &self.offer) {
+                        (Update, Some(new)) => (&*format!("UPDATE {}", new.name()), look::ACID),
+                        (item, _) => (item.name(), look::PAPER.scale(0.72)),
                     };
                     look::letters(
                         c,
@@ -152,9 +212,8 @@ impl MainMenu {
         let r = Rect::centered(vec2(1390.0, 560.0), 560.0, 784.0);
         let lean = |i: usize| [-0.035, 0.030, -0.020, 0.042, -0.045, 0.022][i % 6];
         let enter = self.t.ease(0.10, 0.6, Ease::OutQuint);
-        // There are six pictures. A new version shares the first one.
-        let picture = |row| self.item(row).unwrap_or(0);
-        let name = |row| self.item(row).map_or("UPDATE", |i| POSTERS[i]);
+        let poster = |row: usize| self.items.get(row).map_or(("", 0), |i| i.poster());
+        let (picture, name) = (|row| poster(row).1, |row| poster(row).0);
         let (now, last, since) = (self.list.index, self.list.left(), self.list.since);
         let fall = Ease::InQuad.at(since / LANDS);
         let hit = if since > LANDS { (-(since - LANDS) * 16.0).exp() } else { 0.0 };
@@ -187,5 +246,25 @@ impl MainMenu {
                 look::splash(c, r.center(), vec2(r.w, r.h), since - LANDS, now as u32 * 7 + 3);
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_come_and_go_without_losing_the_place() {
+        let mut m = MainMenu::new();
+        assert_eq!(m.items, [Play, Battle, Edit, Turntable, Settings, Credits, Quit]);
+        m.list.index = 3;
+        m.fill(true);
+        assert_eq!((m.items[1], m.list.index, m.items[m.list.index]), (Campaign, 4, Turntable));
+        m.offer(Release::pretend([1, 0, 0], ""));
+        assert_eq!((m.items[7], m.list.len, m.items[m.list.index]), (Update, 9, Turntable));
+        // The disc is gone while its row is selected.
+        m.list.index = 1;
+        m.fill(false);
+        assert_eq!((m.items[m.list.index], m.list.len), (Battle, 8));
     }
 }

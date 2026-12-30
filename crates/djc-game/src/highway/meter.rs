@@ -42,6 +42,12 @@ fn slab(c: &mut Canvas, edges: &Edges, (from, to): (f32, f32), drop: f32, size: 
     });
 }
 
+/// The colors here are those of the first player. The second one has orange, which is blue with two channels swapped,
+/// and a little more yellow.
+fn team(second: bool) -> impl Fn(Color) -> Color + Copy {
+    move |c| if second { Color { r: c.b, g: c.g + (c.b - c.g).max(0.0) * 0.16, b: c.r, ..c } } else { c }
+}
+
 pub struct Meter {
     /// Brightness of each block, 0 to 1.
     lit: [f32; BLOCKS],
@@ -49,18 +55,30 @@ pub struct Meter {
     clock: f32,
     multiplier: u32,
     pop: f32,
+    /// Belongs to the second of two players.
+    pub second: bool,
+    /// How much of the streak that earns a rewind is there, in battles.
+    pub earned: f32,
 }
 
 impl Default for Meter {
     fn default() -> Self {
-        Self { lit: [0.0; BLOCKS], fill: Spring::new(0.0, 3.0, 0.8), clock: 0.0, multiplier: 1, pop: 1.0 }
+        Self {
+            lit: [0.0; BLOCKS],
+            fill: Spring::new(0.0, 3.0, 0.8),
+            clock: 0.0,
+            multiplier: 1,
+            pop: 1.0,
+            second: false,
+            earned: 0.0,
+        }
     }
 }
 
 impl Meter {
     pub fn update(&mut self, dt: f32, s: &Session) {
         self.clock += dt;
-        let top = s.streak_multiplier() >= 4;
+        let top = s.streak_multiplier() >= s.rules.max_multiplier;
         let filled = if top { BLOCKS } else { s.streak() as usize % BLOCKS };
         for (i, l) in self.lit.iter_mut().enumerate() {
             let target = (i < filled) as u8 as f32;
@@ -78,6 +96,7 @@ impl Meter {
     }
 
     pub fn draw(&self, c: &mut Canvas, fonts: &mut Fonts, s: &Session) {
+        let team = team(self.second);
         self.euphoria(c, s);
         self.combo(c, s);
         if self.multiplier > 1 {
@@ -88,11 +107,11 @@ impl Meter {
                 let paint = if s.effect_turned() {
                     Paint::vertical(rgb(0xfff0c8), super::zones::ORANGE)
                 } else if s.euphoria_active() {
-                    Paint::vertical(rgb(0xffffff), rgb(0x7ce0ff))
+                    Paint::vertical(rgb(0xffffff), team(rgb(0x7ce0ff)))
                 } else {
-                    Paint::vertical(rgb(0x7cc4ff), rgb(0x2468f4))
+                    Paint::vertical(team(rgb(0x7cc4ff)), team(rgb(0x2468f4)))
                 };
-                let paint = paint.glow(10.0, rgba(0x1a50ff, 0.55)).shadow(2.0, 3.0, 3.0, rgba(0, 0.9));
+                let paint = paint.glow(10.0, team(rgba(0x1a50ff, 0.55))).shadow(2.0, 3.0, 3.0, rgba(0, 0.9));
                 c.text(
                     fonts,
                     Face::Digits,
@@ -117,7 +136,13 @@ impl Meter {
                             .glow(16.0, rgba(0xff5a10, glow)),
                         (true, false) => rgb(0x7a2404).into(),
                         (false, true) => {
-                            Paint::horizontal(rgb(0x363636), rgb(0x222222)).pattern(Pattern::Hatch(8.0, 0.03))
+                            // Warms up from the first arrow to the second on the way to a rewind.
+                            let warm = (self.earned * 2.0 - i as f32).clamp(0.0, 1.0) * 0.6;
+                            Paint::horizontal(
+                                rgb(0x363636).mix(rgb(0x7a2404), warm),
+                                rgb(0x222222).mix(rgb(0xc85a20), warm),
+                            )
+                            .pattern(Pattern::Hatch(8.0, 0.03))
                         }
                         (false, false) => rgb(0x141414).into(),
                     };
@@ -129,11 +154,13 @@ impl Meter {
 
     fn combo(&self, c: &mut Canvas, s: &Session) {
         let hot = s.euphoria_active();
+        let team = team(self.second);
         let (light, deep, side) = if hot {
             (rgb(0xf4fdff), rgb(0x5cc8f4), rgb(0x1c74c0))
         } else {
             (rgb(0x74b0ff), rgb(0x3050f4), rgb(0x2430cc))
         };
+        let (light, deep, side) = (team(light), team(deep), team(side));
         let size = vec2(60.0, 60.0);
         let all = Rect::new(0.0, 0.0, size.x, size.y);
         // Only the corner toward the player is round; the blocks sit close together.
@@ -177,6 +204,7 @@ impl Meter {
     }
 
     fn euphoria(&self, c: &mut Canvas, s: &Session) {
+        let team = team(self.second);
         let level = (self.fill.value / 3.0).clamp(0.0, 1.0);
         let (top, bottom) = (EUPHORIA[0].0, EUPHORIA[3].0);
         const WIDE: f32 = 40.0;
@@ -206,7 +234,7 @@ impl Meter {
         // A glass box over the filled part.
         let from = bottom - (bottom - top) * level;
         let beat = if level > 0.99 || s.euphoria_active() { 0.5 + 0.5 * (self.clock * 6.0).sin() } else { 0.0 };
-        let edge = rgb(0x48aaff).scale(1.0 + 0.3 * beat);
+        let edge = team(rgb(0x48aaff)).scale(1.0 + 0.3 * beat);
         let far = at(&EUPHORIA, from);
         // The bar bends, so its box is cut where the pieces meet.
         let mut cuts: Vec<f32> =
@@ -214,20 +242,25 @@ impl Meter {
         cuts.push(bottom);
         let outline = |c: &mut Canvas, points: &[Vec2]| {
             for p in points.windows(2) {
-                c.line(p[0], p[1], 1.9, Paint::from(edge).glow(7.0 + 6.0 * beat, rgba(0x1f6cff, 0.16 + 0.2 * beat)));
+                c.line(
+                    p[0],
+                    p[1],
+                    1.9,
+                    Paint::from(edge).glow(7.0 + 6.0 * beat, team(rgba(0x1f6cff, 0.16 + 0.2 * beat))),
+                );
             }
         };
         for w in cuts.windows(2) {
             let size = vec2(WIDE, (w[1] - w[0]) * 1.6);
             let all = Rect::new(0.0, 0.0, size.x, size.y);
-            slab(c, &EUPHORIA, (w[0], w[1]), LIP, size, |c| c.rect(all, 0.0, rgb(0x0a1c78)));
+            slab(c, &EUPHORIA, (w[0], w[1]), LIP, size, |c| c.rect(all, 0.0, team(rgb(0x0a1c78))));
             slab(c, &EUPHORIA, (w[0], w[1]), 0.0, size, |c| {
                 c.shape(
                     ShapeKind::Glass,
                     all,
                     0.0,
                     [self.clock, 0.30, 0.0, 0.0],
-                    Paint::vertical(rgba(0x0c2290, 0.80), rgb(0x2060e0)),
+                    Paint::vertical(team(rgba(0x0c2290, 0.80)), team(rgb(0x2060e0))),
                 )
             });
         }
@@ -245,7 +278,7 @@ impl Meter {
         c.scope(|c| {
             let p = vec2((far.0 + far.1) / 2.0, from - 4.0);
             c.scale_at(p, 1.0, 0.7);
-            c.light(p, 30.0, rgba(0x2f86ff, 0.45));
+            c.light(p, 30.0, team(rgba(0x2f86ff, 0.45)));
         });
         // Sound wave down the middle, redrawn 20 times a second.
         let n = ((bottom - from) / 5.2) as usize;
@@ -259,7 +292,7 @@ impl Meter {
             })
             .collect();
         for p in wave.windows(2) {
-            c.line(p[0], p[1], 1.7, Paint::from(rgb(0xb4ecff)).glow(6.0, rgba(0x3aa0ff, 0.7)).additive());
+            c.line(p[0], p[1], 1.7, Paint::from(team(rgb(0xb4ecff))).glow(6.0, team(rgba(0x3aa0ff, 0.7))).additive());
         }
     }
 }

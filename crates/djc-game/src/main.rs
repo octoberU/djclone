@@ -17,6 +17,7 @@ mod sfx;
 mod shell;
 mod street;
 mod theme;
+mod tower;
 mod tune;
 mod widgets;
 mod window_input;
@@ -51,7 +52,8 @@ const HELP: &str = "djc-game [--root DIR] [--demo SONG] [--windowed] [--capture 
   --demo SONG      start with the game playing one song by itself (SONG is its folder name)
   --windowed       start in a window, whatever the settings say
   --capture OUT    save still pictures of screens instead of starting the game
-                   (NAME filters them, for example: menu songs play)";
+                   (NAME filters them, for example: menu songs play)
+DJC_DISCS=DIR in the environment looks for disc images there, not beside the program.";
 
 /// The folder with `assets/`: that of the program, or one above it.
 fn find_root() -> anyhow::Result<PathBuf> {

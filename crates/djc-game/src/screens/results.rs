@@ -7,7 +7,7 @@ use crate::look::{self, Hang};
 use crate::sfx::ROLL;
 use crate::street::Spot;
 use crate::theme;
-use djc_core::{Difficulty, Replay, Stats};
+use djc_core::{Difficulty, Power, Replay, Stats};
 use djc_song::{Placement, ScoreEntry, Song};
 use djc_ui::anim::{Ease, Timeline};
 use djc_ui::{Align, Canvas, Color, Face, Paint, Rect, Vec2, rgb, rgba, vec2};
@@ -19,6 +19,7 @@ pub struct Results {
     stats: Stats,
     mode: Mode,
     replay: Option<Replay>,
+    power: Option<Power>,
     placement: Option<Placement>,
     problem: Option<String>,
     saved: bool,
@@ -64,6 +65,7 @@ impl Results {
             stats,
             mode,
             replay: None,
+            power: None,
             placement: None,
             problem: None,
             saved: false,
@@ -75,6 +77,11 @@ impl Results {
 
     pub fn with_replay(mut self, replay: Replay) -> Self {
         self.replay = Some(replay);
+        self
+    }
+
+    pub fn powered(mut self, power: Option<Power>) -> Self {
+        self.power = power;
         self
     }
 
@@ -105,12 +112,12 @@ impl Results {
         cx.audio.sfx(clip, gain, 0.0, speed);
     }
 
-    fn save(&mut self, cx: &mut Cx) {
+    pub fn save(&mut self, cx: &mut Cx) {
         self.saved = true;
         if self.mode != Mode::Player || cx.offline {
             return;
         }
-        let entry = ScoreEntry::new(&cx.settings.player, &self.stats);
+        let entry = ScoreEntry { power: self.power, ..ScoreEntry::new(&cx.settings.player, &self.stats) };
         match cx.scores.add(&self.song.id, self.difficulty, self.chart, entry, self.replay.as_ref()) {
             Ok(p) => {
                 self.placement = Some(p);
@@ -158,7 +165,7 @@ impl Screen for Results {
             Nav::Alt => match Play::new(cx, &self.song, self.difficulty, self.mode) {
                 Ok(p) => {
                     cx.play_sfx(|s| &s.confirm);
-                    Go::Replace(Box::new(p))
+                    Go::Replace(Box::new(p.powered(self.power)))
                 }
                 Err(e) => {
                     self.problem = Some(e.to_string());
