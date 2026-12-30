@@ -7,7 +7,7 @@ use djc_song::{ChartRef, MAX_LENGTH, Song, SongError, SongFile, fingerprint, rea
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const SONG: &str = "song.json";
@@ -279,6 +279,5 @@ fn make_room(dir: &Path) -> Result<(), EditError> {
 /// Resolves a file name from a song package. `None` for anything outside the song folder, since songs come from
 /// strangers.
 pub fn inside(dir: &Path, file: &str) -> Option<PathBuf> {
-    let ok = !file.is_empty() && Path::new(file).components().all(|c| matches!(c, Component::Normal(_)));
-    ok.then(|| dir.join(file))
+    djc_song::stays_inside(file).then(|| dir.join(file))
 }

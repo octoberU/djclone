@@ -8,6 +8,10 @@ mod kit;
 mod run;
 mod setup;
 mod stems;
+/// What is different about the tools on this system.
+#[cfg_attr(windows, path = "system/windows.rs")]
+#[cfg_attr(target_os = "linux", path = "system/linux.rs")]
+mod system;
 mod timing;
 pub mod update;
 
@@ -29,12 +33,12 @@ pub struct Tools {
 
 impl Tools {
     /// Looks for the `external` folder in `root`, then in the folder of the game and its parents. Without one, the
-    /// tools are in a folder of the Windows user, so that they stay when the game is replaced by a newer version.
+    /// tools are in a folder of the user, so that they stay when the game is replaced by a newer version.
     pub fn find(root: &Path) -> Self {
         let exe = std::env::current_exe().unwrap_or_default();
         let near =
             std::iter::once(root).chain(exe.ancestors().skip(1)).map(|p| p.join("external")).find(|p| p.is_dir());
-        let shared = || Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("DJ Clone").join("tools"));
+        let shared = || Some(djc_platform::local_data()?.join("DJ Clone").join("tools"));
         let external = near.or_else(shared).unwrap_or_else(|| root.join("external"));
         Self::at(external, root.join("userdata/cache"))
     }

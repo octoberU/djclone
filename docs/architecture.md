@@ -3,9 +3,9 @@
 | Crate | Contents | Depends on |
 | --- | --- | --- |
 | `djc-core` | Charts, tempo, judging, scoring | |
-| `djc-platform` | Windows: clock, file dialog, clipboard, Recycle Bin, child processes, downloads | |
+| `djc-platform` | What [every system](#systems) does its own way: clock, file dialog, clipboard, trash, child processes, downloads | |
 | `djc-audio` | Output, mixer, effects, scratching, song clock, time stretching, FLAC writer | core, platform |
-| `djc-input` | Turntable (XInput, and WinUSB for PS3 mode) and keyboard, on their own threads | core, platform |
+| `djc-input` | Turntable and keyboard, on their own threads | core, platform |
 | `djc-song` | Song folders and zip files, library, saved scores | core |
 | `djc-analysis` | Beat, key, loudness, band splitting, waveforms | core, audio |
 | `djc-edit` | Editor document: project file, undo, publishing | core, song |
@@ -18,15 +18,43 @@
 
 `assets/` has everything the game loads at runtime. `tools/menu_sounds.py` generates the sounds and the menu music in `sounds/`, and `cargo run -p djc-tools -- sounds` packs them into `assets/sounds.bin`. Only the pack is in the repository, as the license of the recordings does not allow sharing them as audio files. `tools/loading_art.py` generates the picture of the loading screen.
 
+## Systems
+
+Everything that depends on the system is in one of these places. Each has a file or folder per system with the same functions, and the compiler picks one, so nothing else asks where it runs.
+
+| | Windows | Linux |
+| --- | --- | --- |
+| `djc-platform/src` | `windows/` | `linux/` |
+| `djc-audio/src` | `wasapi.rs` | `alsa.rs`, also for PipeWire and PulseAudio |
+| `djc-input/src` | `windows/`: XInput, WinUSB for PS3 mode, key states | `linux/`: evdev, hidraw for PS3 mode, X11 key states |
+| `djc-jobs/src/system` | `windows.rs`, `tools.json` | `linux.rs`, `tools-linux.json` |
+| `djc-game/src` | `shell.rs`: `imp`, `theme.rs`: `files` | the same |
+
+- **Clock:** `djc_platform::host_time` has to be the clock that the audio positions and the input events use. That is `QueryPerformanceCounter` on Windows and `CLOCK_MONOTONIC` on Linux.
+- **Controllers:** `Pad` in `djc-input/src/pad.rs` has the units of XInput, and PS3 reports are decoded in `ps3.rs`. A system only has to fill these in.
+- **Keyboard on Linux:** X11 is used where it is available, also through XWayland, because it can be asked for the keys 1000 times a second. With Wayland alone, keys arrive with the events of the window.
+- **Graphics:** DirectX 12, then Vulkan on Windows. Vulkan on Linux.
+- **Fonts:** come from the system, so text looks different on Linux. `assets/fonts/bold.ttf`, `regular.ttf` and `poster.ttf` go first if they exist.
+
+### Building on Linux
+
+Needs a C compiler, `pkg-config` and the headers of ALSA, in Debian and Ubuntu:
+
+```sh
+sudo apt install gcc libc6-dev pkg-config libasound2-dev
+```
+
+Without a Linux computer, `docs/linux.md` has a container that builds and tests it on Windows.
+
 ## Timing
 
 The sound card is the clock. `djc-audio` pairs the playback position with the system clock and smooths the pairs, and `SongClock::at(host_time)` converts any timestamp to song time.
 
-The input thread timestamps every change (1000 Hz polling for XInput and keyboard; PS3 reports arrive at about 100 Hz and are stamped on arrival). Judging uses these timestamps, so frame rate does not affect hits. `cargo run -p djc-input --example monitor` prints the events.
+The input thread timestamps every change (1000 Hz polling for controllers and keyboard; PS3 reports arrive at about 100 Hz and are stamped on arrival). Judging uses these timestamps, so frame rate does not affect hits. `cargo run -p djc-input --example monitor` prints the events.
 
 `Renderer::begin` waits for the display before input and clock are read, with at most one frame queued.
 
-`audio_offset` compensates for latency that WASAPI does not report, such as Bluetooth, and shifts judging and picture. `video_offset` shifts only the picture, on top of that. `screens/calibrate.rs` measures both: how late the player presses to a click, and to silent notes drawn without either offset.
+`audio_offset` compensates for latency that the system does not report, such as Bluetooth, and shifts judging and picture. `video_offset` shifts only the picture, on top of that. `screens/calibrate.rs` measures both: how late the player presses to a click, and to silent notes drawn without either offset.
 
 ## Judging
 
@@ -59,13 +87,13 @@ The camera in `highway/camera.rs` is fitted to footage of the original, and a te
 
 The 3D scene behind the menus is described by `djc-ui/src/stage.rs` and drawn in `djc-gfx/src/stage/`: shadow map, scene, TAA, motion blur and post processing. Models are generated in code. `djc-game/src/street.rs` moves the camera between a `Spot` per screen.
 
-Mural, logo and posters (`art.wgsl`) and the baked light (`stage/bake.rs`) are cached in `assets/art`. `version.txt` holds a hash of their sources; when it does not match, they are generated again at startup, which takes under a minute. Commit the result.
+Mural, logo and posters (`art.wgsl`) and the baked light (`stage/bake.rs`) are cached in `assets/art`. `version.txt` holds a hash of their sources; when it does not match, they are generated again at startup, which takes under a minute. Commit the result. Do this on Windows: Linux cannot tell whether the light is still right, as long as the number of corners is the same.
 
 ## Screens
 
 A `Screen` implements `nav`, `input`, `update` and `draw`, and returns a `Go` (stay, push, replace, pop, quit). `App` owns the stack and picks the transition from `djc-gfx/src/shift.wgsl`.
 
-`main.rs` opens the window first. `loading.rs` then loads the graphics on one thread and everything else on another, while Windows draws the loading screen. Shaders take most of that time: keep constant loops short and call the lighting functions once, as the compiler writes out every copy.
+`main.rs` opens the window first. `loading.rs` then loads the graphics on one thread and everything else on another, while the system draws the loading screen. Shaders take most of that time: keep constant loops short and call the lighting functions once, as the compiler writes out every copy.
 
 To add one: put it in `screens/`, export it from `screens/mod.rs`, push it from somewhere, and add it to `capture.rs` so it can be rendered without a window.
 
@@ -81,7 +109,7 @@ A `Mix` is rows of clips positioned in ticks, both on the timeline and in their 
 
 Player crossfades are stored in the chart, automatic ones in the mix.
 
-Jobs run in a Windows job object so that no child process outlives the game.
+Jobs run in a Windows job object, or in a process group with a guard on Linux, so that no child process outlives the game.
 
 ### Assisted mapping
 

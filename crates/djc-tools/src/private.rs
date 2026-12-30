@@ -44,17 +44,21 @@ fn collect(dir: &Path, ignored: &[PathBuf], files: &mut Vec<PathBuf>) -> Result<
     Ok(())
 }
 
+/// The variable with the folder of the user.
+pub const HOME: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+
 /// Byte patterns that identify the person who built the release.
 pub struct Private(Vec<Vec<u8>>);
 
 impl Private {
     pub fn here(root: &Path) -> Self {
-        let words = ["USERNAME", "COMPUTERNAME", "USERDOMAIN"]
+        let words = ["USERNAME", "COMPUTERNAME", "USERDOMAIN", "USER", "LOGNAME", "HOSTNAME"]
             .iter()
             .filter_map(|v| std::env::var(v).ok())
-            .filter(|w| w.len() > 4);
+            // The computers of GitHub use a word that the game does too.
+            .filter(|w| w.len() > 4 && w != "runner");
         // Names of up to 4 letters occur in large files by chance. The path of the user folder covers them.
-        let paths = std::env::var("USERPROFILE").into_iter().chain([root.display().to_string()]);
+        let paths = std::env::var(HOME).into_iter().chain([root.display().to_string()]);
         Self::of(words.chain(paths))
     }
 

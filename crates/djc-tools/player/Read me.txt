@@ -1,8 +1,9 @@
 DJ CLONE {version}
 
-Start "DJ Clone.exe". Keep it in this folder, together with "assets".
+Start "{program}". Keep it in this folder, together with "assets".
 
-Windows may warn about an unknown publisher the first time. Choose "More info", then "Run anyway".
+{windows}Windows may warn about an unknown publisher the first time. Choose "More info", then "Run anyway".
+{linux}If nothing happens, allow it in the properties of the file to run as a program, or start it in a terminal to see why.
 
 
 SONGS
@@ -10,13 +11,14 @@ SONGS
 Put songs into the "songs" folder, as zip files or as folders. Sort them into folders of your own if you like.
 There is no need to unpack a zip file. New songs show up the next time you open the song list.
 
-For your own DJ Hero and DJ Hero 2 PS3 discs, place readable .iso files next to "DJ Clone.exe" and open Play.
+For your own DJ Hero and DJ Hero 2 PS3 discs, place readable .iso files next to "{program}" and open Play.
 Your songs appear first, followed by separate DJ Hero and DJ Hero 2 sections. Highlight a mix to hear a preview.
 Turn the effects dial to show the alphabet and jump by letter. Use the platter to move one song at a time.
 Slide the crossfader left for an easier chart or right for a harder one. Only movement on the song list counts.
 Empty letters are skipped. Keep turning to move between User songs, DJ Hero and DJ Hero 2.
 Keep the ISOs there. The game reads them directly and leaves them out of Edit and exports.
-The first preview or play downloads vgmstream (4.6 MB) from GitHub to "%LOCALAPPDATA%\DJ Clone\decoders".
+{windows}The first preview or play downloads vgmstream (4.6 MB) from GitHub to "%LOCALAPPDATA%\DJ Clone\decoders".
+{linux}The first preview or play downloads vgmstream (3 MB) from GitHub to "~/.local/share/DJ Clone/decoders".
 After that disc mixes work offline. No disc data is sent anywhere.
 
 "Edit" in the main menu makes songs from your own music. The EXPORT button there packs a song into one zip file in
@@ -26,12 +28,16 @@ the "exports" folder, ready to share.
 EDITOR TOOLS
 
 The editor can find the beats of a song and split it into drums, bass, vocals and the rest. The two programs for that
-are not in this folder, because they are a download of 1.6 to 5 GB. "Settings > Editor tools" gets the ones for your
+{windows}are not in this folder, because they are a download of 1.6 to 5 GB. "Settings > Editor tools" gets the ones for your
+{linux}are not in this folder, because they are a download of 3.7 to 7 GB. "Settings > Editor tools" gets the ones for your
 graphics card. You can pause, or close the game: the download goes on where it was.
 
-They are kept in "%LOCALAPPDATA%\DJ Clone\tools", so new versions of the game do not need them again. Remove them on
+{windows}They are kept in "%LOCALAPPDATA%\DJ Clone\tools", so new versions of the game do not need them again. Remove them on
+{linux}They are kept in "~/.local/share/DJ Clone/tools", so new versions of the game do not need them again. Remove them on
 the same screen. To keep them somewhere else, for example on another drive, make a folder called "external" next to
-"DJ Clone.exe" before the download.
+"{program}" before the download.
+{linux}
+{linux}The program that splits songs is new on Linux. The one for AMD is experimental, says its author.
 
 Everything else in the editor works without them.
 
@@ -48,14 +54,24 @@ Menus                D-pad, green, red       Arrows, Enter, Esc
 Pause                Start                   Esc
 
 Connect a PS3 or Santroller deck over USB or pair an Xbox 360 turntable with an Xbox 360 wireless receiver for Windows.
-Choose "Test turntable" to check the buttons, platter, dial and fader. Xbox 360 support was tested with simulated reports.
+{windows}Choose "Test turntable" to check the buttons, platter, dial and fader. Xbox 360 support was tested with simulated reports.
+{linux}Choose "Test turntable" to check the buttons, platter, dial and fader. On Linux, all of them were only tested with
+{linux}simulated reports. An Xbox 360 turntable is known by its first press of a platter button.
 If a direction is reversed, check "Reverse platter" or "Reverse crossfader" in Settings.
 If hits feel early or late, run Settings > Calibrate timing.
+{linux}
+{linux}If the game has no permission for a turntable in PS3 mode, open a terminal in this folder, enter these two lines, and
+{linux}plug the turntable in again:
+{linux}
+{linux}    sudo cp 70-djclone-turntable.rules /etc/udev/rules.d/
+{linux}    sudo udevadm control --reload
 
 
 WHAT IT NEEDS
 
-Windows 10 or 11, 64 bit, and a graphics card with DirectX 12 or Vulkan.
+{windows}Windows 10 or 11, 64 bit, and a graphics card with DirectX 12 or Vulkan.
+{linux}A 64 bit Linux from 2022 or later, such as Ubuntu 22.04, Debian 12 or Fedora 36, and a graphics card with Vulkan.
+{linux}The editor tools also need the packages tar and xz (xz-utils).
 If it runs slowly, turn off "3D background" and "Background in songs" in Settings > Display.
 
 
@@ -68,13 +84,15 @@ Settings > Player > Look for updates.
 
 By hand: close the game and unpack the new zip over the old folder. Choose to replace the files.
 
-If the power goes out during an update, start the game again: it puts the old version back. Should "DJ Clone.exe" be
-missing, move it back from the folder "game-update\old", or unpack the zip again.
+If the power goes out during an update, start the game again: it puts the old version back. Should "{program}" be
+{windows}missing, move it back from the folder "game-update\old", or unpack the zip again.
+{linux}missing, move it back from the folder "game-update/old", or unpack the zip again.
 
 
 YOUR FILES
 
 Settings and scores are in "userdata", which appears the first time you play. If something goes wrong,
-"userdata\log.txt" says what, and its first line has the version of the game.
+{windows}"userdata\log.txt" says what, and its first line has the version of the game.
+{linux}"userdata/log.txt" says what, and its first line has the version of the game.
 
 "Licenses.txt" has the license of the game and of the open source libraries in it.

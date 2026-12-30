@@ -115,25 +115,29 @@ pub fn guess(seconds: f32, usual: f32) -> f32 {
     1.0 - (-1.6 * seconds / usual).exp()
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::Job;
     use std::time::Instant;
 
-    fn cmd(line: &str) -> Command {
-        let mut c = Command::new("cmd");
-        c.args(["/c", line]);
+    fn shell(windows: &str, others: &str) -> Command {
+        let (shell, args) = if cfg!(windows) { ("cmd", ["/c", windows]) } else { ("sh", ["-c", others]) };
+        let mut c = Command::new(shell);
+        c.args(args);
         c
     }
 
     #[test]
     fn output_is_heard_and_failures_are_explained() {
         let mut heard = vec![];
-        run(&mut cmd("echo one& echo two>&2"), &Progress::default(), |l| heard.extend(l.map(String::from))).unwrap();
+        let mut both = shell("echo one& echo two>&2", "echo one; echo two >&2");
+        run(&mut both, &Progress::default(), |l| heard.extend(l.map(String::from))).unwrap();
         heard.sort();
         assert_eq!(heard, ["one", "two"]);
-        let e = run(&mut cmd("echo Error: no such song& echo bye& exit 3"), &Progress::default(), |_| {}).unwrap_err();
+        let mut fails =
+            shell("echo Error: no such song& echo bye& exit 3", "echo Error: no such song; echo bye; exit 3");
+        let e = run(&mut fails, &Progress::default(), |_| {}).unwrap_err();
         assert_eq!(e.to_string(), "Error: no such song");
         assert!(
             run(&mut Command::new("djc-no-such-program"), &Progress::default(), |_| {})
@@ -148,7 +152,7 @@ mod tests {
         let (tx, rx) = channel();
         let job = Job::start(move |p| {
             let start = Instant::now();
-            let r = run(&mut cmd("ping -n 30 127.0.0.1"), p, |_| {});
+            let r = run(&mut shell("ping -n 30 127.0.0.1", "sleep 30; true"), p, |_| {});
             _ = tx.send((start.elapsed(), r.is_err()));
             r
         });

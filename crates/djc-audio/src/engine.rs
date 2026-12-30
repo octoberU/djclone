@@ -8,10 +8,10 @@ use std::thread::JoinHandle;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Backend {
-    /// WASAPI shared mode with the smallest period the driver allows.
+    /// Together with other programs, with the smallest period the driver allows.
     #[default]
     Shared,
-    /// WASAPI exclusive mode, for less latency. Other programs lose their sound. Falls back to shared.
+    /// The device alone, for less latency. Other programs lose their sound. Falls back to shared.
     Exclusive,
     /// Real-time timing without a device, for tests and captures.
     Silent,
@@ -67,7 +67,7 @@ impl AudioEngine {
             .name("audio".into())
             .spawn(move || match backend {
                 Backend::Shared | Backend::Exclusive => {
-                    crate::wasapi::run(backend == Backend::Exclusive, mixer, s, ready)
+                    crate::device::run(backend == Backend::Exclusive, mixer, s, ready)
                 }
                 _ => crate::null::run(mixer, s, ready),
             })

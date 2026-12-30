@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const OURS: &str = include_str!("../../../LICENSE");
+const TARGET: &str = if cfg!(windows) { "x86_64-pc-windows-msvc" } else { "x86_64-unknown-linux-gnu" };
 const MIT: &str = include_str!("../player/MIT.txt");
 const KEYSH: &str = include_str!("../player/keysh.txt");
 
@@ -53,7 +54,7 @@ struct Kind {
 
 pub fn collect(root: &Path) -> Result<String> {
     let out = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--locked", "--filter-platform", "x86_64-pc-windows-msvc"])
+        .args(["metadata", "--format-version", "1", "--locked", "--filter-platform", TARGET])
         .current_dir(root)
         .stderr(std::process::Stdio::inherit())
         .output()

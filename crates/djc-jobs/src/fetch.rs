@@ -141,7 +141,7 @@ fn sum(file: &mut std::fs::File, hear: &mut dyn FnMut(News) -> bool) -> anyhow::
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub mod tests {
     use super::*;
     use std::net::TcpListener;

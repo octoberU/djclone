@@ -1,6 +1,7 @@
 //! Stem separation with Ultimate Vocal Remover.
 
 use crate::run::{guess, run, wait_for_turn};
+use crate::system::{self, STEMS};
 use crate::{Job, Tools, Work, write_wav};
 use anyhow::Context;
 use djc_audio::Clip;
@@ -18,15 +19,12 @@ fn files(folder: &Path) -> Stems {
     NAMES.map(|n| folder.join(format!("{}.clip", n.to_lowercase())))
 }
 
-const PROGRAM: &str = "UVR_CLI.exe";
 /// Exists while the installer runs, which starts with the program itself.
 pub(crate) const UNFINISHED: &str = "uvr-unfinished";
-/// Its entry in Windows' list of apps.
-const APP: &str = "{744FA7A0-2DC3-4C20-96A6-211B09B8E5DC}_is1";
 
 /// Ours, or the one that the player already had.
 pub(crate) fn program(external: &Path) -> Option<PathBuf> {
-    let ours = external.join("uvr").join(PROGRAM);
+    let ours = external.join("uvr").join(STEMS);
     if ours.is_file() && !external.join(UNFINISHED).exists() {
         return Some(ours);
     }
@@ -34,10 +32,9 @@ pub(crate) fn program(external: &Path) -> Option<PathBuf> {
     if std::env::var_os("DJC_OWN_TOOLS").is_some() {
         return None;
     }
-    let (folder, version) = djc_platform::installed(APP)?;
-    // An unfinished one of ours is in that list too.
-    let other = folder.join(PROGRAM);
-    (version.starts_with("6.") && other != ours && other.is_file()).then_some(other)
+    // It can also be an unfinished one of ours.
+    let other = system::other_stems()?.join(STEMS);
+    (other != ours && other.is_file()).then_some(other)
 }
 
 /// The folder for `--models-dir`, if it has the model we use.

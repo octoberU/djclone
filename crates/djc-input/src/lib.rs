@@ -3,8 +3,17 @@
 mod decode;
 mod hand;
 mod keyboard;
+mod pad;
 mod ps3;
 mod system;
+
+/// How this system reads devices: `Pads` for controllers of the Xbox 360, `Deck` for the PS3 mode, and `Keys`.
+#[cfg_attr(windows, path = "windows/mod.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/mod.rs")]
+mod devices;
+
+#[cfg(target_os = "linux")]
+pub use devices::{forget_keys, typed};
 
 pub use decode::{Calibration, Decoder, RawPad};
 pub use hand::Hand;

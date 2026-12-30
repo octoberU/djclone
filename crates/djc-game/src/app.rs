@@ -30,7 +30,7 @@ pub struct Cx {
     pub controller: Option<u8>,
     /// Mouse, keys and typing, for screens that use them. Only valid while drawing.
     pub desk: Desk,
-    /// Window handle, the owner of Windows dialogs.
+    /// Window handle, the owner of file dialogs.
     pub window: isize,
     pub library: Library,
     pub scores: ScoreBook,

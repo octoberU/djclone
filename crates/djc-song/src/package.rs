@@ -124,13 +124,20 @@ impl SongFile {
         // Songs come from strangers: they must not name files outside their own folder.
         let files = self.audio.list().into_iter().flatten().chain(self.charts.values().map(|c| c.file.as_str()));
         for f in files {
-            let p = Path::new(f);
-            if f.is_empty() || !p.components().all(|c| matches!(c, Component::Normal(_))) {
+            if !stays_inside(f) {
                 return Err(format!("\"{f}\" is not a path inside the song folder"));
             }
         }
         Ok(())
     }
+}
+
+/// Whether a file name from a song is in the folder of the song. The rules of Windows count everywhere, since songs are
+/// passed on.
+pub fn stays_inside(file: &str) -> bool {
+    let normal = |f: &str| !f.is_empty() && Path::new(f).components().all(|c| matches!(c, Component::Normal(_)));
+    let drive = file.as_bytes().get(1) == Some(&b':');
+    normal(file) && normal(&file.replace('\\', "/")) && !drive
 }
 
 #[derive(Clone, Debug)]

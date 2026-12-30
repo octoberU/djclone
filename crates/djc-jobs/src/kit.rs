@@ -1,6 +1,7 @@
 //! Which files the tools need on which graphics card. The list is made by `tools/tool_list.py`.
 
 use crate::fetch::File;
+use crate::system;
 use djc_platform::Chip;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -37,18 +38,23 @@ pub type Parts = HashMap<String, Part>;
 
 pub fn parts() -> &'static Parts {
     static PARTS: OnceLock<Parts> = OnceLock::new();
-    PARTS.get_or_init(|| serde_json::from_str(include_str!("../tools.json")).expect("a test reads this file"))
+    PARTS.get_or_init(|| serde_json::from_str(system::LIST).expect("a test reads this file"))
 }
 
 impl Kit {
-    pub const ALL: [Kit; 5] = [Kit::Rtx50, Kit::Rtx, Kit::Gtx, Kit::Radeon, Kit::DirectMl];
+    #[cfg(windows)]
+    pub const ALL: &[Kit] = &[Kit::Rtx50, Kit::Rtx, Kit::Gtx, Kit::Radeon, Kit::DirectMl];
+    /// DirectML is a part of Windows.
+    #[cfg(target_os = "linux")]
+    pub const ALL: &[Kit] = &[Kit::Rtx50, Kit::Rtx, Kit::Gtx, Kit::Radeon];
 
     pub fn name(self) -> &'static str {
         match self {
             Kit::Rtx50 => "Nvidia RTX 50",
             Kit::Rtx => "Nvidia GTX 16 to RTX 40",
             Kit::Gtx => "Older Nvidia, or no graphics card",
-            Kit::Radeon => "AMD RX 7000 and 9000",
+            Kit::Radeon if cfg!(windows) => "AMD RX 7000 and 9000",
+            Kit::Radeon => "AMD RX 6800 and newer",
             Kit::DirectMl => "Older AMD, or Intel Arc",
         }
     }
@@ -95,8 +101,10 @@ impl Kit {
             0x10de if has(&["GEFORCE RTX 50", "BLACKWELL"]) => Kit::Rtx50,
             0x10de if has(&["RTX", "GTX 16"]) => Kit::Rtx,
             0x1002 if has(&["RX 7", "RX 9"]) => Kit::Radeon,
-            0x1002 => Kit::DirectMl,
-            0x8086 if has(&["ARC"]) => Kit::DirectMl,
+            // The one for Linux also has what these need.
+            0x1002 if cfg!(target_os = "linux") && has(&["RX 68", "RX 69"]) => Kit::Radeon,
+            0x1002 if cfg!(windows) => Kit::DirectMl,
+            0x8086 if cfg!(windows) && has(&["ARC"]) => Kit::DirectMl,
             _ => Kit::Gtx,
         }
     }
@@ -116,6 +124,7 @@ mod tests {
             };
             Chip { name: name.into(), vendor }
         };
+        let old = if cfg!(windows) { Kit::DirectMl } else { Kit::Gtx };
         for (names, kit) in [
             (&["NVIDIA GeForce RTX 5080 Laptop GPU", "AMD Radeon(TM) 890M Graphics"][..], Kit::Rtx50),
             (&["AMD Radeon(TM) Graphics", "NVIDIA GeForce RTX 4070"], Kit::Rtx),
@@ -124,9 +133,9 @@ mod tests {
             (&["Intel(R) UHD Graphics 630", "NVIDIA GeForce GTX 1060 6GB"], Kit::Gtx),
             (&["AMD Radeon RX 7900 XTX"], Kit::Radeon),
             (&["AMD Radeon RX 9070 XT", "AMD Radeon(TM) Graphics"], Kit::Radeon),
-            (&["AMD Radeon RX 6700 XT"], Kit::DirectMl),
-            (&["AMD Radeon RX 580 Series"], Kit::DirectMl),
-            (&["Intel(R) Arc(TM) A770 Graphics"], Kit::DirectMl),
+            (&["AMD Radeon RX 6700 XT"], old),
+            (&["AMD Radeon RX 580 Series"], old),
+            (&["Intel(R) Arc(TM) A770 Graphics"], old),
             (&["Intel(R) UHD Graphics 770"], Kit::Gtx),
             (&[], Kit::Gtx),
         ] {
@@ -134,10 +143,28 @@ mod tests {
         }
     }
 
+    /// From https://pci-ids.ucw.cz
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cards_are_known_by_the_names_that_linux_has() {
+        for (vendor, name, kit) in [
+            (0x10de, "GB203 [GeForce RTX 5080]", Kit::Rtx50),
+            (0x10de, "GB202GL [RTX PRO 6000 Blackwell Workstation Edition]", Kit::Rtx50),
+            (0x10de, "AD102GL [RTX 5000 Ada Generation]", Kit::Rtx),
+            (0x10de, "TU116 [GeForce GTX 1660 Ti]", Kit::Rtx),
+            (0x10de, "GP106 [GeForce GTX 1060 6GB]", Kit::Gtx),
+            (0x1002, "Navi 31 [Radeon RX 7900 XT/7900 XTX/7900 GRE/7900M]", Kit::Radeon),
+            (0x1002, "Navi 21 [Radeon RX 6800/6800 XT / 6900 XT]", Kit::Radeon),
+            (0x1002, "Navi 10 [Radeon RX 5600 OEM/5600 XT / 5700/5700 XT]", Kit::Gtx),
+        ] {
+            assert_eq!(Kit::of(&[Chip { name: name.into(), vendor }]), kit, "{name}");
+        }
+    }
+
     #[test]
     fn the_list_of_files_is_complete() {
         let parts = parts();
-        for kit in Kit::ALL {
+        for &kit in Kit::ALL {
             for name in ["demucs", "beats", kit.uvr(), kit.torch()] {
                 let part = &parts[name];
                 assert!(!part.files.is_empty() && part.unpacked >= part.size(), "{name}");
@@ -149,7 +176,9 @@ mod tests {
                     assert_eq!(f.to.is_none(), name.starts_with("stems-"), "{}", f.name);
                 }
             }
-            assert!(parts[kit.uvr()].files[0].name.ends_with(".exe"));
+            // The installer, or the start of the archive.
+            let first = if cfg!(windows) { ".exe" } else { ".part01" };
+            assert!(parts[kit.uvr()].files[0].name.ends_with(first));
         }
     }
 }

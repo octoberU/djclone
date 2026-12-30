@@ -83,6 +83,8 @@ impl Screen for Title {
                 (theme::GREEN, "Turntable connected")
             } else if deck.busy {
                 (theme::RED, "Another program is using the turntable. Close it, for example RPCS3.")
+            } else if deck.denied {
+                (theme::RED, "No permission for the turntable. See Read me.txt.")
             } else {
                 (rgb(0x8a8a8a), "No turntable found.")
             };

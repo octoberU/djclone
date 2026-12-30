@@ -3,12 +3,11 @@
 use crate::fetch::{File, News, fetch};
 use crate::kit::{Kit, Part, Parts, parts};
 use crate::run::run;
-use crate::{Progress, Tools, stems, timing};
+use crate::{Progress, Tools, stems, system, timing};
 use anyhow::{Context, bail, ensure};
-use djc_platform::{Tool, Web, calm_thread, free_space};
+use djc_platform::{Web, busy, calm_thread, free_space, lock_file};
 use serde::{Deserialize, Serialize};
-use std::os::windows::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -33,7 +32,9 @@ struct State {
 
 impl State {
     fn read(external: &Path) -> Option<Self> {
-        serde_json::from_slice(&std::fs::read(external.join(STATE)).ok()?).ok()
+        let state: Self = serde_json::from_slice(&std::fs::read(external.join(STATE)).ok()?).ok()?;
+        // Not every system has every set, and a folder can move between them.
+        Kit::ALL.contains(&state.kit).then_some(state)
     }
     fn write(self, external: &Path) -> anyhow::Result<()> {
         Ok(std::fs::write(external.join(STATE), serde_json::to_vec(&self)?)?)
@@ -239,9 +240,7 @@ impl Setup {
 
 /// Two running games must not write to the same files.
 fn lock(external: &Path) -> anyhow::Result<std::fs::File> {
-    let mut how = std::fs::OpenOptions::new();
-    how.write(true).create(true).truncate(false).share_mode(0);
-    how.open(external.join("download.lock")).context("The tools are already being downloaded by another window")
+    lock_file(&external.join("download.lock"), true).context("The tools are already being downloaded by another window")
 }
 
 /// Parts that are installed together, and how.
@@ -385,11 +384,8 @@ fn install_uvr(external: &Path, parts: &[&Part], shared: &Shared) -> anyhow::Res
     let marker = external.join(stems::UNFINISHED);
     ensure!(!folder.exists() || marker.exists(), "{} already exists. Move it away first", folder.display());
     std::fs::write(&marker, "")?;
-    // It finds its other files next to it.
-    let setup = external.join(DOWNLOADS).join(&parts[0].files[0].name);
-    let mut c = Command::new(setup);
-    c.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/NOICONS", "/TASKS="]);
-    c.arg(format!("/DIR={}", folder.display()));
+    let files: Vec<_> = parts[0].files.iter().map(|f| external.join(DOWNLOADS).join(&f.name)).collect();
+    let mut c = system::install_stems(&files, &folder)?;
     finish(&mut c, shared).context("The stem tool could not be installed")?;
     std::fs::remove_file(&marker)?;
     ensure!(stems::program(external).is_some(), "The stem tool could not be installed");
@@ -442,10 +438,7 @@ fn unpack(external: &Path, f: &File, root: &Path, shared: &Shared) -> anyhow::Re
         }
         return Ok(());
     }
-    // Part of Windows since 2018. Reads zip files too.
-    let windows = PathBuf::from(std::env::var_os("SystemRoot").context("Windows was not found")?);
-    let mut c = Command::new(windows.join("System32").join("tar.exe"));
-    c.arg("-xf").arg(from).arg("-C").arg(to).arg(format!("--strip-components={}", f.strip)).args(&f.inner);
+    let mut c = system::unpack(&from, f, &to, root)?;
     finish(&mut c, shared).with_context(|| format!("{} could not be unpacked", f.name))
 }
 
@@ -463,7 +456,7 @@ fn name_revisions(hub: &Path) -> anyhow::Result<()> {
 
 /// Python packages can have a `.data` folder, with files for other places.
 fn spread_wheels(python: &Path) -> anyhow::Result<()> {
-    let site = python.join("Lib/site-packages");
+    let site = python.join(system::PACKAGES);
     for e in std::fs::read_dir(&site)? {
         let path = e?.path();
         if path.extension().is_none_or(|e| e != "data") || !path.is_dir() {
@@ -493,16 +486,11 @@ fn merge(from: &Path, to: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The error of Windows for a file that another program has open.
-const IN_USE: i32 = 32;
-
 /// Virus scanners hold on to new files for a moment.
 pub(crate) fn patiently<T>(what: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
     for _ in 0..20 {
         match what() {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(IN_USE) => {
-                std::thread::sleep(Duration::from_millis(500))
-            }
+            Err(e) if busy(&e) => std::thread::sleep(Duration::from_millis(500)),
             done => return done,
         }
     }
@@ -521,16 +509,7 @@ fn remove(external: &Path) -> anyhow::Result<()> {
         bail!("{} was not made by the game", external.display());
     }
     let _only = lock(external)?;
-    let uninstall = external.join("uvr/unins000.exe");
-    if uninstall.is_file() {
-        // Also takes it out of Windows' list of apps. It works in a second process, which deletes this file at the end.
-        let mut tool = Tool::start(Command::new(&uninstall).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]))?;
-        let start = Instant::now();
-        while uninstall.exists() && start.elapsed() < Duration::from_secs(120) {
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        _ = tool.child.try_wait();
-    }
+    system::uninstall_stems(&external.join("uvr"))?;
     for part in ["uvr", "mapper-env", "mapperatorinator", "models", "cache", DOWNLOADS, UNFINISHED] {
         delete(&external.join(part))?;
     }
@@ -540,16 +519,17 @@ fn remove(external: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::fetch::tests::{Mood, describe, folder, serve};
     use std::collections::HashMap;
+    use std::path::PathBuf;
 
     /// Tools that are complete except for the stem model, and a list with that model on a test server.
     fn half_there(name: &str, moods: Vec<Mood>) -> (PathBuf, Parts) {
         let dir = folder(name);
-        for f in ["mapper-env/python.exe", "uvr/UVR_CLI.exe"] {
+        for f in [system::PYTHON[0], &format!("uvr/{}", system::STEMS)] {
             std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
             std::fs::write(dir.join(f), "").unwrap();
         }
@@ -572,7 +552,7 @@ mod tests {
         assert_eq!(need_of(&dir, Kit::Gtx, &parts), Need::default());
         // It was filled by hand before, so the game must not clean it up.
         assert!(!dir.join(OURS).exists() && remove(&dir).is_err());
-        assert!(dir.join("uvr/UVR_CLI.exe").exists());
+        assert!(dir.join("uvr").join(system::STEMS).exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -614,7 +594,7 @@ mod tests {
     #[test]
     fn data_folders_of_packages_are_spread() {
         let dir = folder("wheels");
-        let site = dir.join("Lib/site-packages");
+        let site = dir.join(system::PACKAGES);
         for f in ["a/one.py", "a-1.data/purelib/a/two.py", "a-1.data/data/share/x", "a-1.data/scripts/a.exe"] {
             std::fs::create_dir_all(site.join(f).parent().unwrap()).unwrap();
             std::fs::write(site.join(f), "").unwrap();

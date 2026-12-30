@@ -1,5 +1,6 @@
 //! What the computer has: graphics chips, free space, checksums.
 
+use crate::Chip;
 use std::path::{Path, PathBuf};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
 use windows::Win32::Security::Cryptography::*;
@@ -7,13 +8,6 @@ use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
 use windows::core::HSTRING;
-
-#[derive(Clone, Debug)]
-pub struct Chip {
-    pub name: String,
-    /// PCI vendor: 0x10de Nvidia, 0x1002 AMD, 0x8086 Intel.
-    pub vendor: u32,
-}
 
 /// Every graphics chip, without Windows' software renderer.
 pub fn graphics_chips() -> Vec<Chip> {
@@ -83,25 +77,5 @@ impl Sha256 {
 impl Drop for Sha256 {
     fn drop(&mut self) {
         unsafe { _ = BCryptDestroyHash(self.0) };
-    }
-}
-
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn checksums_match_the_standard() {
-        let mut hash = Sha256::new().unwrap();
-        hash.add(b"a").unwrap();
-        hash.add(b"bc").unwrap();
-        let sum = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        assert_eq!(hash.finish().unwrap(), sum);
-    }
-
-    #[test]
-    fn free_space_is_known() {
-        assert!(free_space(&std::env::temp_dir()).unwrap() > 0);
-        assert!(free_space(Path::new("Z:/no/such/folder")).is_none());
     }
 }

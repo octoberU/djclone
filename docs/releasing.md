@@ -18,6 +18,8 @@ The version with the date of the build (UTC) is in the name of the zip, in the c
 
 `.github/workflows/build.yml` runs the format check, the lints and the tests for every push to `main` and every pull request, and builds the zip. It is under **Artifacts** on the page of the run.
 
+It does the same for Linux, in Ubuntu 22.04, so that the program also starts on systems of that age. That zip is only under **Artifacts** and does not become part of the release by itself. To offer it, add it to the draft by hand. Its name starts with `DJClone-linux-x64-`, and the game on Linux updates itself from it. It must never start with `DJ-Clone-`: Windows versions from 0.2.0 on refuse a release with two of those.
+
 To release a version, raise `version` in `Cargo.toml`, run `cargo check`, and commit both `Cargo.toml` and `Cargo.lock`: the build on GitHub fails if they do not match. Push the commit and wait until its build has passed. Then push a tag with the same number:
 
 ```powershell
@@ -60,6 +62,7 @@ Things that this project was never tested with:
 - Windows 10, and a computer that never had developer tools
 - An AMD RX 7000 or 9000, an older AMD, an Intel Arc and an older Nvidia card: does the game start, does **Settings > Editor tools** choose the right set, and does splitting a song work?
 - A Windows user whose name has spaces or letters like é
+- Linux with a real turntable, sound card and desktop: only simulated turntables, a sound card without hardware and a virtual screen were tried, see [linux.md](linux.md)
 - The warning of Windows about an unknown publisher: does the way in `Read me.txt` still work?
 
 ## Before publishing the source

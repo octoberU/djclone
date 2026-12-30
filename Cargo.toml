@@ -51,6 +51,11 @@ realfft = "3.5"
 flate2 = "1"
 crc32fast = "1"
 
+# Linux
+alsa = "0.12"
+libc = "0.2"
+x11rb = "0.13"
+
 [workspace.dependencies.windows]
 version = "0.101"
 features = [

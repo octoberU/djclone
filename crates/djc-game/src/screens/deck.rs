@@ -426,6 +426,7 @@ impl DeckTest {
         let connected = s.connected != 0;
         let status = match (connected, s.active) {
             (false, _) if s.busy => "Turntable is in use".to_owned(),
+            (false, _) if s.denied => "No permission for the turntable".into(),
             (false, _) => "No turntable found".into(),
             (true, None) => "Connected. Press a button.".into(),
             (true, Some(PS3_SLOT)) => "Connected in PS3 mode".into(),
@@ -443,6 +444,8 @@ impl DeckTest {
             format!("{:.0} reads and {:.0} changes a second", s.poll_hz, s.packet_hz)
         } else if s.busy {
             "Close the other program that is using it, such as RPCS3.".into()
+        } else if s.denied {
+            "See Read me.txt.".into()
         } else {
             "The keyboard works here too.".into()
         };

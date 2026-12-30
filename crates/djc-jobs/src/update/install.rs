@@ -1,12 +1,13 @@
 //! Puts a new version in the place of the old one.
 //!
-//! Windows does not allow writing to a running program, but renaming it. So the new files are unpacked next to the
+//! No system allows writing to a running program, but all of them allow renaming it. So the new files are unpacked next to the
 //! game first, then the old ones are moved away and the new ones in. A list of these steps is on the disk before the
 //! first one, and the program goes last: as long as the old program is the one that starts, it finds the list and
 //! undoes the steps. Once the new program is in place, the update has happened, and the rest is cleaning up.
 
 use crate::setup::patiently;
 use anyhow::{Context, bail, ensure};
+use djc_platform::{allow_start, lock_file};
 use djc_song::Archive;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -14,8 +15,20 @@ use std::path::{Path, PathBuf};
 
 /// The top folder in the zip.
 const TOP: &str = "DJ Clone/";
-pub const PROGRAM: &str = "DJ Clone.exe";
-const FILES: [&str; 4] = [PROGRAM, "Licenses.txt", "Read me.txt", "assets/sounds.bin"];
+pub const PROGRAM: &str = if cfg!(windows) { "DJ Clone.exe" } else { "DJ Clone" };
+/// What every program starts with.
+const MARK: &[u8] = if cfg!(windows) { b"MZ" } else { b"\x7fELF" };
+/// Allows to read the turntable in PS3 mode. The player has to install it.
+#[cfg(target_os = "linux")]
+pub const RULE: &str = "70-djclone-turntable.rules";
+const FILES: &[&str] = &[
+    PROGRAM,
+    "Licenses.txt",
+    "Read me.txt",
+    "assets/sounds.bin",
+    #[cfg(target_os = "linux")]
+    RULE,
+];
 /// Everything in these folders belongs to the game. Not `assets` itself: players can put fonts and sounds there.
 const FOLDERS: [&str; 1] = ["assets/art"];
 /// Everything in these belongs to the player.
@@ -78,6 +91,11 @@ impl List {
             && !work.join(NEW).join(name).exists()
             && (!replaces || work.join(OLD).join(name).exists())
     }
+}
+
+/// Whether two names are the same file. Windows does not tell upper from lower case.
+fn same(a: &str, b: &str) -> bool {
+    if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
 }
 
 /// How far an update is that was found on the disk.
@@ -153,10 +171,13 @@ pub(super) fn unpack(
         let name = name.with_context(|| format!("The update has an unexpected file: {full:?}"))?;
         let bytes = archive.read_up_to(full, left)?;
         left -= bytes.len() as u64;
-        ensure!(name != PROGRAM || bytes.starts_with(b"MZ"), "{PROGRAM} in the update is not a program");
+        ensure!(name != PROGRAM || bytes.starts_with(MARK), "{PROGRAM} in the update is not a program");
         let to = new.join(name);
         std::fs::create_dir_all(to.parent().context("no folder")?)?;
         write(&to, &bytes).with_context(|| format!("{} could not be saved", to.display()))?;
+        if name == PROGRAM {
+            allow_start(&to)?;
+        }
         names.push(name.to_string());
     }
     for needed in [PROGRAM, djc_audio::Pack::FILE] {
@@ -167,7 +188,7 @@ pub(super) fn unpack(
 
 /// The steps from the files that are there to those in `new`.
 fn plan(root: &Path, new: &[String]) -> anyhow::Result<Vec<Step>> {
-    let is_new = |name: &str| new.iter().any(|n| n.eq_ignore_ascii_case(name));
+    let is_new = |name: &str| new.iter().any(|n| same(n, name));
     let mut old: Vec<String> = FILES.iter().filter(|f| !is_new(f)).map(|f| f.to_string()).collect();
     for folder in FOLDERS {
         let Ok(entries) = std::fs::read_dir(root.join(folder)) else { continue };
@@ -258,7 +279,9 @@ pub(super) fn clean(root: &Path, keep: Option<&str>) -> anyhow::Result<()> {
     for e in std::fs::read_dir(&work)?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let download = [".zip", ".zip.part", ".tmp", ".lock"].iter().any(|end| name.ends_with(end));
-        if download && keep.is_none_or(|k| !name.starts_with(k)) {
+        // Another copy of the game may be downloading. Windows would not delete the file then, other systems do.
+        let held = name.ends_with(".lock") && lock_file(&e.path(), true).is_err();
+        if download && !held && keep.is_none_or(|k| !name.starts_with(k)) {
             _ = std::fs::remove_file(e.path());
         }
     }
@@ -285,6 +308,8 @@ mod tests {
     use djc_song::Packer;
     use std::collections::BTreeMap;
 
+    const OLD_TEXT: &str = if cfg!(windows) { "MZ 1" } else { "\x7fELF 1" };
+    const NEW_TEXT: &str = if cfg!(windows) { "MZ 2" } else { "\x7fELF 2" };
     const OWN: [&str; 7] = [
         "songs/mine.zip",
         "exports/mine.zip",
@@ -295,13 +320,17 @@ mod tests {
         "assets/fonts/bold.ttf",
     ];
 
-    /// Every file with its contents, without the folder of the update. Names are in lower case, as `b.png` may come back
-    /// as `B.png`, which is the same file to Windows.
+    /// On Windows, `b.png` may come back as `B.png`, which is the same file there.
+    fn key(name: &str) -> String {
+        if cfg!(windows) { name.to_lowercase() } else { name.into() }
+    }
+
+    /// Every file with its contents, without the folder of the update.
     fn files(root: &Path) -> BTreeMap<String, String> {
         fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
             for e in std::fs::read_dir(dir).unwrap() {
                 let path = e.unwrap().path();
-                let name = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/").to_lowercase();
+                let name = key(&path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"));
                 if name == WORK {
                 } else if path.is_dir() {
                     walk(root, &path, out);
@@ -336,28 +365,29 @@ mod tests {
     fn game(name: &str) -> (PathBuf, PathBuf) {
         let root = folder(name);
         for f in [PROGRAM, "Licenses.txt", "Read me.txt", "assets/sounds.bin", "assets/art/a.png", "assets/art/b.png"] {
-            put(&root, f, "MZ 1");
+            put(&root, f, OLD_TEXT);
         }
         OWN.iter().for_each(|f| put(&root, f, "mine"));
         let names = [
-            "DJ Clone/DJ Clone.exe",
-            "DJ Clone/Read me.txt",
-            "DJ Clone/assets/sounds.bin",
-            "DJ Clone/assets/art/B.png",
-            "DJ Clone/assets/art/c.png",
-            "DJ Clone/assets/models/x.bin",
-        ];
-        let zip = zip(&root, &names.map(|n| (n, "MZ 2")));
+            PROGRAM,
+            "Read me.txt",
+            "assets/sounds.bin",
+            "assets/art/B.png",
+            "assets/art/c.png",
+            "assets/models/x.bin",
+        ]
+        .map(|n| format!("{TOP}{n}"));
+        let zip = zip(&root, &names.each_ref().map(|n| (n.as_str(), NEW_TEXT)));
         (root, zip)
     }
 
     fn is_new(root: &Path) {
         let now = files(root);
         for f in [PROGRAM, "Read me.txt", "assets/sounds.bin", "assets/art/B.png", "assets/art/c.png"] {
-            assert_eq!(now.get(&f.to_lowercase()).map(String::as_str), Some("MZ 2"), "{f}");
+            assert_eq!(now.get(&key(f)).map(String::as_str), Some(NEW_TEXT), "{f}");
         }
-        assert_eq!(now["assets/models/x.bin"], "MZ 2");
-        assert!(!now.contains_key("licenses.txt") && !now.contains_key("assets/art/a.png"), "no longer needed");
+        assert_eq!(now["assets/models/x.bin"], NEW_TEXT);
+        assert!(!now.contains_key(&key("Licenses.txt")) && !now.contains_key("assets/art/a.png"), "no longer needed");
         assert!(OWN.iter().all(|f| now[*f] == "mine"));
         assert_eq!(now.len(), 6 + OWN.len());
     }
@@ -440,9 +470,11 @@ mod tests {
         assert!(swap(&root, "2.0.0", &new).unwrap_err().to_string().contains("in the way"));
         assert_eq!(files(&root), before);
         std::fs::remove_dir_all(root.join("assets/models")).unwrap();
-        // Something else has the file open for a moment, without allowing to move it.
-        use std::os::windows::fs::OpenOptionsExt;
-        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(root.join("assets/art/b.png")).unwrap();
+        // Something else has the file open for a moment. Windows then does not allow to move it.
+        let mut open = std::fs::OpenOptions::new();
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut open, 1);
+        let held = open.read(true).open(root.join("assets/art/b.png")).unwrap();
         let scanner = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(700));
             drop(held);
@@ -456,8 +488,9 @@ mod tests {
     #[test]
     fn strange_zips_are_refused() {
         let root = folder("strange");
-        let good = [("DJ Clone/DJ Clone.exe", "MZ"), ("DJ Clone/assets/sounds.bin", "x")];
-        let all = |more: &[(&'static str, &'static str)]| [&good[..], more].concat();
+        let program = format!("{TOP}{PROGRAM}");
+        let good = [(program.as_str(), NEW_TEXT), ("DJ Clone/assets/sounds.bin", "x")];
+        let all = |name| [&good[..], &[(name, "x")]].concat();
         assert_eq!(unpack(&root, &zip(&root, &good), &mut |_| Ok(())).unwrap().len(), 2);
         for name in [
             "DJ Clone/../../evil.exe",
@@ -482,15 +515,15 @@ mod tests {
             "DJ Clone/COM1",
             "DJ Clone/assets/é.png",
         ] {
-            let e = unpack(&root, &zip(&root, &all(&[(name, "x")])), &mut |_| Ok(())).unwrap_err().to_string();
+            let e = unpack(&root, &zip(&root, &all(name)), &mut |_| Ok(())).unwrap_err().to_string();
             assert!(e.contains("unexpected file"), "{name}: {e}");
         }
         let error = |files: &[(&str, &str)]| {
             unpack(&root, &zip(&root, files), &mut |_| Ok(())).map(|_| ()).unwrap_err().to_string()
         };
         assert!(error(&good[..1]).contains("sounds.bin is missing"));
-        assert!(error(&good[1..]).contains("DJ Clone.exe is missing"));
-        assert!(error(&[("DJ Clone/DJ Clone.exe", "<html>"), good[1]]).contains("not a program"));
+        assert!(error(&good[1..]).contains(&format!("{PROGRAM} is missing")));
+        assert!(error(&[(&program, "<html>"), good[1]]).contains("not a program"));
         let e = unpack(&root, &zip(&root, &good), &mut |_| bail!("Stopped")).unwrap_err();
         assert_eq!(e.to_string(), "Stopped");
         std::fs::write(root.join(WORK).join("9.9.9.zip"), "nothing").unwrap();

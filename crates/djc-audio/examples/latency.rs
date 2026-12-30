@@ -10,7 +10,7 @@ fn main() {
         Some(Arc::new(Clip { rate: engine.sample_rate(), frames: vec![[0.0; 2]; engine.sample_rate() as usize * 10] }));
     engine.play(Arc::new(music), -0.5, 0.0);
     let start = djc_platform::host_time();
-    let (mut base, mut worst, mut last, mut backwards) = (None, 0f64, f64::MIN, 0);
+    let (mut base, mut worst, mut last, mut backwards, mut jump) = (None, 0f64, f64::MIN, 0, 0f64);
     while djc_platform::host_time() - start < 5.0 {
         std::thread::sleep(std::time::Duration::from_millis(4));
         engine.update();
@@ -20,6 +20,7 @@ fn main() {
         }
         let song = engine.clock().at(now);
         backwards += (song < last) as u32;
+        jump = jump.max(last - song);
         last = song;
         if now - start > 1.0 {
             let offset = song - now;
@@ -28,8 +29,9 @@ fn main() {
     }
     println!("{:#?}", engine.info());
     println!(
-        "clock jitter {:.3} ms, wander over 4 s {:.3} ms, backward steps {backwards}",
+        "clock jitter {:.3} ms, wander over 4 s {:.3} ms, backward steps {backwards} of up to {:.3} ms",
         engine.clock().jitter() * 1e3,
-        worst * 1e3
+        worst * 1e3,
+        jump * 1e3
     );
 }

@@ -10,7 +10,13 @@ serde.workspace = true
 djc-core.workspace = true
 log.workspace = true
 rtrb.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+x11rb.workspace = true
 
 [lints]
 workspace = true

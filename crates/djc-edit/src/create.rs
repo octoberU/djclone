@@ -198,11 +198,18 @@ mod tests {
         assert!(dir.ends_with("same-2"));
         std::fs::remove_dir(&dir).unwrap();
 
-        // A locked file passes is_file() and then fails to copy.
-        let new = new_song(&t, &["Same", "Locked"]);
+        // A locked file passes is_file() and then fails to copy. Linux has no such locks, but a file in the kernel that
+        // is only for writing.
+        let mut new = new_song(&t, &["Same", "Locked"]);
         {
-            use std::os::windows::fs::OpenOptionsExt;
-            let _lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&new.sources[1].audio).unwrap();
+            #[cfg(windows)]
+            let _lock = {
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new().read(true).share_mode(0).open(&new.sources[1].audio).unwrap()
+            };
+            if cfg!(target_os = "linux") {
+                new.sources[1].audio = "/proc/self/clear_refs".into();
+            }
             assert!(matches!(Document::create(&t.songs(), new), Err(crate::EditError::Io { .. })));
         }
         let left: Vec<_> = std::fs::read_dir(t.songs()).unwrap().map(|e| e.unwrap().file_name()).collect();

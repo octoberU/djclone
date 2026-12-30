@@ -3,16 +3,17 @@
 mod install;
 mod release;
 
+#[cfg(target_os = "linux")]
+pub use install::RULE;
 pub use install::{PROGRAM, owns};
-pub use release::{PAGE, Release, version};
+pub use release::{NAME, PAGE, Release, version};
 
 use crate::fetch::{News, fetch};
 use crate::{Job, Progress};
 use anyhow::{Context, ensure};
-use djc_platform::{Sha256, Web};
+use djc_platform::{Sha256, Web, lock_file};
 use install::{Found, WORK};
-use std::fs::{File, OpenOptions};
-use std::os::windows::fs::OpenOptionsExt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -24,10 +25,7 @@ static RUNNING: Mutex<Option<File>> = Mutex::new(None);
 const PATIENCE: u64 = 30;
 
 fn lock(root: &Path, alone: bool) -> std::io::Result<File> {
-    const SHARE_READ_WRITE: u32 = 3;
-    let mut how = OpenOptions::new();
-    how.read(true).write(true).create(true).truncate(false).share_mode(if alone { 0 } else { SHARE_READ_WRITE });
-    how.open(root.join("userdata/running.lock"))
+    lock_file(&root.join("userdata/running.lock"), alone)
 }
 
 fn hold(file: Option<File>) {
@@ -157,8 +155,7 @@ fn prepare(root: PathBuf, release: &Release, p: &Progress) -> anyhow::Result<Rea
     std::fs::create_dir_all(&work)?;
     let _only = loop {
         // One that was cancelled a moment ago, or another copy of the game.
-        match OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(work.join("download.lock"))
-        {
+        match lock_file(&work.join("download.lock"), true) {
             Ok(lock) => break lock,
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
@@ -239,11 +236,13 @@ mod tests {
     use crate::fetch::tests::{Mood, describe, folder, serve};
     use djc_song::Packer;
 
+    const NEW: &[u8] = if cfg!(windows) { b"MZ new" } else { b"\x7fELF new" };
+
     fn zip(dir: &Path) -> Vec<u8> {
         let path = dir.join("made.zip");
         let mut p = Packer::create(&path).unwrap();
         for name in [PROGRAM, "assets/sounds.bin"] {
-            p.add(&format!("DJ Clone/{name}"), b"MZ new", false).unwrap();
+            p.add(&format!("DJ Clone/{name}"), NEW, false).unwrap();
         }
         p.finish().unwrap();
         std::fs::read(path).unwrap()
@@ -275,11 +274,11 @@ mod tests {
         // Another try takes the same download.
         let ready = download(&root, &release).wait().unwrap();
         replace(&root, &ready.version, &ready.files, |p| {
-            assert_eq!(std::fs::read(p).unwrap(), b"MZ new");
+            assert_eq!(std::fs::read(p).unwrap(), NEW);
             Ok(())
         })
         .unwrap();
-        assert_eq!((text(PROGRAM), text("userdata/scores.json")), ("MZ new".into(), "old".into()));
+        assert_eq!((text(PROGRAM).as_bytes(), text("userdata/scores.json").as_str()), (NEW, "old"));
         assert!(!possible(&root, &release), "this test is not the program in that folder");
         tidy(&root);
         assert!(!root.join(WORK).exists());

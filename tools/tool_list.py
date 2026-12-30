@@ -1,4 +1,5 @@
-"""Writes crates/djc-jobs/tools.json: every file the game downloads for stems and beats, with its checksum.
+"""Writes crates/djc-jobs/tools.json and tools-linux.json: every file the game downloads for stems and beats, with its
+checksum.
 
     python tools/tool_list.py
 
@@ -26,8 +27,26 @@ WHISPER = {"base": "e37978b90ca9030d5170a5c07aadb050351a65bb", "small": "973afd2
 # The first letters of the checksum are part of this name.
 DEMUCS = "955717e8-8726e21a.th"
 
-SITE = "mapper-env/Lib/site-packages"
+# Not a requirement that PyTorch lists itself, but one of `cuda-bindings`.
+PATHFINDER = "cuda_pathfinder==1.3.3"
 MB = 1_000_000
+
+
+class Windows:
+    out = "tools.json"
+    site = "mapper-env/Lib/site-packages"
+    python = "x86_64-pc-windows-msvc"
+    wheel = "win_amd64"
+    torch = "win_amd64"
+
+
+class Linux:
+    out = "tools-linux.json"
+    site = "mapper-env/lib/python3.10/site-packages"
+    python = "x86_64-unknown-linux-gnu"
+    # Not musllinux, which is for Alpine.
+    wheel = r"[\w.]*manylinux[\w.]*_x86_64[\w.]*"
+    torch = "manylinux_2_28_x86_64"
 
 
 def get(url):
@@ -56,33 +75,39 @@ def github(repo, tag):
     return {a["name"]: (a["browser_download_url"], a["size"], a["digest"].removeprefix("sha256:")) for a in assets}
 
 
-def package(line):
+def package(line, system):
     name, version = line.split("==")
     files = read_json(f"https://pypi.org/pypi/{name}/{version}/json")["urls"]
     # Best match first: built for this Python, for any later one, for every system.
-    for kind in (r"-cp310-cp310-win_amd64\.whl$", r"-cp3\d+-abi3-win_amd64\.whl$", r"-py3\d*-none-win_amd64\.whl$",
+    wheel = system.wheel
+    for kind in (rf"-cp310-cp310-{wheel}\.whl$", rf"-cp3\d+-abi3-{wheel}\.whl$", rf"-(py2\.)?py3\d*-none-{wheel}\.whl$",
                  r"-py310-none-any\.whl$", r"-(py2\.)?py3-none-any\.whl$", r"\.tar\.gz$"):
-        for f in files:
+        # The one for the oldest Linux.
+        for f in sorted(files, key=lambda f: int((re.findall(r"manylinux_2_(\d+)_", f["filename"]) or [0])[0])):
             if re.search(kind, f["filename"]):
-                how = {"to": SITE}
+                how = {"to": system.site}
                 if f["filename"].endswith(".tar.gz"):
                     # Plain Python without a build step: only its packages in src/ are needed.
                     top = f["filename"].removesuffix(".tar.gz")
                     how |= {"strip": 2, "inner": f"{top}/src"}
                 return entry(f["filename"], f["url"], f["size"], f["digests"]["sha256"], **how)
-    raise SystemExit(f"{line} has no file for Windows")
+    raise SystemExit(f"{line} has no file for {system.__name__}")
 
 
-def torch(kind):
+def torch(kind, system):
     files = []
     for name in ("torch", "torchaudio"):
         page = get(f"https://download.pytorch.org/whl/{kind}/{name}/").read().decode()
-        wheel = f"{name}-{TORCH}+{kind}-cp310-cp310-win_amd64.whl"
+        wheel = f"{name}-{TORCH}+{kind}-cp310-cp310-{system.torch}.whl"
         link = re.search(r'href="([^"]*' + re.escape(wheel.replace("+", "%2B")) + r')#sha256=(\w+)"', page)
         url = link[1] if link[1].startswith("http") else "https://download.pytorch.org" + link[1]
         head = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "tool-list"})
         size = int(urllib.request.urlopen(head, timeout=60).headers["Content-Length"])
-        files.append(entry(wheel, url, size, link[2], to=SITE))
+        files.append(entry(wheel, url, size, link[2], to=system.site))
+        if system is Linux and name == "torch" and kind != "cpu":
+            # The files for Windows include CUDA. Here they are packages of their own. triton is only for `torch.compile`.
+            needs = re.findall(r"^Requires-Dist: ((?:nvidia|cuda)[\w-]*==[\w.]+)", get(url + ".metadata").read().decode(), re.M)
+            files += [package(n, system) for n in [*needs, PATHFINDER]]
     return files
 
 
@@ -112,43 +137,48 @@ def whisper(name, revision):
     return fetched(f"whisper-{name}.json", url, to=to, rename="config.json")
 
 
-def main():
-    uvr = github("Anjok07/ultimatevocalremovergui", f"v{UVR}")
-
+def write(system, uvr):
     def stems(build, unpacked=None):
-        start = f"UVR_v{UVR}{build}_setup"
-        names = sorted((n for n in uvr if n.startswith(start)), key=lambda n: not n.endswith(".exe"))
+        start = f"UVR_v{UVR}{build}_setup" if system is Windows else f"UVR6_Linux{build}.tar.xz.part"
+        names = sorted((n for n in uvr if n.startswith(start)), key=lambda n: (not n.endswith(".exe"), n))
         files = [entry(n, *uvr[n]) for n in names]
         return {"unpacked": unpacked or 3 * sum(f["size"] for f in files), "files": files}
 
     release, version = PYTHON
-    python = f"cpython-{version}+{release}-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+    python = f"cpython-{version}+{release}-{system.python}-install_only_stripped.tar.gz"
     lines = (ROOT / "tools/python-packages.txt").read_text().split()
     with ThreadPoolExecutor(12) as pool:
-        packages = list(pool.map(package, lines))
+        packages = list(pool.map(lambda line: package(line, system), lines))
     source = "https://codeload.github.com/OliBomby"
     beats = [
         entry(python, *github("astral-sh/python-build-standalone", release)[python], to="mapper-env", strip=1),
         *packages,
-        fetched("slider.zip", f"{source}/slider/zip/{SLIDER}", to=SITE, strip=1, inner=f"slider-{SLIDER}/slider"),
+        fetched("slider.zip", f"{source}/slider/zip/{SLIDER}", to=system.site, strip=1, inner=f"slider-{SLIDER}/slider"),
         fetched("mapperatorinator.zip", f"{source}/Mapperatorinator/zip/{MAPPERATORINATOR}", to="mapperatorinator", strip=1),
         *model(),
         *(whisper(*w) for w in WHISPER.items()),
     ]
     parts = {
         "demucs": {"unpacked": 90 * MB, "files": demucs()},
-        "stems-rtx50": stems("_RTX50", 5724 * MB),
+        "stems-rtx50": stems("_RTX50", (5724 if system is Windows else 7331) * MB),
         "stems-nvidia": stems(""),
         "stems-radeon": stems("_AMD"),
-        "stems-directml": stems("_DirectML"),
-        "beats": {"unpacked": 1600 * MB, "files": beats},
-        "torch-nvidia": {"unpacked": 3000 * MB, "files": torch("cu130")},
-        "torch-cpu": {"unpacked": 500 * MB, "files": torch("cpu")},
+        **({"stems-directml": stems("_DirectML")} if system is Windows else {}),
+        "beats": {"unpacked": (1600 if system is Windows else 1900) * MB, "files": beats},
+        "torch-nvidia": {"unpacked": (3000 if system is Windows else 4000) * MB, "files": torch("cu130", system)},
+        "torch-cpu": {"unpacked": (500 if system is Windows else 700) * MB, "files": torch("cpu", system)},
     }
+    print(system.__name__)
     for name, part in parts.items():
         print(f"{name}: {len(part['files'])} files, {sum(f['size'] for f in part['files']) / MB:.0f} MB")
-    out = ROOT / "crates/djc-jobs/tools.json"
+    out = ROOT / "crates/djc-jobs" / system.out
     out.write_text(json.dumps(parts, indent=1) + "\n", encoding="utf8", newline="\n")
+
+
+def main():
+    uvr = github("Anjok07/ultimatevocalremovergui", f"v{UVR}")
+    for system in (Windows, Linux):
+        write(system, uvr)
 
 
 if __name__ == "__main__":

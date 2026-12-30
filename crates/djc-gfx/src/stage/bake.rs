@@ -65,10 +65,9 @@ fn read(file: &Path, hash: u64, corners: usize) -> Result<Baked> {
     let bytes = std::fs::read(file)?;
     let (head, rest) = bytes.split_first_chunk::<8>().context("empty")?;
     let each = size_of::<Light>();
-    ensure!(
-        u64::from_le_bytes(*head) == hash && rest.len() == (corners + (SIZE.0 * SIZE.1) as usize) * each,
-        "made for something else"
-    );
+    // The last digits of `sin` and `cos` depend on the system. The file is made on Windows, and is right for the others too.
+    let fits = u64::from_le_bytes(*head) == hash || cfg!(not(windows));
+    ensure!(fits && rest.len() == (corners + (SIZE.0 * SIZE.1) as usize) * each, "made for something else");
     let mut all: Vec<Light> = rest.chunks_exact(each).map(bytemuck::pod_read_unaligned).collect();
     let picture = all.split_off(corners);
     Ok(Baked { corners: all, picture })

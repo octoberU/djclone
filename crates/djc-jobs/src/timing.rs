@@ -1,6 +1,7 @@
 //! Finds beats, bars and tempo changes with Mapperatorinator, a model trained on osu! maps.
 
 use crate::run::{guess, percent, run, wait_for_turn};
+use crate::system::PYTHON;
 use crate::{Job, Tools, Work, write_wav};
 use anyhow::Context;
 use djc_analysis::{Timing, read_points, tidy};
@@ -13,12 +14,8 @@ const FOUND: &str = "timing.osu";
 /// Seconds until its first progress bar, mostly for loading the model.
 const LOADING: f32 = 70.0;
 
-/// The downloaded Python is complete in its folder. One that was set up by hand is a virtual environment.
 pub(crate) fn python(external: &Path) -> Option<PathBuf> {
-    ["mapper-env/python.exe", "mapper-env/Scripts/python.exe"]
-        .map(|p| external.join(p))
-        .into_iter()
-        .find(|p| p.is_file())
+    PYTHON.map(|p| external.join(p)).into_iter().find(|p| p.is_file())
 }
 
 /// Whether the result is cached. Hashes the file, so it is slow.

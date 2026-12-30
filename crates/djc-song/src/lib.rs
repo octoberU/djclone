@@ -10,7 +10,7 @@ mod scores;
 pub use archive::{Archive, Packer};
 pub use disc::SampleCue;
 pub use library::{Library, find};
-pub use package::{ChartRef, MAX_LENGTH, SONG_VERSION, Song, SongFile, Source, Stems, Track};
+pub use package::{ChartRef, MAX_LENGTH, SONG_VERSION, Song, SongFile, Source, Stems, Track, stays_inside};
 pub use scores::{Placement, ScoreBook, ScoreEntry, fingerprint};
 
 use std::path::{Path, PathBuf};

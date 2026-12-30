@@ -1,7 +1,8 @@
-//! The screen shown while the game loads. The graphics card is not ready then, so Windows draws it.
+//! The screen shown while the game loads. The graphics card is not ready then, so the system draws it.
 
 use crate::app::Cx;
 use crate::settings::Settings;
+use crate::shell::{self, Target};
 use djc_gfx::Renderer;
 use djc_platform as platform;
 use std::path::{Path, PathBuf};
@@ -9,8 +10,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::thread::JoinHandle;
 use std::time::Instant;
-use winit::platform::windows::WindowExtWindows;
-use winit::raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
 use winit::window::Window;
 
 pub const BACKGROUND: u32 = 0x0c080b;
@@ -122,24 +121,6 @@ impl Art {
     }
 }
 
-/// Winit only gives out the handle on the thread of the window.
-#[derive(Clone)]
-struct Target(Arc<Window>);
-
-impl HasWindowHandle for Target {
-    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        // SAFETY: only used to create a surface, which DirectX and Vulkan allow on any thread. The window lives as
-        // long as this.
-        unsafe { self.0.window_handle_any_thread() }
-    }
-}
-
-impl HasDisplayHandle for Target {
-    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        Ok(DisplayHandle::windows())
-    }
-}
-
 /// The parts of the game that are being loaded, and the picture shown meanwhile.
 pub struct Loading {
     pub window: Arc<Window>,
@@ -220,8 +201,7 @@ impl Loading {
 
     /// Waits for what is not ready yet.
     pub fn finish(self) -> anyhow::Result<(Arc<Window>, Cx, Renderer)> {
-        const CRASHED: &str = "The game could not start. What happened is in userdata\\log.txt.";
-        let crashed = |_| anyhow::anyhow!(CRASHED);
+        let crashed = |_| anyhow::anyhow!("The game could not start. What happened is in {}.", shell::LOG);
         let cx = self.rest.join().map_err(crashed)??;
         let mut renderer = self.renderer.join().map_err(crashed)??;
         // It may have changed since.

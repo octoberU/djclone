@@ -14,6 +14,7 @@ mod rub;
 mod screens;
 mod settings;
 mod sfx;
+mod shell;
 mod street;
 mod theme;
 mod tune;
@@ -26,14 +27,14 @@ use djc_gfx::Renderer;
 use djc_ui::{Canvas, vec2};
 use loading::Loading;
 use settings::Settings;
+use shell::handle;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{Fullscreen, Window, WindowId};
 
 /// `djc-tools dist` adds the date, so that builds can be told apart.
@@ -51,12 +52,6 @@ const HELP: &str = "djc-game [--root DIR] [--demo SONG] [--windowed] [--capture 
   --windowed       start in a window, whatever the settings say
   --capture OUT    save still pictures of screens instead of starting the game
                    (NAME filters them, for example: menu songs play)";
-
-fn icon() -> Option<winit::window::Icon> {
-    use winit::platform::windows::IconExtWindows;
-    // Embedded by build.rs.
-    winit::window::Icon::from_resource(1, None).ok()
-}
 
 /// The folder with `assets/`: that of the program, or one above it.
 fn find_root() -> anyhow::Result<PathBuf> {
@@ -94,7 +89,7 @@ fn show_crashes() {
         log::error!("{info}");
         before(info);
         if std::thread::current().name() == Some("main") {
-            djc_platform::alert("DJ Clone", "The game has crashed. What happened is in userdata\\log.txt.");
+            djc_platform::alert("DJ Clone", &format!("The game has crashed. What happened is in {}.", shell::LOG));
         }
     }));
 }
@@ -227,6 +222,7 @@ impl Game {
 impl Game {
     fn window_event(&mut self, events: &ActiveEventLoop, event: WindowEvent) {
         if let Some((window, _)) = &self.window {
+            shell::event(window, &event);
             self.input.event(window, &mut self.app, &event);
         }
         match event {
@@ -243,13 +239,6 @@ impl Game {
             WindowEvent::RedrawRequested => self.redraw(events),
             _ => {}
         }
-    }
-}
-
-fn handle(window: &Window) -> Option<isize> {
-    match window.window_handle().ok()?.as_raw() {
-        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
-        _ => None,
     }
 }
 
@@ -280,11 +269,11 @@ impl Program {
         let full = settings.fullscreen && !self.windowed;
         let attributes = Window::default_attributes()
             .with_title("DJ Clone")
-            .with_window_icon(icon())
+            .with_window_icon(shell::icon())
             .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 800.0))
             .with_visible(false)
             .with_fullscreen(full.then_some(Fullscreen::Borderless(None)));
-        let window = Arc::new(events.create_window(attributes).context("could not open a window")?);
+        let window = Arc::new(events.create_window(shell::named(attributes)).context("could not open a window")?);
         let handle = handle(&window).context("the window has no handle")?;
         djc_platform::set_background(handle, Some(loading::BACKGROUND));
         window.set_visible(true);
@@ -441,7 +430,7 @@ fn run() -> anyhow::Result<()> {
         log::info!("a newer version has replaced this one");
         return Ok(());
     }
-    let events = EventLoop::new()?;
+    let events = shell::event_loop()?;
     djc_platform::boost_frame_thread();
     let mut program = Program { root, windowed, demo, stage: Stage::Closed, error: None };
     events.run_app(&mut program)?;

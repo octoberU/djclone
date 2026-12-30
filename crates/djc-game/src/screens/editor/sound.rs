@@ -12,6 +12,7 @@ use djc_edit::moves::stems;
 use djc_edit::{Document, Project, Saved, Source, Timed, Vocals};
 use djc_mix::{Bake, Ears, Export, Materials, State, StemFiles, Want, bake, is_baked, plan, wanted, wanted_with};
 use djc_ui::{Canvas, Rect, rgba};
+use std::path::MAIN_SEPARATOR;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 
@@ -348,7 +349,7 @@ impl Editor {
         match done {
             Ok(path) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                self.tell(format!("Exported to exports\\{name}"), theme::GREEN);
+                self.tell(format!("Exported to exports{MAIN_SEPARATOR}{name}"), theme::GREEN);
                 if let Some(t) = &mut self.toast {
                     t.left = 8.0;
                 }

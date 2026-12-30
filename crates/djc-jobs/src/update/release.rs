@@ -13,6 +13,8 @@ const LATEST: &str = "https://api.github.com/repos/octoberU/djclone/releases/lat
 const DOWNLOADS: &str = "https://github.com/octoberU/djclone/releases/download/";
 /// For downloads by hand.
 pub const PAGE: &str = "https://github.com/octoberU/djclone/releases/latest";
+/// How the zip for this system starts. Older versions look for the first of these, and refuse a release with two of them.
+pub const NAME: &str = if cfg!(windows) { "DJ-Clone-" } else { "DJClone-linux-x64-" };
 /// Bytes of an answer. A usual one has a few thousand.
 const LONGEST: u64 = 4 << 20;
 /// Bytes of the zip. It has about 45 million.
@@ -93,7 +95,7 @@ fn read(text: &[u8], downloads: &str) -> anyhow::Result<Option<Release>> {
     }
     let version = answer.tag_name.strip_prefix('v').and_then(version);
     let version = version.with_context(|| format!("{} is not a version", answer.tag_name))?;
-    let mut zips = answer.assets.into_iter().filter(|a| a.name.starts_with("DJ-Clone-") && a.name.ends_with(".zip"));
+    let mut zips = answer.assets.into_iter().filter(|a| a.name.starts_with(NAME) && a.name.ends_with(".zip"));
     // The build adds it a while after a release that was made by hand.
     let zip = zips.next().context("the release has no zip file yet")?;
     ensure!(zips.next().is_none(), "the release has more than one zip file");
@@ -138,9 +140,9 @@ mod tests {
         let mut v = serde_json::json!({
             "tag_name": "v0.2.0", "draft": false, "prerelease": false, "name": "DJ Clone", "body": null,
             "assets": [{
-                "name": "DJ-Clone-0.2.0-20270101-1200.zip", "size": 45_000_000, "state": "uploaded",
+                "name": format!("{NAME}0.2.0-20270101-1200.zip"), "size": 45_000_000, "state": "uploaded",
                 "digest": format!("sha256:{}", "aB".repeat(32)),
-                "browser_download_url": format!("{DOWNLOADS}v0.2.0/DJ-Clone-0.2.0-20270101-1200.zip"),
+                "browser_download_url": format!("{DOWNLOADS}v0.2.0/{NAME}0.2.0-20270101-1200.zip"),
             }],
         });
         change(&mut v);
@@ -153,7 +155,18 @@ mod tests {
         assert_eq!((found.version, found.name().as_str()), ([0, 2, 0], "0.2.0"));
         let file = found.package.unwrap();
         assert_eq!((file.name.as_str(), file.size, file.sha256), ("0.2.0.zip", 45_000_000, "ab".repeat(32)));
-        assert!(file.url.ends_with("v0.2.0/DJ-Clone-0.2.0-20270101-1200.zip"));
+        assert!(file.url.ends_with("-0.2.0-20270101-1200.zip"));
+    }
+
+    #[test]
+    fn a_release_can_have_files_for_other_systems() {
+        let more = answer(|v| {
+            let mut other = v["assets"][0].clone();
+            other["name"] = if cfg!(windows) { "DJClone-linux-x64-0.2.0.zip" } else { "DJ-Clone-0.2.0.zip" }.into();
+            other["size"] = 1.into();
+            v["assets"].as_array_mut().unwrap().insert(0, other);
+        });
+        assert_eq!(read(&more, DOWNLOADS).unwrap().unwrap().package.unwrap().size, 45_000_000);
     }
 
     #[test]

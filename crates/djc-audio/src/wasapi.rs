@@ -2,6 +2,7 @@
 
 use crate::engine::{OutputInfo, Publisher, Shared};
 use crate::mixer::Mixer;
+use crate::null::run_silent;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::SyncSender;
@@ -296,24 +297,6 @@ pub(crate) fn run(exclusive: bool, mut mixer: Mixer, shared: Arc<Shared>, ready:
         }
         drop(stream);
         watcher.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Runs the mixer for a second without a device, so that songs and menus go on.
-fn run_silent(mixer: &mut Mixer, shared: &Shared, frame: &mut u64) {
-    const RATE: u32 = 48_000;
-    mixer.set_rate(RATE);
-    let (base, start) = (*frame, djc_platform::host_time());
-    let timer = djc_platform::PreciseTimer::new();
-    let mut publisher = Publisher::new();
-    let mut block = [[0f32; 2]; 480];
-    while *frame - base < RATE as u64 && !shared.stop.load(Ordering::Relaxed) {
-        publisher.anchor(mixer.render(&mut block, *frame));
-        *frame += block.len() as u64;
-        let now = djc_platform::host_time();
-        let played = (now - start) * RATE as f64;
-        publisher.flush(shared, now, base as f64 + played, RATE as f64);
-        timer.sleep(((*frame - base) as f64 - played) / RATE as f64);
     }
 }
 

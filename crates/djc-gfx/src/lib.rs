@@ -99,8 +99,8 @@ fn instance(backend: Backends) -> Instance {
 }
 
 /// DirectX 12 has the better control over when frames are shown. Vulkan takes a while to look for its drivers, so it
-/// is only asked if DirectX does not work.
-const BACKENDS: [Backends; 2] = [Backends::DX12, Backends::VULKAN];
+/// is only asked if DirectX does not work. Other systems only have Vulkan.
+const BACKENDS: &[Backends] = if cfg!(windows) { &[Backends::DX12, Backends::VULKAN] } else { &[Backends::VULKAN] };
 
 /// The shader of the 2D shapes takes longest, so it counts as several steps.
 const SHAPES_STEPS: u32 = 5;
@@ -123,7 +123,7 @@ impl Renderer {
         step: Step,
     ) -> Result<Self> {
         let mut last = None;
-        for backend in BACKENDS {
+        for &backend in BACKENDS {
             let instance = instance(backend);
             let found = instance
                 .create_surface(window.clone())
@@ -179,8 +179,9 @@ impl Renderer {
 
     /// Draws to memory only.
     pub fn headless(size: (u32, u32), art: &Path) -> Result<Self> {
-        let find = |b| Ok(adapters(&instance(b), b, None, None)?.swap_remove(0));
-        let adapter = find(BACKENDS[0]).or_else(|_: anyhow::Error| find(BACKENDS[1]))?;
+        let mut found = BACKENDS.iter().map(|&b| adapters(&instance(b), b, None, None));
+        let last = found.next_back().expect("every system has one");
+        let adapter = found.find_map(Result::ok).map_or(last, Ok)?.swap_remove(0);
         Self::build(adapter, TextureFormat::Rgba8Unorm, size, art, &|| {})
     }
 
@@ -628,7 +629,8 @@ fn adapters(
         };
         (!i.name.to_lowercase().contains(&wish), chip != Some((i.vendor, i.device)), kind)
     });
-    ensure!(!all.is_empty(), "no graphics card with DirectX 12 or Vulkan was found");
+    let needed = if cfg!(windows) { "DirectX 12 or Vulkan" } else { "Vulkan" };
+    ensure!(!all.is_empty(), "no graphics card with {needed} was found");
     Ok(all)
 }
 

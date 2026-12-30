@@ -12,7 +12,13 @@ log.workspace = true
 realfft.workspace = true
 rtrb.workspace = true
 symphonia.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 hound.workspace = true

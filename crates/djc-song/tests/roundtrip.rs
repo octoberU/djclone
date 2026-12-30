@@ -66,7 +66,7 @@ fn library_loads_good_songs_and_reports_bad_ones() {
 #[test]
 fn packages_cannot_reach_outside_their_folder() {
     let t = Temp::new("escape");
-    for bad in ["../secret.flac", "C:/Windows/x.wav", "/etc/passwd", ""] {
+    for bad in ["../secret.flac", "C:/Windows/x.wav", "/etc/passwd", "", "..\\secret.flac", "\\\\server\\x"] {
         let mut f = song_file();
         f.audio.green = Some(bad.into());
         write_json(&t.0.join("s/song.json"), &f).unwrap();

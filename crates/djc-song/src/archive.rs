@@ -238,6 +238,15 @@ impl Packer {
 
     /// `squeeze` deflates it. Not worth it for audio that is compressed already.
     pub fn add(&mut self, name: &str, bytes: &[u8], squeeze: bool) -> Result<()> {
+        self.file(name, bytes, squeeze, 0)
+    }
+
+    /// Unpacked on Linux, it can be started.
+    pub fn add_program(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.file(name, bytes, true, 0o100755 << 16)
+    }
+
+    fn file(&mut self, name: &str, bytes: &[u8], squeeze: bool, attributes: u32) -> Result<()> {
         let crc = crc32fast::hash(bytes);
         let packed = if squeeze {
             let mut e = DeflateEncoder::new(vec![], flate2::Compression::default());
@@ -247,15 +256,16 @@ impl Packer {
             None
         };
         let body = packed.as_deref().unwrap_or(bytes);
-        self.entry(name, if packed.is_some() { 8 } else { 0 }, crc, body, bytes.len())
+        self.entry(name, if packed.is_some() { 8 } else { 0 }, crc, body, bytes.len(), attributes)
     }
 
     /// Only needed for empty folders.
     pub fn add_folder(&mut self, name: &str) -> Result<()> {
-        self.entry(&format!("{}/", name.trim_end_matches('/')), 0, 0, &[], 0)
+        self.entry(&format!("{}/", name.trim_end_matches('/')), 0, 0, &[], 0, 0x10)
     }
 
-    fn entry(&mut self, name: &str, method: u16, crc: u32, body: &[u8], size: usize) -> Result<()> {
+    /// `attributes` are 0x10 for folders, and the rights on Linux in the upper half.
+    fn entry(&mut self, name: &str, method: u16, crc: u32, body: &[u8], size: usize, attributes: u32) -> Result<()> {
         let large = |_| Error::other("the zip file would be larger than 4 GB");
         let (at, packed, size) = (
             u32::try_from(self.at).map_err(large)?,
@@ -283,11 +293,13 @@ impl Packer {
         self.at += (head.len() + body.len()) as u64;
 
         self.table.extend(CENTRAL.to_le_bytes());
-        self.table.extend(20u16.to_le_bytes());
+        // The rights only count if the file comes from Unix (3).
+        let system = if attributes >> 16 != 0 { 3 << 8 } else { 0u16 };
+        self.table.extend((system | 20).to_le_bytes());
         self.table.extend(&common);
-        // Comment length, disk, internal attributes. The external ones only mark folders (0x10).
+        // Comment length, disk, internal attributes.
         self.table.extend([0; 6]);
-        self.table.extend(if name.ends_with('/') { 0x10u32 } else { 0 }.to_le_bytes());
+        self.table.extend(attributes.to_le_bytes());
         self.table.extend(at.to_le_bytes());
         self.table.extend(name.as_bytes());
         self.count = self.count.checked_add(1).ok_or_else(|| Error::other("too many files for one zip file"))?;

@@ -15,7 +15,7 @@ fn main() {
     std::fs::create_dir_all(root.join("external")).unwrap();
     let tools = Tools::find(root);
     let name = args.get(1).cloned().unwrap_or_default();
-    let kit = Kit::ALL.into_iter().find(|k| format!("{k:?}") == name).unwrap_or_else(|| setup().kit(&tools));
+    let kit = Kit::ALL.iter().copied().find(|k| format!("{k:?}") == name).unwrap_or_else(|| setup().kit(&tools));
     println!("{kit:?}: {:?}", need(&tools, kit));
     if name == "remove" {
         setup().remove(&tools)

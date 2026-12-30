@@ -21,26 +21,74 @@ pub fn digits() -> Paint {
         .glow(8.0, rgba(0x1f6cff, 0.3))
 }
 
-/// Loads the menu fonts. `assets/fonts/bold.ttf`, `regular.ttf` and `poster.ttf` win over the Windows ones.
+/// Files in the font folder of Windows, best first.
+#[cfg(windows)]
+mod files {
+    pub const BOLD: &[&str] = &["trebucbd.ttf", "corbelb.ttf", "segoeuib.ttf", "arialbd.ttf"];
+    pub const REGULAR: &[&str] = &["trebuc.ttf", "corbel.ttf", "segoeui.ttf", "arial.ttf"];
+    pub const POSTER: &[&str] = &["impact.ttf", "bahnschrift.ttf", "trebucbd.ttf", "arialbd.ttf"];
+    /// For Japanese, Chinese and Korean.
+    pub const FALLBACK: &[&str] = &["YuGothB.ttc", "meiryob.ttc", "msgothic.ttc", "msyhbd.ttc", "malgunbd.ttf"];
+}
+
+/// Files that most distributions have or offer, best first, and then whatever fontconfig finds.
+#[cfg(target_os = "linux")]
+mod files {
+    pub const BOLD: &[&str] = &[
+        "trebucbd.ttf",
+        "OpenSans-Bold.ttf",
+        "NotoSans-Bold.ttf",
+        "LiberationSans-Bold.ttf",
+        "DejaVuSansCondensed-Bold.ttf",
+        "DejaVuSans-Bold.ttf",
+        "sans:bold",
+    ];
+    pub const REGULAR: &[&str] = &[
+        "trebuc.ttf",
+        "OpenSans-Regular.ttf",
+        "NotoSans-Regular.ttf",
+        "LiberationSans-Regular.ttf",
+        "DejaVuSansCondensed.ttf",
+        "DejaVuSans.ttf",
+        "sans",
+    ];
+    pub const POSTER: &[&str] = &[
+        "impact.ttf",
+        "Anton-Regular.ttf",
+        "Oswald-Bold.ttf",
+        "OpenSans-CondBold.ttf",
+        "NotoSans-CondensedExtraBold.ttf",
+        "LiberationSansNarrow-Bold.ttf",
+        "DejaVuSansCondensed-Bold.ttf",
+        "LiberationSans-Bold.ttf",
+        "DejaVuSans-Bold.ttf",
+        "sans:bold:width=75",
+    ];
+    /// For Japanese, Chinese and Korean.
+    pub const FALLBACK: &[&str] = &[
+        "NotoSansCJK-Bold.ttc",
+        "NotoSansCJKjp-Bold.otf",
+        "wqy-microhei.ttc",
+        "DroidSansFallbackFull.ttf",
+        "sans:lang=ja",
+    ];
+}
+
+/// Loads the menu fonts. `assets/fonts/bold.ttf`, `regular.ttf` and `poster.ttf` win over those of the system.
 pub fn fonts(root: &Path) -> anyhow::Result<Fonts> {
-    let system = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or("C:/Windows".into())).join("Fonts");
+    let find = |own: &Path, names: &[&str]| {
+        std::fs::read(own).ok().or_else(|| names.iter().find_map(|n| djc_platform::font(n)))
+    };
+    let folder = root.join("assets/fonts");
     let pick = |own: &str, names: &[&str]| {
-        let files = std::iter::once(root.join("assets/fonts").join(own)).chain(names.iter().map(|n| system.join(n)));
-        files
-            .into_iter()
-            .find_map(|f| std::fs::read(f).ok())
+        find(&folder.join(own), names)
             .ok_or_else(|| anyhow::anyhow!("no usable font found; put one at assets/fonts/{own}"))
     };
-    let bold = pick("bold.ttf", &["trebucbd.ttf", "corbelb.ttf", "segoeuib.ttf", "arialbd.ttf"])?;
-    let regular = pick("regular.ttf", &["trebuc.ttf", "corbel.ttf", "segoeui.ttf", "arial.ttf"])?;
-    let poster = pick("poster.ttf", &["impact.ttf", "bahnschrift.ttf", "trebucbd.ttf", "arialbd.ttf"])?;
-    // For Japanese, Chinese and Korean.
-    let own = root.join("assets/fonts/fallback.ttf");
-    let fallback = move || {
-        std::iter::once(own.clone())
-            .chain(["YuGothB.ttc", "meiryob.ttc", "msgothic.ttc", "msyhbd.ttc", "malgunbd.ttf"].map(|n| system.join(n)))
-            .find_map(|f| std::fs::read(f).ok())
-    };
+    let bold = pick("bold.ttf", files::BOLD)?;
+    let regular = pick("regular.ttf", files::REGULAR)?;
+    let poster = pick("poster.ttf", files::POSTER)?;
+    let own = folder.join("fallback.ttf");
+    let fallback = move || find(&own, files::FALLBACK);
     Fonts::new(&bold, &regular, &poster, Some(Box::new(fallback)))
         .map_err(|e| anyhow::anyhow!("font could not be read: {e}"))
 }

@@ -20,7 +20,12 @@ mod sinc;
 mod store;
 mod stretch;
 mod tags;
-mod wasapi;
+
+/// The sound output of the system. `run` plays the mixer until it is told to stop, and also stands in when there is no
+/// device.
+#[cfg_attr(windows, path = "wasapi.rs")]
+#[cfg_attr(target_os = "linux", path = "alsa.rs")]
+mod device;
 
 pub use clip::Clip;
 pub use clock::SongClock;

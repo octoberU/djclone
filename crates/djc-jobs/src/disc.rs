@@ -3,19 +3,30 @@
 use crate::Work;
 use anyhow::{Context, Result, ensure};
 use djc_audio::{Clip, Music};
-use djc_platform::{Sha256, Tool, Web};
+use djc_platform::{Sha256, Tool, Web, allow_start};
 use djc_song::{Archive, SampleCue, Source};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-const URL: &str = "https://github.com/vgmstream/vgmstream/releases/download/r2168/vgmstream-win64.zip";
-const SHA: &str = "692d45070852a35c1fa42726aa3c9de528e44eec925d37d99b1074256b99a229";
+#[cfg(windows)]
+mod source {
+    pub const URL: &str = "https://github.com/vgmstream/vgmstream/releases/download/r2168/vgmstream-win64.zip";
+    pub const SHA: &str = "692d45070852a35c1fa42726aa3c9de528e44eec925d37d99b1074256b99a229";
+    pub const PROGRAM: &str = "vgmstream-cli.exe";
+}
+#[cfg(target_os = "linux")]
+mod source {
+    pub const URL: &str = "https://github.com/vgmstream/vgmstream/releases/download/r2168/vgmstream-linux.zip";
+    pub const SHA: &str = "2dfdfddda68e0e36e62f20dc050a4e45f4bc3318c7efeadf8a063df646d57c84";
+    pub const PROGRAM: &str = "vgmstream-cli";
+}
+use source::{PROGRAM, SHA, URL};
 
 fn decoder(home: &Path) -> Result<PathBuf> {
     let folder = home.join("vgmstream-r2168");
-    let exe = folder.join("vgmstream-cli.exe");
+    let exe = folder.join(PROGRAM);
     if exe.is_file() {
         return Ok(exe);
     }
@@ -40,7 +51,8 @@ fn decoder(home: &Path) -> Result<PathBuf> {
         ensure!(Path::new(name).file_name().and_then(|x| x.to_str()) == Some(name), "invalid decoder filename");
         std::fs::write(bin.join(name), archive.read(name)?)?;
     }
-    ensure!(bin.join("vgmstream-cli.exe").is_file(), "missing decoder");
+    ensure!(bin.join(PROGRAM).is_file(), "missing decoder");
+    allow_start(&bin.join(PROGRAM))?;
     if let Err(e) = std::fs::rename(&bin, &folder)
         && !exe.is_file()
     {
@@ -61,8 +73,7 @@ pub fn disc_music(
     static ONE: Mutex<()> = Mutex::new(());
     let _guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
     ensure!(wanted(), "cancelled");
-    let home =
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("missing LocalAppData")?).join("DJ Clone/decoders");
+    let home = djc_platform::local_data().context("there is no folder for the decoder")?.join("DJ Clone/decoders");
     let exe = decoder(&home).context("Disc playback needs vgmstream. Connect to the internet for the first play")?;
     ensure!(wanted(), "cancelled");
     let temp = Work::new(&home, &format!("playing-{}", std::process::id()))?;

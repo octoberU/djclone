@@ -3,6 +3,7 @@
 
 use crate::dist::{File, NAME, compile, files, install, pack, stamp};
 use anyhow::{Context, Result, ensure};
+use djc_jobs::update::{NAME as UPDATE, PROGRAM};
 use djc_platform::Sha256;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -37,7 +38,7 @@ pub fn run() -> Result<()> {
     ensure!(root.join("assets/art").is_dir(), "run this in the project folder");
     let server = TcpListener::bind(ADDRESS).context("is this already running?")?;
     let folder = root.join("target/update-test");
-    let zip = folder.join("DJ-Clone-0.0.2.zip");
+    let zip = folder.join(format!("{UPDATE}0.0.2.zip"));
     let build = stamp(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
     let version = |number: &str| -> Result<Vec<File>> {
         let version = format!("{number} build {build}");
@@ -46,7 +47,7 @@ pub fn run() -> Result<()> {
     pack(&zip, &version("0.0.2")?)?;
     let game = folder.join(NAME);
     ensure!(install(&game, &version("0.0.1")?)?, "the game is still running from {}", game.display());
-    println!("Start {}", game.join(format!("{NAME}.exe")).display());
+    println!("Start {}", game.join(PROGRAM).display());
     serve(&server, &zip)
 }
 
@@ -57,8 +58,8 @@ fn serve(server: &TcpListener, zip: &Path) -> Result<()> {
     let release = serde_json::json!({
         "tag_name": "v0.0.2", "draft": false, "prerelease": false, "body": NOTES,
         "assets": [{
-            "name": "DJ-Clone-0.0.2.zip", "size": zip.len(), "digest": format!("sha256:{}", hash.finish()?),
-            "browser_download_url": format!("http://{ADDRESS}/DJ-Clone-0.0.2.zip"),
+            "name": format!("{UPDATE}0.0.2.zip"), "size": zip.len(), "digest": format!("sha256:{}", hash.finish()?),
+            "browser_download_url": format!("http://{ADDRESS}/{UPDATE}0.0.2.zip"),
         }],
     });
     let release = serde_json::to_vec(&release)?;

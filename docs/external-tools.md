@@ -19,6 +19,8 @@ The editor runs two programs in the background. Both are optional, and too large
 | AMD RX 7000 and 9000 | UVR for AMD | Processor | 4.4 GB |
 | Older AMD, or Intel Arc | UVR with DirectML | Processor | 1.6 GB |
 
+On Linux there is no DirectML, so older AMD cards and Intel Arc use the processor. The AMD set also covers the RX 6800 and 6900. UVR for Linux is new, and its author has not tried the builds for AMD and RTX 50 on such cards. The downloads are 6.3, 6.1, 3.7 and 7.0 GB, because PyTorch needs CUDA as separate packages there.
+
 On the processor, 60 seconds of music took 64 s on a Ryzen AI 9 HX 370, and 21 s on an RTX 5080. The tempo was the same. PyTorch for AMD on Windows needs Python 3.12, and Mapperatorinator recommends 3.10.
 
 ## Where they are
@@ -26,9 +28,9 @@ On the processor, 60 seconds of music took 64 s on a Ryzen AI 9 HX 370, and 21 s
 The first of these folders that exists:
 
 1. `external` next to the game or in a folder above it, like in this project
-2. `%LOCALAPPDATA%\DJ Clone\tools`, created by the download
+2. `%LOCALAPPDATA%\DJ Clone\tools`, or `~/.local/share/DJ Clone/tools` on Linux, created by the download
 
-If UVR 6 is already installed on the computer, that one is used, and only its model is downloaded.
+If UVR 6 is already installed on the computer (on Linux: in `~/UVR6`), that one is used, and only its model is downloaded.
 
 | In that folder | |
 | --- | --- |
@@ -41,7 +43,7 @@ If UVR 6 is already installed on the computer, that one is used, and only its mo
 
 ## Downloading
 
-- `djc-jobs/tools.json` has the address, size and SHA-256 of every file. They come from the publishers of the programs, and nothing is used before its checksum is right.
+- `djc-jobs/tools.json` and `tools-linux.json` have the address, size and SHA-256 of every file. They come from the publishers of the programs, and nothing is used before its checksum is right.
 - A `.part` file continues where it ended after a pause, a lost connection or closing the game. After a power cut, up to 16 MB are downloaded again.
 - `download.json` remembers the set, and whether to go on by itself the next time the game starts.
 - Beats are unpacked into `unfinished/`, tried on a few clicks, and then moved into place. `uvr-unfinished` exists while the UVR installer runs. A half-installed tool is never used.

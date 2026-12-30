@@ -8,7 +8,7 @@ use crate::street::Spot;
 use crate::theme;
 use crate::widgets::{Look, button, dialog};
 use djc_edit::Entry;
-use djc_platform::Recycling;
+use djc_platform::{BIN, Recycling};
 use djc_ui::anim::{Ease, Timeline};
 use djc_ui::{Align, Canvas, Color, Face, Key, Mods, Rect, rgb, vec2};
 
@@ -79,7 +79,7 @@ impl EditList {
         // For a song in a zip, the whole zip.
         let what = entry.zip().unwrap_or(&entry.dir).to_path_buf();
         if cx.offline {
-            // Tests must not use the real Recycle Bin.
+            // Tests must not use the real bin.
             let bin = cx.root.join("deleted");
             let moved = std::fs::create_dir_all(&bin).and_then(|_| std::fs::rename(&what, bin.join(&entry.id)));
             self.deleted(cx, &entry, moved.map_err(|e| e.to_string()));
@@ -95,7 +95,7 @@ impl EditList {
         self.list.index = self.list.index.min(self.entries.len());
         cx.library = djc_song::Library::for_game(&songs);
         self.message = Some(match done {
-            Ok(()) => (format!("\u{201c}{}\u{201d} is in the Recycle Bin.", entry.title), theme::LIME),
+            Ok(()) => (format!("\u{201c}{}\u{201d} is in the {BIN}.", entry.title), theme::LIME),
             Err(e) => (format!("\u{201c}{}\u{201d} could not be deleted: {e}", entry.title), theme::RED),
         });
     }
@@ -134,7 +134,7 @@ impl EditList {
             color = *tone;
             lines = vec![words.clone()];
         } else if let Some((e, _)) = &self.deleting {
-            lines = vec![format!("Moving \u{201c}{}\u{201d} to the Recycle Bin...", e.title)];
+            lines = vec![format!("Moving \u{201c}{}\u{201d} to the {BIN}...", e.title)];
         }
         let mut y = 734.0;
         if let Some(title) = title {
@@ -307,7 +307,7 @@ impl Screen for EditList {
                 .and_then(|z| z.file_name())
                 .map_or_else(|| e.title.clone(), |n| n.to_string_lossy().into_owned());
             let words =
-                format!("\u{201c}{}\u{201d} goes to the Recycle Bin.", cx.fonts.fit(Face::Regular, &what, 28.0, 640.0));
+                format!("\u{201c}{}\u{201d} goes to the {BIN}.", cx.fonts.fit(Face::Regular, &what, 28.0, 640.0));
             match dialog(c, cx, "Delete this song?", &words, &["DELETE", "KEEP"]) {
                 Some(0) => self.delete(cx),
                 Some(_) => self.asking = None,
