@@ -13,8 +13,8 @@ const LATEST: &str = "https://api.github.com/repos/octoberU/djclone/releases/lat
 const DOWNLOADS: &str = "https://github.com/octoberU/djclone/releases/download/";
 /// For downloads by hand.
 pub const PAGE: &str = "https://github.com/octoberU/djclone/releases/latest";
-/// How the zip for this system starts. Older versions look for the first of these, and refuse a release with two of them.
-pub const NAME: &str = if cfg!(windows) { "DJ-Clone-" } else { "DJClone-linux-x64-" };
+/// How the zip for this system ends. A release has one for every system.
+const ENDING: &str = if cfg!(windows) { "-Windows.zip" } else { "-Linux.zip" };
 /// Bytes of an answer. A usual one has a few thousand.
 const LONGEST: u64 = 4 << 20;
 /// Bytes of the zip. It has about 45 million.
@@ -61,6 +61,12 @@ struct Asset {
     browser_download_url: String,
 }
 
+/// What the zip with a version is called. Only the one for Windows starts with `DJ-Clone-`: versions up to 0.2.1 refuse
+/// a release with two of those.
+pub fn file_name(version: &str) -> String {
+    format!("{}-{version}{ENDING}", if cfg!(windows) { "DJ-Clone" } else { "DJClone" })
+}
+
 /// The number in `0.1.0 build 20261225-0021`, or in a tag without its `v`. Nothing for versions like `1.0.0-beta`.
 pub fn version(text: &str) -> Option<Version> {
     let mut parts = text.split(' ').next()?.split('.').map(|p| {
@@ -95,7 +101,7 @@ fn read(text: &[u8], downloads: &str) -> anyhow::Result<Option<Release>> {
     }
     let version = answer.tag_name.strip_prefix('v').and_then(version);
     let version = version.with_context(|| format!("{} is not a version", answer.tag_name))?;
-    let mut zips = answer.assets.into_iter().filter(|a| a.name.starts_with(NAME) && a.name.ends_with(".zip"));
+    let mut zips = answer.assets.into_iter().filter(|a| a.name.ends_with(ENDING));
     // The build adds it a while after a release that was made by hand.
     let zip = zips.next().context("the release has no zip file yet")?;
     ensure!(zips.next().is_none(), "the release has more than one zip file");
@@ -140,9 +146,9 @@ mod tests {
         let mut v = serde_json::json!({
             "tag_name": "v0.2.0", "draft": false, "prerelease": false, "name": "DJ Clone", "body": null,
             "assets": [{
-                "name": format!("{NAME}0.2.0-20270101-1200.zip"), "size": 45_000_000, "state": "uploaded",
+                "name": file_name("0.2.0"), "size": 45_000_000, "state": "uploaded",
                 "digest": format!("sha256:{}", "aB".repeat(32)),
-                "browser_download_url": format!("{DOWNLOADS}v0.2.0/{NAME}0.2.0-20270101-1200.zip"),
+                "browser_download_url": format!("{DOWNLOADS}v0.2.0/{}", file_name("0.2.0")),
             }],
         });
         change(&mut v);
@@ -155,16 +161,22 @@ mod tests {
         assert_eq!((found.version, found.name().as_str()), ([0, 2, 0], "0.2.0"));
         let file = found.package.unwrap();
         assert_eq!((file.name.as_str(), file.size, file.sha256), ("0.2.0.zip", 45_000_000, "ab".repeat(32)));
-        assert!(file.url.ends_with("-0.2.0-20270101-1200.zip"));
+        assert!(file.url.ends_with(&file_name("0.2.0")));
+        assert_eq!(file_name("0.2.0").starts_with("DJ-Clone-"), cfg!(windows), "older versions take only this one");
     }
 
     #[test]
     fn a_release_can_have_files_for_other_systems() {
         let more = answer(|v| {
-            let mut other = v["assets"][0].clone();
-            other["name"] = if cfg!(windows) { "DJClone-linux-x64-0.2.0.zip" } else { "DJ-Clone-0.2.0.zip" }.into();
-            other["size"] = 1.into();
-            v["assets"].as_array_mut().unwrap().insert(0, other);
+            let here = v["assets"][0].clone();
+            for name in ["DJ-Clone-0.2.0-Windows.zip", "DJClone-0.2.0-Linux.zip", "DJClone-0.2.0-Mac.zip"] {
+                let mut other = here.clone();
+                (other["name"], other["size"]) = (name.into(), 1.into());
+                if other["name"] != here["name"] {
+                    v["assets"].as_array_mut().unwrap().insert(0, other);
+                }
+            }
+            assert_eq!(v["assets"].as_array().unwrap().len(), 3);
         });
         assert_eq!(read(&more, DOWNLOADS).unwrap().unwrap().package.unwrap().size, 45_000_000);
     }

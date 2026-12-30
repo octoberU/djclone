@@ -6,7 +6,7 @@ mod release;
 #[cfg(target_os = "linux")]
 pub use install::RULE;
 pub use install::{PROGRAM, owns};
-pub use release::{NAME, PAGE, Release, version};
+pub use release::{PAGE, Release, file_name, version};
 
 use crate::fetch::{News, fetch};
 use crate::{Job, Progress};

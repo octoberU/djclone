@@ -43,7 +43,7 @@ pub fn make() -> Result<()> {
 
     let dist = root.join("dist");
     std::fs::create_dir_all(&dist)?;
-    let zip = dist.join(format!("{}{}-{build}.zip", update::NAME, env!("CARGO_PKG_VERSION")));
+    let zip = dist.join(update::file_name(env!("CARGO_PKG_VERSION")));
     pack(&zip, &files)?;
     if let Err(e) = private.check(&zip.display().to_string(), &read(&zip)?) {
         std::fs::remove_file(&zip)?;

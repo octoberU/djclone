@@ -14,7 +14,7 @@ cargo run --release
 cargo run -p djc-tools -- dist
 ```
 
-makes `dist/DJClone-linux-x64-….zip`. It runs on systems with the same C library or a newer one, so the package for others is built in Ubuntu 22.04.
+makes `dist/DJClone-<version>-Linux.zip`. It runs on systems with the same C library or a newer one, so the package for others is built in Ubuntu 22.04.
 
 ## On Windows, with Docker
 
