@@ -87,6 +87,8 @@ impl Autoplay {
             }
             self.at = self.at.max(t);
         }
+        let ahead = self.bot[self.next..].iter().filter(|_| playing);
+        self.highway.arming = crate::rub::arming(ahead, &self.session);
         self.highway.update(dt, &self.session);
         self.hud.update(dt, &self.session);
         events

@@ -1,11 +1,45 @@
 //! Moves the platter for the bot, so its scratches are heard.
 
 use djc_audio::AudioEngine;
-use djc_core::{CompiledNote, Lane, NoteKind, Phase, ScratchDir, Session};
+use djc_core::{Action, CompiledNote, Input, Lane, NoteKind, Phase, ScratchDir, Session};
 use std::f64::consts::{PI, TAU};
 
 /// The scratch note being played now, by the player or the bot.
 pub fn scratching(s: &Session) -> Option<&CompiledNote> {
+    playing(s).map(|i| &s.chart.notes[i])
+}
+
+/// The scratch note being played now, but only while its strokes count.
+pub fn scoring(s: &Session) -> Option<&CompiledNote> {
+    let i = playing(s)?;
+    let n = &s.chart.notes[i];
+    // Nothing is judged in a free scratch.
+    if n.kind.dir().is_none() {
+        return Some(n);
+    }
+    let done = &s.note(i).steps;
+    let now = n.steps[1..done.len()].partition_point(|&t| t <= s.time());
+    // The stroke before keeps it going until the next one is due.
+    (done[now] || (now > 0 && done[now - 1])).then_some(n)
+}
+
+/// Lanes that a bot with these inputs ahead of it is about to press.
+pub fn arming<'a>(ahead: impl Iterator<Item = &'a Input>, s: &Session) -> [bool; 3] {
+    let mut lanes = [false; 3];
+    for i in ahead.take_while(|i| i.time < s.time() + 0.1) {
+        if let Action::Down(lane) = i.action {
+            lanes[lane.index()] = true;
+        }
+    }
+    lanes
+}
+
+/// Platter speed of the bot.
+pub fn pace(s: &Session) -> f32 {
+    scratching(s).map_or(0.0, |n| speed(n, s.time()))
+}
+
+fn playing(s: &Session) -> Option<usize> {
     let now = s.time();
     let from = s.chart.notes.partition_point(|n| n.start < now - 20.0);
     // A previous arrow stays active for late input, and the next one can
@@ -17,12 +51,12 @@ pub fn scratching(s: &Session) -> Option<&CompiledNote> {
             continue;
         }
         if n.start <= now && now < n.end {
-            return Some(n);
+            return Some(from + i);
         }
         let gap = (n.start - now).max(now - n.end);
         if gap < distance {
             distance = gap;
-            closest = Some(n);
+            closest = Some(from + i);
         }
     }
     closest
@@ -125,8 +159,29 @@ mod tests {
     }
 
     #[test]
+    fn only_strokes_that_count_are_scoring() {
+        let kind = NoteKind::Scratch { len: PPQ, step: PPQ / 4, dir: ScratchDir::Up };
+        let chart = Chart { notes: vec![Note { tick: 2 * PPQ, lane: Lane::Blue, kind }], ..Default::default() };
+        // 120 BPM: from 1 s, four strokes of 0.125 s.
+        let chart = std::sync::Arc::new(chart.compile(&TempoMap::constant(120.0, 0.0)).unwrap());
+        let play = |inputs: &[(f64, Action)], t: f64| {
+            let mut s = Session::new(chart.clone(), Rules::default());
+            inputs.iter().for_each(|&(time, action)| s.input(Input { time, action }));
+            s.advance(t);
+            (scratching(&s).is_some(), scoring(&s).is_some())
+        };
+        let down = (1.0, Action::Down(Lane::Blue));
+        let (up, back) = ((1.03, Action::Motion(4)), (1.03, Action::Motion(-4)));
+        assert_eq!(play(&[down], 1.05), (true, false), "only held");
+        assert_eq!(play(&[down, back], 1.05), (true, false), "the wrong way");
+        assert_eq!(play(&[up], 1.05), (false, false), "without the button");
+        assert_eq!(play(&[down, up], 1.05), (true, true));
+        assert_eq!(play(&[down, up], 1.15), (true, true), "the next stroke can still come");
+        assert_eq!(play(&[down, up], 1.30), (true, false), "a stroke was left out");
+    }
+
+    #[test]
     fn closely_spaced_arrows_drive_the_platter_in_turn() {
-        use djc_core::{Action, Input};
         let len = PPQ / 8;
         let notes = (0..5)
             .map(|i| {

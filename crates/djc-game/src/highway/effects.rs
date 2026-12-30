@@ -81,6 +81,7 @@ struct Wedge {
 
 const WAVE: f32 = 0.42;
 const WEDGE: f32 = 0.22;
+const FLARE: f32 = 0.15;
 /// Cap on particles, to protect the frame rate.
 const MOST: usize = 500;
 
@@ -120,7 +121,19 @@ impl Contact {
     }
 }
 
+/// The glow over the near end of a scratch strip, while the player is on it.
+#[derive(Default)]
+struct Heat {
+    /// At half as soon as the strip arrives, then follows the speed of the hand up to 1.
+    level: f32,
+    /// Distance turned. It moves the flames, so they stand still and go back with the hand.
+    turned: f32,
+    /// 1 right after a stroke has scored, a little less when the strip arrives.
+    flare: f32,
+}
+
 pub struct Effects {
+    heat: [Heat; 2],
     particles: Vec<Particle>,
     contact: [Contact; 2],
     bolts: Vec<Bolt>,
@@ -133,6 +146,7 @@ pub struct Effects {
 impl Default for Effects {
     fn default() -> Self {
         Self {
+            heat: Default::default(),
             contact: Default::default(),
             particles: vec![],
             bolts: vec![],
@@ -147,6 +161,7 @@ impl Default for Effects {
 impl Effects {
     pub fn update(&mut self, dt: f32) {
         self.contact.iter_mut().for_each(|s| s.update(dt));
+        self.heat.iter_mut().for_each(|h| h.flare = (h.flare - dt / FLARE).max(0.0));
         for p in &mut self.particles {
             p.angle += p.spin * dt;
             p.age += dt;
@@ -208,6 +223,7 @@ impl Effects {
         self.sparks(at, side, dir, color, 7, 1.0);
         self.spray(radius, side, dir, color);
         self.contact[usize::from(side > 0.0)].intensity = 1.0;
+        self.heat[usize::from(side > 0.0)].flare = 1.0;
         self.embers(radius, dir, color, 10);
     }
 
@@ -343,6 +359,22 @@ impl Effects {
         self.dice = d;
     }
 
+    /// Call every frame with the speed of the platter, or nothing without a strip or after a mistake.
+    pub fn rub(&mut self, side: f32, speed: Option<f32>, dt: f32) {
+        let h = &mut self.heat[usize::from(side > 0.0)];
+        // The first symbol is used up right when the strip arrives.
+        if speed.is_some() && h.level < 0.02 {
+            h.flare = h.flare.max(0.75);
+        }
+        let target = speed.map_or(0.0, |v| 1.0 - 0.5 * (-1.5 * v.abs()).exp());
+        let ease = if target > h.level { 0.010 } else { 0.10 };
+        h.level += (target - h.level) * (1.0 - (-dt / ease).exp());
+        if target == 0.0 && h.level < 0.004 {
+            h.level = 0.0;
+        }
+        h.turned += speed.unwrap_or(0.0) * dt;
+    }
+
     pub fn bolt(&mut self, from: Vec2, to: Vec2, life: f32, color: Color) {
         let seed = self.seed();
         self.bolts.push(Bolt { from, to, color, age: 0.0, life, seed });
@@ -412,6 +444,50 @@ impl Effects {
                 );
             }
         }
+    }
+
+    /// Flames over the near end of a scratch strip. They hide the symbols and the strip where they are used up.
+    pub fn draw_heat(&self, c: &mut Canvas, radius: f32, side: f32, color: Color) {
+        let h = &self.heat[usize::from(side > 0.0)];
+        let power = h.level.max(h.flare);
+        if power <= 0.0 {
+            return;
+        }
+        let (warm, hot) = (color.mix(Color::WHITE, 0.22), color.mix(Color::WHITE, 0.55));
+        // From -1 to 1, different for every flame.
+        let flicker = |i: f32| (h.turned * 27.0 + i * 2.4).sin() * (h.turned * 16.0 - i * 1.1).cos();
+        on_record(c, radius, PLAY_ANGLE, 0.016, |c| {
+            let tall = 95.0 + 140.0 * h.level + 45.0 * h.flare;
+            c.light(vec2(0.0, -34.0), 150.0 + 60.0 * power + 18.0 * flicker(0.0), color.fade(0.34 * power));
+            c.rect(
+                Rect::new(-60.0, -tall, 120.0, tall + 14.0),
+                20.0,
+                Paint::vertical(color.fade(0.0), color.fade(0.38 * power)).soft(12.0).additive(),
+            );
+            // Not additive, so the symbol that just scored is gone behind it.
+            let cover = h.flare.powf(0.6).max(0.45 * h.level);
+            c.rect(
+                Rect::new(-52.0, -98.0, 104.0, 104.0),
+                30.0,
+                Paint::vertical(color.scale(0.8).fade(0.55 * cover), warm.fade(0.9 * cover)).soft(24.0),
+            );
+            for i in 0..9 {
+                let x = (i as f32 - 4.0) * 12.0;
+                let reach = tall * (0.66 + 0.5 * flicker(i as f32)) * (1.0 - 0.005 * x.abs());
+                let paint = Paint::horizontal(hot.fade(0.58 * power), color.fade(0.0)).soft(4.0).additive();
+                c.line(vec2(x, 2.0), vec2(x * 1.08, -reach), 9.0, paint);
+            }
+            // A white core on top, as light alone cannot hide white symbols on a chrome tile. It swells with the hand
+            // and with every stroke, and leaves the next symbol readable.
+            let core = (0.30 + 0.62 * h.level).min(4.0 * h.level).max(h.flare.sqrt());
+            let top = 30.0 + 26.0 * h.level + 20.0 * h.flare + 6.0 * flicker(4.0);
+            let glow = |c: &mut Canvas, half: f32, top: f32, soft: f32, k: f32| {
+                let place = Rect::new(-half, -top, 2.0 * half, top + 12.0);
+                c.rect(place, half, Paint::from(Color::WHITE.fade(k * core)).soft(soft));
+            };
+            glow(c, 38.0, top + 8.0, 34.0, 0.80);
+            glow(c, 25.0, top - 10.0, 18.0, 0.90);
+        });
     }
 
     /// Project onto the top of the scratch tile, following the moving knob
@@ -566,6 +642,23 @@ mod tests {
                 assert!(fx.waves.is_empty() && fx.particles.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn the_glow_follows_the_speed_of_the_hand_on_its_own_side() {
+        let mut fx = Effects::default();
+        let run = |fx: &mut Effects, speed: Option<f32>| {
+            for _ in 0..30 {
+                fx.update(0.01);
+                fx.rub(1.0, speed, 0.01);
+            }
+            fx.heat[1].level
+        };
+        let (still, slow, fast) = (run(&mut fx, Some(0.0)), run(&mut fx, Some(0.45)), run(&mut fx, Some(-2.0)));
+        assert!(0.4 < still && still + 0.1 < slow && slow + 0.1 < fast && fast < 1.0, "{still} {slow} {fast}");
+        assert!(fx.heat[1].turned < 0.0, "the flames go back with the hand");
+        run(&mut fx, None);
+        assert!(run(&mut fx, None) == 0.0 && fx.heat[0].level == 0.0);
     }
 
     #[test]

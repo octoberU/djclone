@@ -102,12 +102,20 @@ pub struct Highway {
     tone: [Tone; 3],
     /// Indices of the chart notes sharing each scratch strip.
     scratches: Vec<Vec<usize>>,
+    /// The note before each one on the same strip.
+    before: Vec<Option<usize>>,
     glitter: f32,
     /// Where the knobs of green and blue were lately, where the crossfader is free. By song time.
     trail: VecDeque<(f64, [f32; 2])>,
     /// How far everything is bathed in euphoria, 0 to 1, and how far in a rewind.
     euphoria: f32,
     rewind: f32,
+    /// Speed of the platter under the player's hand, where 1 is the speed of the song. Without one, the bot's.
+    pub hand: Option<f32>,
+    /// Lanes that the bot is about to press.
+    pub arming: [bool; 3],
+    /// How much later than the session's time a frame is seen, in seconds.
+    pub ahead_of_play: f64,
     /// Whether the record spins back right now.
     pub spinning_back: bool,
     /// Seconds until lightning runs along the edges again.
@@ -140,8 +148,12 @@ impl Highway {
     pub fn new(chart: Arc<Compiled>) -> Self {
         let end = chart.tempo.beat(chart.end) as i32 + 16;
         let beats = (0..end).map(|b| chart.tempo.seconds(b * djc_core::PPQ)).collect();
+        let scratches = scratch_runs(&chart);
+        let mut before = vec![None; chart.notes.len()];
+        scratches.iter().flat_map(|run| run.windows(2)).for_each(|w| before[w[1]] = Some(w[0]));
         Self {
-            scratches: scratch_runs(&chart),
+            scratches,
+            before,
             track: Track::new(&chart),
             cue_source: Default::default(),
             cue_due: None,
@@ -159,6 +171,9 @@ impl Highway {
             trail: VecDeque::new(),
             euphoria: 0.0,
             rewind: 0.0,
+            hand: None,
+            arming: [false; 3],
+            ahead_of_play: 0.0,
             spinning_back: false,
             crawl: 0.0,
             meter: Default::default(),
@@ -465,7 +480,7 @@ impl Highway {
     /// between two frames leaves a visible trace.
     pub fn platter(&mut self, session: &Session) {
         if let Some(dir) = session.platter_direction()
-            && let Some(n) = crate::rub::scratching(session)
+            && let Some(n) = crate::rub::scoring(session)
             && n.kind.dir().is_none_or(|d| d == ScratchDir::Any || d == dir)
         {
             let color = if self.euphoria > 0.5 { palette::SPARK } else { palette::vivid(n.lane) };
@@ -497,6 +512,7 @@ impl Highway {
             self.tone[i].update(dt, state, session.mix_lost() && (away || silent));
         }
         self.platter(session);
+        self.heat(dt, session);
         self.mixing(dt, session);
         let toward = |v: f32, on: bool, up: f32, down: f32| {
             if on { (v + dt / up).min(1.0) } else { (v - dt / down).max(0.0) }
@@ -509,6 +525,56 @@ impl Highway {
             EDGES.iter().for_each(|e| self.fx.crawl(e.0, palette::SPARK));
         }
         self.meter.update(dt, session);
+    }
+
+    /// The scratch whose strip is being used up at the hit line, if the player is on it: the button is down and no
+    /// stroke was left out. This does not wait for the first stroke, or the glow would come after the strip.
+    fn riding(&self, session: &Session, lane: Lane) -> Option<&CompiledNote> {
+        /// Seconds that the first stroke may take.
+        const FIRST: f64 = 0.15;
+        let pressed = session.held(lane) || self.arming[lane.index()];
+        if !pressed || (session.mix_lost() && !session.fader().lane_audible(lane)) {
+            return None;
+        }
+        let all = &self.chart.notes;
+        let (t, seen) = (session.time(), session.time() + self.ahead_of_play);
+        let from = all.partition_point(|n| n.start < seen - self.longest - 1.0);
+        let near = all[from..].iter().enumerate().take_while(|(_, n)| n.start < seen + 1.0);
+        let (i, n, before) =
+            near.map(|(i, n)| (i + from, n)).filter(|(_, n)| n.lane == lane && n.end > seen).find_map(|(i, n)| {
+                let before = self.before[i];
+                let lead = (notes::overhang(n.kind) / (TURN_RATE * self.speed)) as f64;
+                let contact = before.map_or(n.start - lead, |b| all[b].end.min(n.start));
+                (n.kind.scratches() && contact <= seen).then_some((i, n, before))
+            })?;
+        if n.kind.dir().is_none() {
+            return Some(n);
+        }
+        let done = &session.note(i).steps;
+        let now = n.steps[1..done.len()].partition_point(|&s| s <= t);
+        let kept = match (now.checked_sub(1), before) {
+            (Some(last), _) => done[last],
+            (None, Some(b)) => session.note(b).steps.last() == Some(&true),
+            (None, None) => t < n.start + FIRST,
+        };
+        (done[now] || kept).then_some(n)
+    }
+
+    /// Lets a scratch glow from the moment its strip reaches the hit line, and more the faster the platter turns.
+    fn heat(&mut self, dt: f32, session: &Session) {
+        let speed = self.hand.unwrap_or_else(|| crate::rub::pace(session));
+        for lane in [Lane::Green, Lane::Blue] {
+            let on = self.riding(session, lane).filter(|_| !self.spinning_back);
+            let speed = on.and_then(|n| match n.kind.dir() {
+                // Nothing is judged in a free scratch, so only movement counts.
+                None => (speed.abs() > 0.05).then_some(speed),
+                // The hand goes back between two strokes in the same direction.
+                Some(ScratchDir::Up) => Some(speed.max(0.0)),
+                Some(ScratchDir::Down) => Some(speed.min(0.0)),
+                Some(ScratchDir::Any) => Some(speed),
+            });
+            self.fx.rub(away(lane), speed, dt);
+        }
     }
 
     /// Remembers the way of the crossfader where it is free, and lets the lanes that are heard glitter.
@@ -599,6 +665,7 @@ impl Highway {
         self.notes(c, session, now);
         for lane in [Lane::Green, Lane::Blue] {
             let color = if self.euphoria > 0.5 { palette::SPARK } else { palette::vivid(lane) };
+            self.fx.draw_heat(c, self.knob_radius(lane), away(lane), color);
             self.fx.draw_contact(c, self.knob_radius(lane), away(lane), color);
         }
         zones.iter().for_each(|z| zones::arc(c, z));
@@ -1209,6 +1276,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_scratch_glows_from_contact_until_a_stroke_is_left_out() {
+        use djc_core::{Action, Chart, Input, Note, PPQ, Rules, TempoMap};
+        // 120 BPM: a strip from 1 s with four strokes of 0.125 s, then a run of four arrows from 2 s.
+        let any = NoteKind::Scratch { len: PPQ, step: PPQ / 4, dir: ScratchDir::Any };
+        let arrow = NoteKind::Scratch { len: PPQ / 4, step: PPQ / 4, dir: ScratchDir::Up };
+        let mut notes = vec![Note { tick: 2 * PPQ, lane: Lane::Blue, kind: any }];
+        notes.extend((0..4).map(|i| Note { tick: 4 * PPQ + i * PPQ / 4, lane: Lane::Blue, kind: arrow }));
+        let chart = Chart { notes, ..Default::default() }.compile(&TempoMap::constant(120.0, 0.0)).unwrap();
+        let mut h = Highway::new(Arc::new(chart));
+        let glows = |h: &Highway, inputs: &[(f64, Action)], t: f64| {
+            let mut s = Session::new(h.chart.clone(), Rules::default());
+            inputs.iter().for_each(|&(time, action)| s.input(Input { time, action }));
+            s.advance(t);
+            assert!(h.riding(&s, Lane::Green).is_none());
+            h.riding(&s, Lane::Blue).is_some()
+        };
+        let down = |t| (t, Action::Down(Lane::Blue));
+        let rub = |t| (t, Action::Motion(4));
+        // The end of the strip is drawn at the hit line from here on.
+        let contact = 1.0 - (notes::overhang(any) / TURN_RATE) as f64;
+        assert!((0.93..0.96).contains(&contact));
+        assert!(!glows(&h, &[down(0.7)], contact - 0.002));
+        assert!(glows(&h, &[down(0.7)], contact + 0.002), "at once, before any stroke");
+        assert!(!glows(&h, &[], 1.02), "without the button");
+        assert!(glows(&h, &[down(0.7)], 1.10) && !glows(&h, &[down(0.7)], 1.16), "only held");
+        assert!(glows(&h, &[down(0.7), rub(1.03)], 1.20), "the second stroke can still come");
+        assert!(!glows(&h, &[down(0.7), rub(1.03)], 1.27), "a stroke was left out");
+        assert!(!glows(&h, &[down(0.7), rub(1.03), rub(1.15), rub(1.28), rub(1.4)], 1.51), "it is over");
+        // Holding the button through a run of arrows is not enough.
+        assert!(glows(&h, &[down(1.8)], 2.05) && !glows(&h, &[down(1.8)], 2.14));
+        assert!(glows(&h, &[down(1.8), rub(2.03)], 2.14));
+        assert!(!glows(&h, &[down(1.8), rub(2.03)], 2.27));
+        // The bot is known to press in time, and a frame is seen later than it is judged.
+        h.arming[Lane::Blue.index()] = true;
+        assert!(glows(&h, &[], contact + 0.002));
+        h.ahead_of_play = 0.02;
+        assert!(glows(&h, &[], contact - 0.018));
     }
 
     #[test]

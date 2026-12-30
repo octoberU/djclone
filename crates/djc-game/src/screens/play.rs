@@ -19,6 +19,7 @@ use djc_platform::host_time;
 use djc_song::{ScoreEntry, Song};
 use djc_ui::anim::{Ease, Timeline};
 use djc_ui::{Align, Canvas, Color, Face, Paint, Rect, rgb, rgba, vec2};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Seconds before the first bar, for the lanes to scroll in.
@@ -35,6 +36,8 @@ const SPIN_LIMIT: f64 = 3.0;
 const SCRATCH_AHEAD: f64 = 0.3;
 /// Seconds without movement after which a hand lets go of a scratched lane.
 const LET_GO: f64 = 0.35;
+/// The same for its glow. Longer than the zeros between the readings of a slow turn.
+const GLOW_REST: f64 = 0.06;
 /// Raw platter speed for normal playback of a scratched stem.
 const SCRATCH_SPEED: f32 = 4.0;
 const PAUSE_ROWS: [&str; 4] = ["RESUME", "RESTART MIX", "OPTIONS", "QUIT"];
@@ -83,7 +86,8 @@ pub struct Play {
     away: bool,
     state: State,
     music: Option<Arc<Music>>,
-    bot: std::iter::Peekable<std::vec::IntoIter<Input>>,
+    /// What the bot has yet to do.
+    bot: VecDeque<Input>,
     /// Everything the player does goes through here.
     recorder: Recorder,
     playback: Option<Playback>,
@@ -194,9 +198,8 @@ impl Play {
         Ok(play)
     }
 
-    fn bot(chart: &Compiled, mode: Mode) -> std::iter::Peekable<std::vec::IntoIter<Input>> {
-        let inputs = if mode == Mode::Demo { perfect_run(chart) } else { vec![] };
-        inputs.into_iter().peekable()
+    fn bot(chart: &Compiled, mode: Mode) -> VecDeque<Input> {
+        if mode == Mode::Demo { perfect_run(chart).into() } else { VecDeque::new() }
     }
 
     fn restart(&mut self, cx: &mut Cx) {
@@ -340,7 +343,7 @@ impl Play {
                     cx.audio.spin_back(to + offset, SPIN_BACK, beat);
                     self.spin = Some(SpinBack { to, turning: false, since: host_time() });
                     self.bot = Self::bot(&self.chart, self.mode);
-                    while self.bot.next_if(|i| i.time < to).is_some() {}
+                    self.bot.retain(|i| i.time >= to);
                 }
                 Judged::Finished => self.state = State::Done(1.8),
                 _ => {}
@@ -405,7 +408,8 @@ impl Play {
             self.recorder.advance(&mut self.session, now);
             return false;
         }
-        while let Some(i) = self.bot.next_if(|i| i.time <= now) {
+        while let Some(&i) = self.bot.front().filter(|i| i.time <= now) {
+            self.bot.pop_front();
             self.session.input(i);
             if i.action == Action::Rewind {
                 return true;
@@ -417,15 +421,12 @@ impl Play {
 
     /// For captures: leaves out all input between two times.
     pub fn slip(&mut self, from: f64, to: f64) {
-        self.bot =
-            self.bot.by_ref().filter(|i| !(from..to).contains(&i.time)).collect::<Vec<_>>().into_iter().peekable();
+        self.bot.retain(|i| !(from..to).contains(&i.time));
     }
 
     /// For captures: one more input.
     pub fn press(&mut self, time: f64, action: Action) {
-        let mut all: Vec<_> = self.bot.by_ref().chain([Input { time, action }]).collect();
-        all.sort_by(|a, b| a.time.total_cmp(&b.time));
-        self.bot = all.into_iter().peekable();
+        self.bot.insert(self.bot.partition_point(|i| i.time <= time), Input { time, action });
     }
 
     /// For captures: how it looks while the record spins back.
@@ -447,6 +448,7 @@ impl Play {
             self.intro.tick(dt as f32);
             self.judge(self.view);
             self.react(cx);
+            self.highway.arming = rub::arming(self.bot.iter(), &self.session);
             self.highway.update(dt as f32, &self.session);
             self.hud.update(dt as f32, &self.session);
         }
@@ -748,6 +750,13 @@ impl Screen for Play {
         }
         if !matches!(self.state, State::Paused { .. } | State::CountIn(_) | State::Loading(_)) {
             self.highway.spinning_back = self.spin.is_some();
+            self.highway.arming = rub::arming(self.bot.iter(), &self.session);
+            self.highway.ahead_of_play = (self.view - self.session.time()).clamp(0.0, 0.1);
+            self.highway.hand = (self.mode == Mode::Player).then(|| {
+                let now = host_time();
+                // Jitter of a deck at rest is no movement.
+                if self.hand.rested(now) < GLOW_REST { self.hand.speed(now) / SCRATCH_SPEED } else { 0.0 }
+            });
             self.highway.update(dt, &self.session);
             self.hud.update(dt, &self.session);
         }
@@ -979,6 +988,11 @@ mod tests {
         assert!(r.play.scratched[2] && r.play.gains[2] == 1.0);
         let speed = r.play.hand.speed(host_time());
         assert!((-1.7..-0.4).contains(&speed), "{speed}");
+        // The glow does not go out at the zeros.
+        for t in 0..10 {
+            r.until(1.5 + t as f64 * 0.013);
+            assert!(r.play.highway.hand.unwrap() < -0.1 && rub::scoring(&r.play.session).is_some());
+        }
         r.until(1.9);
         // Going on fast is still the scratch.
         r.platter = [-4, -6].repeat(6);
@@ -990,7 +1004,7 @@ mod tests {
 
         // Thrown back.
         r.until(2.5);
-        assert!(r.play.spin.is_none());
+        assert!(r.play.spin.is_none() && r.play.highway.hand == Some(0.0));
         r.platter = [0, -2, -4, -6, -4, -6, -4, -6, -6, -4, -6, -4, -6, -4, -6, -4, -6, -4, -6, -4, -6, -4, 0].to_vec();
         r.run(|p| p.spin.is_none());
         let from = host_time();

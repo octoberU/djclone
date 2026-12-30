@@ -4,7 +4,7 @@ use super::camera::{self, UNIT};
 use super::draw::{ALONG, on_record, sector};
 use super::palette;
 use super::track;
-use djc_core::{FaderPos, Lane, ScratchDir};
+use djc_core::{FaderPos, Lane, NoteKind, ScratchDir};
 use djc_ui::{Canvas, Color, Paint, Rect, ShapeKind, Vec2, rgb, rgba, vec2};
 
 /// Radius of a gem's foot.
@@ -84,6 +84,14 @@ pub fn gem(c: &mut Canvas, r: f32, angle: f32, skin: Skin) {
         c.circle(Vec2::ZERO, 38.5, Paint::vertical(rgb(0xf6f6f6), rgb(0xdadada)).soft(0.8));
         c.circle(Vec2::ZERO, 23.0, Paint::from(skin.body.scale(0.95)).soft(1.2));
     });
+}
+
+/// Angle between the near end of a scratch strip and the place of its note. The end reaches the hit line that much early.
+pub fn overhang(kind: NoteKind) -> f32 {
+    turn(match kind {
+        NoteKind::Scratch { dir: ScratchDir::Up | ScratchDir::Down, .. } => 8.0,
+        _ => STROKE,
+    })
 }
 
 /// The marks on a scratch strip. Different arrows can belong to different
