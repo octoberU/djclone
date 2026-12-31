@@ -408,6 +408,36 @@ fn a_press_with_nothing_there_breaks_the_streak_on_every_difficulty() {
     }
 }
 
+#[test]
+fn a_song_ends_on_a_beat() {
+    let out = |notes: Vec<Note>, fades: &[(f64, FaderPos)]| {
+        let fader = fades.iter().map(|&(b, pos)| FaderChange { tick: (b * PPQ as f64) as Tick, pos }).collect();
+        session(Chart { notes, fader, ..Default::default() }).chart.out() * 2.0
+    };
+    let tap = |beat| note(beat, Lane::Red, NoteKind::Tap);
+    assert_eq!(out(vec![tap(64.0)], &[]), 64.0);
+    assert_eq!(out(vec![tap(63.5)], &[(62.0, FaderPos::Center)]), 64.0);
+    assert_eq!(out(vec![tap(60.0)], &[(66.0, FaderPos::Center)]), 66.0);
+    // The last stroke starts on the beat, a long note ends on it.
+    let len = PPQ / 4;
+    assert_eq!(out(vec![note(64.0, Lane::Blue, NoteKind::Scratch { len, step: len, dir: ScratchDir::Up })], &[]), 64.0);
+    assert_eq!(out(vec![note(60.0, Lane::Blue, NoteKind::Hold { len: 4 * PPQ })], &[]), 64.0);
+    // A bridge stops in between.
+    assert!((out(vec![tap(60.0)], &[(62.773, FaderPos::Center)]) - 62.773).abs() < 0.002);
+}
+
+#[test]
+fn presses_are_expected_where_there_is_something_to_hit() {
+    let mut s = session(Chart {
+        notes: vec![note(2.0, Lane::Red, NoteKind::Tap), note(4.0, Lane::Blue, NoteKind::FreeScratch { len: PPQ })],
+        ..Default::default()
+    });
+    assert!(s.expects(Lane::Red, 0.95) && !s.expects(Lane::Red, 0.85) && !s.expects(Lane::Green, 1.0));
+    assert!(s.expects(Lane::Blue, 1.6) && s.expects(Lane::Blue, 2.4) && !s.expects(Lane::Blue, 2.5));
+    s.input(at(1.0, Action::Down(Lane::Red)));
+    assert!(!s.expects(Lane::Red, 1.0), "it is hit already");
+}
+
 fn fades() -> Chart {
     let f = |beat: Tick, pos| FaderChange { tick: beat * PPQ, pos };
     Chart { fader: vec![f(4, FaderPos::Left), f(6, FaderPos::Center)], ..taps(1) }

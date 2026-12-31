@@ -134,11 +134,22 @@ impl CampaignScreen {
         0.25 + 0.65 * self.sets[set].1 as f32 / last as f32
     }
 
+    /// Whether there is a mix to choose.
+    fn choice(&self) -> bool {
+        self.set().kind != SetKind::Megamix && self.set().mixes.len() > 1
+    }
+
+    /// Whether green plays right away. A battle in a set with others is chosen first.
+    fn direct(&self) -> bool {
+        self.inside || self.set().mixes.len() == 1 || matches!(self.set().kind, SetKind::Mixes | SetKind::Megamix)
+    }
+
+    /// Plays the whole set, or from the chosen mix on.
     fn start(&mut self, cx: &mut Cx) -> Go {
         let index = self.list.index;
         let (set, songs) = (&self.sets[index].0, &self.songs[index]);
         // A megamix always starts with its first part.
-        let mix = if set.kind == SetKind::Megamix { 0 } else { self.mixes.index };
+        let mix = if self.inside && set.kind != SetKind::Megamix { self.mixes.index } else { 0 };
         let Some(song) = songs.get(mix) else { return Go::Stay };
         let difficulty = nearest(song, cx.settings.difficulty);
         let mode = match set.kind {
@@ -156,9 +167,9 @@ impl CampaignScreen {
                 Duel::new(cx, song, Setup { mode, players }).map(|d| Box::new(d) as _)
             }
             None => {
-                let then = if set.kind == SetKind::Megamix { songs[1..].to_vec() } else { vec![] };
                 let power = self.power(cx);
-                Play::new(cx, song, difficulty, PlayMode::Player).map(|p| Box::new(p.powered(power).then(then)) as _)
+                let play = Play::new(cx, song, difficulty, PlayMode::Player);
+                play.map(|p| Box::new(p.powered(power).then(cx, &songs[mix + 1..])) as _)
             }
         };
         match screen {
@@ -251,16 +262,20 @@ impl Screen for CampaignScreen {
                     return Go::Stay;
                 }
                 cx.play_sfx(|s| &s.confirm);
-                if self.inside || self.set().mixes.len() == 1 || self.set().kind == SetKind::Megamix {
+                if self.direct() {
                     return self.start(cx);
                 }
+                self.inside = true;
+            }
+            Nav::Right if !self.inside && self.open(self.list.index) && self.choice() => {
+                cx.play_sfx(|s| &s.confirm);
                 self.inside = true;
             }
             Nav::Alt if !self.campaign.decks.is_empty() => {
                 cx.play_sfx(|s| &s.confirm);
                 return Go::Push(Box::new(PowerDecks::new(self.campaign.clone())));
             }
-            Nav::Back if self.inside => {
+            Nav::Back | Nav::Left if self.inside => {
                 self.inside = false;
                 cx.play_sfx(|s| &s.back);
             }
@@ -312,18 +327,16 @@ impl Screen for CampaignScreen {
                 look::stamp(c, &mut cx.fonts, &text, at, size, 13.0);
             });
         }
-        let go = if self.inside || self.set().mixes.len() == 1 || self.set().kind == SetKind::Megamix {
-            "PLAY"
-        } else {
-            "SELECT"
-        };
         let mut hints = vec![];
         if self.open(self.list.index) {
-            hints.push((go, theme::GREEN, "Enter"));
+            hints.push((if self.direct() { "PLAY" } else { "SELECT" }, theme::GREEN, "Enter"));
         }
         hints.push(("BACK", theme::RED, "Esc"));
         if !self.campaign.decks.is_empty() {
             hints.push(("POWER DECKS", theme::BLUE, look::BLUE_KEY));
+        }
+        if !self.inside && self.open(self.list.index) && self.choice() {
+            hints.push(("MIXES", Color::WHITE, "Right"));
         }
         look::hints(cx, c, &hints);
     }
@@ -515,8 +528,7 @@ impl CampaignScreen {
             return;
         }
         let scroll = self.mixes.scroll(MIXES) * MIX_PITCH;
-        let single = set.kind == SetKind::Megamix || set.mixes.len() == 1;
-        if self.inside || !single {
+        if self.choice() {
             let before = self.mixes.index;
             // Clicking a mix also goes over to this board.
             let clicked = self.mixes.mouse(cx, view, view.y - scroll, MIX_PITCH);

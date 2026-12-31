@@ -140,6 +140,11 @@ pub fn hints(c: &mut Canvas, fonts: &mut Fonts, controller: bool, hints: &[(&str
                     .stroke(2.0, rgba(0xffffff, 0.7))
                     .shadow(0.0, 2.0, 4.0, rgba(0, 0.6)),
             );
+            // The only one that is not named after its color.
+            if *key == "Right" {
+                let at = vec2(pen + PILL / 2.0, y + 8.0);
+                c.text(fonts, Face::Poster, ">", at, 22.0, Align::Center, INK);
+            }
             pen += PILL;
         } else {
             let kw = key_width(fonts, key);

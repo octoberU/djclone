@@ -243,9 +243,20 @@ pub struct Night {
     tempo: TempoMap,
     /// Times when the camera swipes, always on the first beat of a bar.
     swipes: Vec<f64>,
+    /// The view to begin with, and since when it is there.
+    first: (usize, f64),
 }
 
 impl Night {
+    /// Goes on from the view of another song that ends at a time, with a swipe.
+    pub fn after(mut self, old: &Self, end: f64) -> Self {
+        let count = old.swipes.partition_point(|&s| s < end - 1e-3);
+        let since = if count == 0 { old.first.1 } else { old.swipes[count - 1] };
+        self.first = (old.first.0 + count, since - end);
+        self.swipes.insert(0, 0.0);
+        self
+    }
+
     pub fn new(tempo: &TempoMap, end: f64) -> Self {
         let bar = |n: i32| tempo.seconds(n * 4 * PPQ);
         let (mut swipes, mut n) = (vec![], 0);
@@ -255,14 +266,14 @@ impl Night {
             n = next;
             swipes.push(bar(n));
         }
-        Self { tempo: tempo.clone(), swipes }
+        Self { tempo: tempo.clone(), swipes, first: (0, 0.0) }
     }
 
     pub fn at(&self, time: f64, light: f32) -> Stage {
         let count = self.swipes.partition_point(|&s| s <= time);
-        let since = |n: usize| (time - if n == 0 { 0.0 } else { self.swipes[n - 1] }) as f32;
+        let since = |n: usize| (time - if n == 0 { self.first.1 } else { self.swipes[n - 1] }) as f32;
         let place = |n: usize| {
-            let (eye, look, drift, roll, tint) = VIEWS[n % VIEWS.len()];
+            let (eye, look, drift, roll, tint) = VIEWS[(self.first.0 + n) % VIEWS.len()];
             // The drift levels off, in case the song has no next swipe.
             let t = 12.0 * (since(n) / 12.0).tanh();
             (

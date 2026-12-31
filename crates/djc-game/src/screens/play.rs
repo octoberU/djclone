@@ -1,5 +1,6 @@
 //! Gameplay: feeds inputs to the judge on the audio clock and draws the result.
 
+use super::campaign::nearest;
 use super::{List, Results, SettingsScreen};
 use crate::app::{Cx, Finished, Go, Loading, Nav, Screen, load_music};
 use crate::highway::Highway;
@@ -35,6 +36,12 @@ pub(super) const SPIN_BACK: f64 = 0.55;
 pub(super) const SPIN_LIMIT: f64 = 3.0;
 /// The platter does not rewind this many seconds before a scratch.
 pub(super) const SCRATCH_AHEAD: f64 = 0.3;
+/// Seconds before the next song of a set from which on input is also for that one.
+const OVERLAP: f64 = 0.5;
+/// Seconds after its start until the song before is judged to the end, on top of the time to hit a note.
+const HAND_OVER: f64 = 0.05;
+/// Seconds in which the end of a song dies away under the next one.
+const TAIL: f32 = 2.5;
 /// Seconds without movement after which a hand lets go of a scratched lane.
 pub(super) const LET_GO: f64 = 0.35;
 /// The same for its glow. Longer than the zeros between the readings of a slow turn.
@@ -53,6 +60,8 @@ pub enum Mode {
 }
 
 enum State {
+    /// Its music is not needed yet, there is another song before it.
+    Waiting,
     Loading(Loading),
     Playing,
     Paused {
@@ -91,6 +100,17 @@ impl SpinBack {
     }
 }
 
+/// The next song of a set. It is made ready while the one before it plays, and they overlap for a moment.
+struct Next {
+    play: Box<Play>,
+    /// When it starts, in the time of the song before.
+    at: f64,
+    /// The mixer has it, so it will start in time.
+    queued: bool,
+    /// It is close enough to be played already.
+    open: bool,
+}
+
 pub struct Play {
     song: Song,
     difficulty: Difficulty,
@@ -127,9 +147,12 @@ pub struct Play {
     landed: bool,
     view: f64,
     night: Night,
-    /// Songs that go on right after this one.
-    then: Vec<Song>,
+    next: Option<Next>,
+    /// Seconds from the start of the clock to the start of this song, while the one before is still on.
+    shift: f64,
     power: Option<Power>,
+    /// For captures: where to start.
+    from: Option<f64>,
 }
 
 /// Disc mixes can start with music intended for the previous song's outro.
@@ -183,13 +206,23 @@ pub(super) fn lane_of(cx: &Cx, source: Source, button: Button) -> Option<Lane> {
 impl Play {
     /// Fails if the chart cannot be read.
     pub fn new(cx: &mut Cx, song: &Song, difficulty: Difficulty, mode: Mode) -> anyhow::Result<Self> {
+        let mut play = Self::waiting(cx, song, difficulty, mode)?;
+        play.load(cx);
+        Ok(play)
+    }
+
+    fn load(&mut self, cx: &mut Cx) {
+        cx.audio.brake(0.55);
+        self.state = State::Loading(load_music(&self.song, Some(self.difficulty), cx.audio.sample_rate()));
+    }
+
+    fn waiting(cx: &Cx, song: &Song, difficulty: Difficulty, mode: Mode) -> anyhow::Result<Self> {
         let (compiled, fingerprint) = song.compiled(difficulty)?;
         let chart = Arc::new(compiled);
         let tracks = song.file.tracks.iter().map(|t| (t.artist.clone(), t.title.clone())).collect();
         let mut highway = Highway::new(chart.clone());
         highway.speed = cx.settings.lane_speed;
         highway.flipped = cx.settings.input.flipped;
-        cx.audio.brake(0.55);
         Ok(Self {
             session: Session::new(chart.clone(), Rules::for_difficulty(difficulty)),
             bot: Self::bot(&chart, mode),
@@ -200,7 +233,7 @@ impl Play {
                 hud
             },
             away: false,
-            state: State::Loading(load_music(song, Some(difficulty), cx.audio.sample_rate())),
+            state: State::Waiting,
             song: song.clone(),
             night: Night::new(&chart.tempo, chart.end),
             chart,
@@ -222,8 +255,10 @@ impl Play {
             view: -LEAD_IN,
             dive: None,
             landed: false,
-            then: vec![],
+            next: None,
+            shift: 0.0,
             power: None,
+            from: None,
         })
     }
 
@@ -239,10 +274,26 @@ impl Play {
         self
     }
 
-    /// Goes on with other songs, without results in between.
-    pub fn then(mut self, songs: Vec<Song>) -> Self {
-        self.then = songs;
+    /// Goes on with other songs, without a break and without results in between.
+    pub fn then(mut self, cx: &Cx, songs: &[Song]) -> Self {
+        for (i, song) in songs.iter().enumerate() {
+            let next = Self::waiting(cx, song, nearest(song, cx.settings.difficulty), self.mode);
+            match next.and_then(|next| Ok((next, self.out()?))) {
+                Ok((next, at)) => {
+                    let play = Box::new(next.powered(self.power).then(cx, &songs[i + 1..]));
+                    self.next = Some(Next { play, at, queued: false, open: false });
+                    break;
+                }
+                Err(e) => log::error!("{}: {e:#}", song.id),
+            }
+        }
         self
+    }
+
+    /// When the next song of a set starts. The same on every difficulty, as the easy charts can end early.
+    fn out(&self) -> anyhow::Result<f64> {
+        let hardest = self.song.file.charts.keys().max().copied().unwrap_or(self.difficulty);
+        Ok(self.song.compiled(hardest)?.0.out().max(self.chart.out()))
     }
 
     /// Plays a run from the scoreboard again. Fails if it would not come to the same score any more.
@@ -269,6 +320,12 @@ impl Play {
     }
 
     fn restart(&mut self, cx: &mut Cx) {
+        self.reset(cx);
+        self.start(cx, LEAD_IN);
+    }
+
+    /// Back to the state before the first note.
+    fn reset(&mut self, cx: &Cx) {
         self.session = self.session();
         self.bot = Self::bot(&self.chart, self.mode);
         self.recorder = Recorder::default();
@@ -280,7 +337,6 @@ impl Play {
         self.face(cx);
         (self.spin, self.hand) = (None, Hand::default());
         self.dive = None;
-        self.start(cx, LEAD_IN);
     }
 
     /// Settings can change during a pause.
@@ -288,12 +344,15 @@ impl Play {
         self.highway.speed = cx.settings.lane_speed * self.power.map_or(1.0, Power::speed);
         self.highway.flipped = cx.settings.input.flipped;
         self.hud.flipped = cx.settings.input.flipped;
+        if let Some(next) = &mut self.next {
+            next.play.face(cx);
+        }
     }
 
     fn start(&mut self, cx: &mut Cx, lead: f64) {
-        let Some(music) = &self.music else { return };
+        let Some(music) = self.music.clone() else { return };
         if !self.song.on_disc() {
-            self.highway.mix_cues(music, false);
+            self.highway.mix_cues(&music, false);
         }
         self.gains = [1.0; 4];
         self.knob = Knob::default();
@@ -303,12 +362,141 @@ impl Play {
         for stem in 0..3 {
             cx.audio.scratch(stem, None);
         }
-        let (at, fade) = playback_start(&self.chart, self.song.on_disc(), lead);
+        let (mut at, mut fade) = playback_start(&self.chart, self.song.on_disc(), lead);
+        if let Some(from) = self.from {
+            self.judge(from);
+            self.session.drain_events().for_each(drop);
+            (at, fade) = (from, 1.0);
+        }
         self.view = at;
-        cx.audio.play(music.clone(), at, fade);
+        cx.audio.play(music, at, fade);
         cx.audio.stem_gains(self.gains);
         self.state = State::Playing;
         self.find_fader(cx, at);
+        if let Some(next) = &mut self.next {
+            next.queued = false;
+        }
+        self.close_next(cx);
+        self.load_next(cx);
+    }
+
+    /// Decodes the music of the next song in the background.
+    fn load_next(&mut self, cx: &Cx) {
+        if let Some(Next { play, .. }) = &mut self.next
+            && matches!(play.state, State::Waiting)
+        {
+            play.state = State::Loading(load_music(&play.song, Some(play.difficulty), cx.audio.sample_rate()));
+        }
+    }
+
+    /// Has the next song follow in time as soon as its music is there. If that comes too late, it gets a loading screen.
+    fn queue_next(&mut self, cx: &mut Cx) {
+        let Some(next) = self.next.as_mut().filter(|n| !n.queued) else { return };
+        if let State::Loading(rx) = &next.play.state
+            && next.play.music.is_none()
+            && let Ok(result) = rx.try_recv()
+        {
+            match result {
+                Ok(music) => next.play.music = Some(Arc::new(music)),
+                Err(e) => {
+                    log::error!("{}: {e:#}", next.play.song.id);
+                    next.play.state = State::Failed(format!("{e:#}"));
+                }
+            }
+        }
+        let Some(music) = next.play.music.clone().filter(|_| self.view < next.at - OVERLAP) else { return };
+        if !next.play.song.on_disc() {
+            next.play.highway.mix_cues(&music, false);
+        }
+        log::debug!("{} follows at {:.3}", next.play.song.id, next.at);
+        cx.audio.follow_with(music, next.at, TAIL);
+        next.play.night = Night::new(&next.play.chart.tempo, next.play.chart.end).after(&self.night, next.at);
+        self.highway.join(&next.play.highway, next.at);
+        next.queued = true;
+    }
+
+    /// Whether the next song will start in time.
+    fn followed(&self) -> bool {
+        self.next.as_ref().is_some_and(|n| n.queued)
+    }
+
+    /// The next song, if it is close enough to be played.
+    fn coming(&mut self) -> Option<&mut Next> {
+        self.next.as_mut().filter(|n| n.open)
+    }
+
+    /// The moment between the songs has not come after all.
+    fn close_next(&mut self, cx: &Cx) {
+        if let Some(next) = self.coming() {
+            next.open = false;
+            next.play.reset(cx);
+        }
+    }
+
+    /// Judges and mixes the next song as well, once it is close.
+    fn overlap(&mut self, cx: &mut Cx, now: f64) {
+        let Some(mut next) = self.next.take_if(|n| n.queued && now >= n.at - OVERLAP) else { return };
+        let (play, now) = (&mut next.play, now - next.at);
+        play.shift = next.at;
+        if !std::mem::replace(&mut next.open, true) {
+            play.state = State::Playing;
+            play.gains = [1.0; 4];
+            play.find_fader(cx, now);
+            // Buttons can stay down from one song to the other.
+            if play.mode == Mode::Player {
+                for lane in Lane::ALL.into_iter().filter(|&l| self.session.held(l)) {
+                    play.recorder.input(&mut play.session, Input { time: now, action: Action::Down(lane) });
+                }
+            }
+            play.session.drain_events().for_each(drop);
+        }
+        play.view = self.view - next.at;
+        play.judge(now);
+        let events = play.react(cx);
+        if now >= 0.0 {
+            play.mix(cx);
+        }
+        self.next = Some(next);
+        self.flash(&events);
+    }
+
+    /// Shows hits in the next song on the highway of this one.
+    fn flash(&mut self, events: &[Judged]) {
+        for e in events {
+            if let Judged::NoteHit { lane, .. } = *e {
+                self.highway.flash(lane);
+            }
+        }
+    }
+
+    /// Becomes the next song. This one is over and gets saved.
+    fn hand_over(&mut self, cx: &mut Cx) {
+        let Some(next) = self.next.take() else { return };
+        let mut old = std::mem::replace(self, *next.play);
+        cx.audio.turn_over();
+        self.shift = 0.0;
+        self.view = old.view - next.at;
+        self.device = old.device;
+        old.judge(old.chart.end + 1.0);
+        old.results(cx).save(cx);
+        self.highway.take_over(old.highway);
+        self.load_next(cx);
+    }
+
+    /// Reports the song as played to the end.
+    fn results(&mut self, cx: &mut Cx) -> Results {
+        let stats = self.session.stats();
+        if self.mode == Mode::Player {
+            cx.finished.push(Finished {
+                song: self.song.id.clone(),
+                difficulty: self.difficulty,
+                stars: stats.stars,
+                won: None,
+            });
+        }
+        Results::new(self.song.clone(), self.difficulty, self.fingerprint, stats, self.mode)
+            .with_replay(std::mem::take(&mut self.recorder).finish())
+            .powered(self.power)
     }
 
     /// The crossfader may have been moved while no input was processed.
@@ -320,7 +508,7 @@ impl Play {
 
     /// Song time heard at a host time.
     fn heard(&self, cx: &Cx, host: f64) -> f64 {
-        cx.audio.clock().at(host) - cx.settings.audio_offset as f64 / 1000.0
+        cx.audio.clock().at(host) - cx.settings.audio_offset as f64 / 1000.0 - self.shift
     }
 
     fn pause(&mut self, cx: &mut Cx, why: Option<&'static str>) {
@@ -329,6 +517,10 @@ impl Play {
             // The platter is not read during a pause.
             let time = self.session.time();
             self.recorder.rest(&mut self.session, time);
+            if let Some(Next { play, .. }) = self.coming() {
+                let time = play.session.time();
+                play.recorder.rest(&mut play.session, time);
+            }
             self.state = State::Paused { list: List::new(PAUSE_ROWS.len()), t: Timeline::default(), why };
         }
     }
@@ -387,7 +579,32 @@ impl Play {
         }
     }
 
-    fn react(&mut self, cx: &mut Cx) {
+    /// An action of the player, for this song or the next one. Where they overlap, a press belongs to the one with
+    /// something to hit, and everything else to both.
+    fn send(&mut self, cx: &Cx, host: f64, action: Action) {
+        let time = self.heard(cx, host);
+        let Some(at) = self.coming().map(|n| n.at) else { return self.act(cx, host, action) };
+        let after = time >= at;
+        let (mine, theirs) = match action {
+            Action::Down(lane) => {
+                let mine = self.session.expects(lane, time);
+                let theirs = self.coming().is_some_and(|n| n.play.session.expects(lane, time - at));
+                if mine || theirs { (mine, theirs) } else { (!after, after) }
+            }
+            Action::Euphoria => (!after, after),
+            // It would take the record back from under the next song.
+            Action::Rewind => (false, false),
+            _ => (true, true),
+        };
+        if mine {
+            self.act(cx, host, action);
+        }
+        if let Some(next) = self.coming().filter(|_| theirs) {
+            next.play.act(cx, host, action);
+        }
+    }
+
+    fn react(&mut self, cx: &mut Cx) -> Vec<Judged> {
         let events: Vec<Judged> = self.session.drain_events().collect();
         for e in &events {
             self.highway.event(e);
@@ -399,11 +616,13 @@ impl Play {
                     self.spin = Some(SpinBack::begin(cx, &self.chart, to));
                     self.bot = Self::bot(&self.chart, self.mode);
                     self.bot.retain(|i| i.time >= to);
+                    self.close_next(cx);
                 }
-                Judged::Finished => self.state = State::Done(1.8),
+                Judged::Finished if !self.followed() => self.state = State::Done(1.8),
                 _ => {}
             }
         }
+        events
     }
 
     /// Mutes missed and faded lanes and sets up the dial effect.
@@ -446,9 +665,19 @@ impl Play {
         let now = self.heard(cx, host) - GRACE;
         let rewound = self.judge(now);
         self.react(cx);
+        // From the start of the next song on the lanes and the dial are for that one.
+        let over = self.next.as_ref().is_some_and(|n| n.queued && now >= n.at - 0.03);
         if !rewound {
-            self.mix(cx);
+            if !over {
+                self.mix(cx);
+            }
+            self.overlap(cx, now);
         }
+        let window = self.session.rules.tap_window + HAND_OVER;
+        if self.next.as_ref().is_some_and(|n| n.open && now >= n.at + window) {
+            self.hand_over(cx);
+        }
+        self.queue_next(cx);
     }
 
     /// Judges everything up to a time. Stops at a rewind of the bot or the replay, and returns whether there was one.
@@ -469,6 +698,12 @@ impl Play {
         }
         self.session.advance(now);
         false
+    }
+
+    /// For captures: starts this many seconds before the next song of the set.
+    pub fn near_the_end(mut self, seconds: f64) -> Self {
+        self.from = self.next.as_ref().map(|n| n.at - seconds);
+        self
     }
 
     /// For captures: leaves out all input between two times.
@@ -765,20 +1000,30 @@ impl Screen for Play {
             Kind::Button { button, down } => {
                 self.device = Some(e.source);
                 match (lane_of(cx, e.source, button), button, down) {
-                    (Some(l), _, true) => self.act(cx, e.time, Action::Down(l)),
-                    (Some(l), _, false) => self.act(cx, e.time, Action::Up(l)),
-                    (_, Button::Euphoria | Button::Confirm, true) => self.act(cx, e.time, Action::Euphoria),
-                    (_, Button::Rewind, true) => self.act(cx, e.time, Action::Rewind),
+                    (Some(l), _, true) => self.send(cx, e.time, Action::Down(l)),
+                    (Some(l), _, false) => self.send(cx, e.time, Action::Up(l)),
+                    (_, Button::Euphoria | Button::Confirm, true) => self.send(cx, e.time, Action::Euphoria),
+                    (_, Button::Rewind, true) => self.send(cx, e.time, Action::Rewind),
                     (_, Button::Start | Button::Back, true) => self.pause(cx, None),
                     _ => {}
                 }
             }
-            Kind::Platter { raw, .. } => self.platter(cx, raw, e.time, e.source != Source::Keyboard),
-            Kind::Fader { zone, .. } => self.act(cx, e.time, Action::Fader(zone)),
-            Kind::Effects(position) => self.act(cx, e.time, Action::Dial(position)),
+            Kind::Platter { raw, .. } => {
+                let coming = self.coming().is_some();
+                self.platter(cx, raw, e.time, e.source != Source::Keyboard && !coming);
+                if let Some(next) = self.coming() {
+                    next.play.platter(cx, raw, e.time, false);
+                }
+            }
+            Kind::Fader { zone, .. } => self.send(cx, e.time, Action::Fader(zone)),
+            Kind::Effects(position) => self.send(cx, e.time, Action::Dial(position)),
             _ => {}
         }
         self.react(cx);
+        if let Some(next) = self.coming() {
+            let events = next.play.react(cx);
+            self.flash(&events);
+        }
         Go::Stay
     }
 
@@ -874,7 +1119,7 @@ impl Screen for Play {
                 done = *left <= 0.0;
                 self.view = self.heard(cx, host_time());
             }
-            State::Failed(_) => {}
+            State::Waiting | State::Failed(_) => {}
         }
         if !matches!(self.state, State::Paused { .. } | State::CountIn(_) | State::Loading(_)) {
             self.highway.spinning_back = self.spin.is_some();
@@ -887,34 +1132,25 @@ impl Screen for Play {
             });
             self.highway.update(dt, &self.session);
             self.hud.update(dt, &self.session);
+            if let Some(Next { play, .. }) = self.coming() {
+                play.highway.update(dt, &play.session);
+                play.hud.update(dt, &play.session);
+            }
         }
         if done {
             cx.audio.stop(1.2);
             if self.mode == Mode::Replay {
                 return Go::Pop;
             }
-            let stats = self.session.stats();
-            if self.mode == Mode::Player {
-                cx.finished.push(Finished {
-                    song: self.song.id.clone(),
-                    difficulty: self.difficulty,
-                    stars: stats.stars,
-                    won: None,
-                });
-            }
-            let mut results = Results::new(self.song.clone(), self.difficulty, self.fingerprint, stats, self.mode)
-                .with_replay(std::mem::take(&mut self.recorder).finish())
-                .powered(self.power);
-            if !self.then.is_empty() {
+            let mut results = self.results(cx);
+            // Its music was not there in time.
+            if let Some(Next { mut play, .. }) = self.next.take() {
                 results.save(cx);
-                let mut then = std::mem::take(&mut self.then);
-                let song = then.remove(0);
-                // The nearest one that it has.
-                let near = song.file.charts.keys().min_by_key(|&&d| (d as i32 - self.difficulty as i32).abs());
-                match Self::new(cx, &song, near.copied().unwrap_or(self.difficulty), self.mode) {
-                    Ok(next) => return Go::Replace(Box::new(next.powered(self.power).then(then))),
-                    Err(e) => log::error!("{}: {e:#}", song.id),
+                match play.state {
+                    State::Loading(_) | State::Failed(_) => cx.audio.brake(0.55),
+                    _ => play.load(cx),
                 }
+                return Go::Replace(play);
             }
             return Go::Replace(Box::new(results));
         }
@@ -938,10 +1174,16 @@ impl Screen for Play {
             });
             return;
         }
+        let next = self.next.as_ref().filter(|n| n.queued).map(|n| (&n.play, self.view - n.at));
         if cx.settings.backdrop {
-            c.stage = Some(self.night.at(self.view, NIGHT * (1.0 - 0.6 * self.highway.shade())));
+            let light = NIGHT * (1.0 - 0.6 * self.highway.shade());
+            c.stage = Some(match next {
+                Some((play, now)) if now >= 0.0 => play.night.at(now, light),
+                _ => self.night.at(self.view, light),
+            });
         }
-        self.highway.draw(c, &mut cx.fonts, &self.session, self.view);
+        let ahead = next.map(|(play, now)| (&play.highway, &play.session, now));
+        self.highway.draw(c, &mut cx.fonts, &self.session, self.view, ahead);
         self.hud.draw(c, &mut cx.fonts, matches!(self.state, State::Paused { .. }));
         match self.mode {
             Mode::Player => {}
@@ -1042,6 +1284,123 @@ mod tests {
         rig.button(Button::Green, true);
         assert_eq!(rig.play.session.note(0).phase, Phase::Hit);
         assert!(rig.play.session.score() > 0);
+    }
+
+    #[test]
+    fn songs_of_a_set_overlap() {
+        let root = std::env::temp_dir().join(format!("djclone-chain-{}", std::process::id()));
+        let song = crate::capture::sampler_song(&root.join("songs")).unwrap();
+        let mut cx = Cx::new(&root, true).unwrap();
+        cx.settings.difficulty = Difficulty::Hard;
+        // 120 BPM. The first song ends with a tap at 2 s, on which the second begins with another.
+        let red = [2, 4].map(|b| Note { tick: b * PPQ, lane: Lane::Red, kind: NoteKind::Tap });
+        let green = [0, 4].map(|b| Note { tick: b * PPQ, lane: Lane::Green, kind: NoteKind::Tap });
+        let chart = |notes: &[Note]| {
+            let chart = Chart { notes: notes.to_vec(), ..Default::default() };
+            Arc::new(chart.compile(&TempoMap::constant(120.0, 0.0)).unwrap())
+        };
+        let mut second = song.clone();
+        second.id = "second".into();
+        let mut play = Play::new(&mut cx, &song, Difficulty::Hard, Mode::Player).unwrap().then(&cx, &[second]);
+        play.chart = chart(&red);
+        play.music = Some(Arc::new(Music::default()));
+        play.reset(&cx);
+        let next = play.next.as_mut().unwrap();
+        next.at = play.chart.out();
+        assert_eq!(next.at, 2.0);
+        next.play.chart = chart(&green);
+        next.play.reset(&cx);
+        play.start(&mut cx, 0.3);
+        let mut r = Rig { cx, play, platter: vec![], next: 0.0 };
+        let view = |r: &mut Rig, t: f64| r.run(|p| p.view < t);
+        let tap = |r: &mut Rig, button| [true, false].map(|down| r.button(button, down));
+        view(&mut r, 1.0);
+        tap(&mut r, Button::Red);
+        assert!(r.play.followed() && r.play.coming().is_none());
+        // Started over shortly before the end, everything is as it was.
+        view(&mut r, 1.7);
+        assert!(r.play.coming().is_some());
+        r.play.restart(&mut r.cx);
+        assert!(r.play.coming().is_none() && r.play.session.score() == 0);
+        r.play.from = Some(0.8);
+        r.play.restart(&mut r.cx);
+        view(&mut r, 1.0);
+        tap(&mut r, Button::Red);
+        // Both can be hit at once, and a pause does no harm.
+        view(&mut r, 1.96);
+        tap(&mut r, Button::Green);
+        tap(&mut r, Button::Red);
+        assert_eq!((r.play.session.streak(), r.play.coming().unwrap().play.session.streak()), (2, 1));
+        r.play.pause(&mut r.cx, None);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        r.play.state = State::Playing;
+        r.cx.audio.set_paused(false);
+        r.run(|p| p.song.id != "second");
+        assert!((0.1..0.4).contains(&r.play.view), "{}", r.play.view);
+        assert_eq!(r.cx.finished.len(), 1);
+        assert_eq!((r.cx.finished[0].song.as_str(), r.cx.finished[0].stars), (song.id.as_str(), 5));
+        // From here on it is a song like any other.
+        view(&mut r, 1.0);
+        tap(&mut r, Button::Blue);
+        assert_eq!(r.play.session.streak(), 0);
+        view(&mut r, 2.0);
+        tap(&mut r, Button::Green);
+        assert_eq!(r.play.session.stats().notes_hit, 2);
+        assert!((r.cx.audio.clock().rate() - 1.0).abs() < 1e-6);
+        assert!(r.play.next.is_none());
+        r.run(|p| !matches!(p.state, State::Done(_)));
+        drop(r);
+        _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Bots through the joints of real sets, in real time: `DJC_DISCS=<folder> cargo test -- --ignored real_sets`
+    #[test]
+    #[ignore]
+    fn real_sets_go_on_without_a_break() {
+        let discs = std::path::PathBuf::from(std::env::var("DJC_DISCS").unwrap());
+        let mut library = djc_song::Library::default();
+        library.discs(&discs).unwrap();
+        let sets = library.campaigns.iter().flat_map(|c| c.sets().map(|s| s.1.mixes.clone()).collect::<Vec<_>>());
+        let pairs: Vec<[Song; 2]> = sets
+            .flat_map(|m| m.windows(2).map(|w| [w[0].clone(), w[1].clone()]).collect::<Vec<_>>())
+            .step_by(9)
+            .map(|p| p.each_ref().map(|id| library.songs.iter().find(|s| s.id == *id).cloned()))
+            .filter_map(|[a, b]| Some([a?, b?]))
+            .collect();
+        assert!(!pairs.is_empty());
+        std::thread::scope(|s| {
+            for (i, [a, b]) in pairs.iter().enumerate() {
+                s.spawn(move || {
+                    let root = std::env::temp_dir().join(format!("djclone-joint-{}-{i}", std::process::id()));
+                    let mut cx = Cx::new(&root, true).unwrap();
+                    cx.settings.difficulty = Difficulty::Expert;
+                    let level = nearest(a, Difficulty::Expert);
+                    let play = Play::new(&mut cx, a, level, Mode::Demo).unwrap();
+                    let mut play = play.then(&cx, std::slice::from_ref(b)).near_the_end(9.0);
+                    // Many decode at once here, which takes longer than the 9 s that are left.
+                    let began = host_time();
+                    play.load_next(&cx);
+                    let next = &mut play.next.as_mut().unwrap().play;
+                    if let State::Loading(rx) = &next.state {
+                        next.music = Some(Arc::new(rx.recv().unwrap().unwrap()));
+                    }
+                    let took = host_time() - began;
+                    let limit = host_time() + 60.0;
+                    while play.song.id != b.id || play.view < 5.0 {
+                        assert!(host_time() < limit, "{} to {} is stuck at {}", a.id, b.id, play.view);
+                        std::thread::sleep(std::time::Duration::from_millis(6));
+                        cx.audio.update();
+                        let go = play.update(&mut cx, 0.007);
+                        assert!(matches!(go, Go::Stay), "{} to {} has a break", a.id, b.id);
+                    }
+                    let s = &play.session;
+                    let late = (0..s.chart.notes.len()).filter(|&n| s.note(n).phase == Phase::Missed).count();
+                    println!("{} to {}: {} hit, loaded in {took:.1} s", a.id, b.id, s.stats().notes_hit);
+                    assert_eq!(late, 0);
+                    _ = std::fs::remove_dir_all(root);
+                });
+            }
+        });
     }
 
     #[test]

@@ -150,6 +150,9 @@ pub struct Team {
     pub earned: f32,
 }
 
+/// The song that follows: its highway, the state of play in it and its own time.
+pub type Ahead<'a> = (&'a Highway, &'a Session, f64);
+
 /// Notes from a song time on are shown a little see-through, and appear one after the other.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Trial {
@@ -242,6 +245,19 @@ impl Highway {
             self.track.hints = hints;
             self.pending_cues = None;
         }
+    }
+
+    /// Lets the lanes run on into the next song, which begins at a time of this one.
+    pub fn join(&mut self, next: &Self, at: f64) {
+        self.track.join(&next.track, at);
+        self.beats.retain(|&b| b < at - 1e-3);
+        self.beats.extend(next.beats.iter().filter(|&&b| b >= 0.0).map(|b| b + at));
+    }
+
+    /// Light on a lane for a hit in the song that begins or ends right now.
+    pub fn flash(&mut self, lane: Lane) {
+        self.fx.hit(self.receptor(lane), self.knob_radius(lane), palette::vivid(lane));
+        self.tone[lane.index()].pulse = 0.0;
     }
 
     /// Goes on with the animations of the highway that was shown before.
@@ -714,15 +730,20 @@ impl Highway {
         }
     }
 
-    pub fn draw(&self, c: &mut Canvas, fonts: &mut Fonts, session: &Session, now: f64) {
-        self.facing(c, |c| self.draw_record(c, fonts, session, now));
+    /// With the `next` song, whose notes can come into view before this one is over.
+    pub fn draw(&self, c: &mut Canvas, fonts: &mut Fonts, session: &Session, now: f64, next: Option<Ahead>) {
+        self.facing(c, |c| self.draw_record(c, fonts, session, now, next));
     }
 
-    fn draw_record(&self, c: &mut Canvas, fonts: &mut Fonts, session: &Session, now: f64) {
+    fn draw_record(&self, c: &mut Canvas, fonts: &mut Fonts, session: &Session, now: f64, next: Option<Ahead>) {
         self.surface(c, now);
         self.fire(c);
         self.ticks(c, now);
         self.freestyles(c, session, now);
+        if let Some((highway, session, now)) = next {
+            highway.freestyles(c, session, now);
+            highway.free_mixes(c, session, now);
+        }
         self.free_mixes(c, session, now);
         self.lines(c, now);
         let team = self.team.map_or(Color::WHITE, |t| palette::TEAMS[t.who]);
@@ -759,8 +780,12 @@ impl Highway {
             }
         });
         self.fx.draw_under(c);
-        let zones = self.zones(session, now);
+        let mut zones = self.zones(session, now);
         self.notes(c, session, now);
+        if let Some((highway, session, now)) = next {
+            highway.notes(c, session, now);
+            zones.extend(highway.zones(session, now));
+        }
         for lane in [Lane::Green, Lane::Blue] {
             let color = if self.euphoria > 0.5 { palette::SPARK } else { palette::vivid(lane) };
             self.fx.draw_heat(c, self.knob_radius(lane), away(lane), color);

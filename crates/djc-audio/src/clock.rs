@@ -59,6 +59,8 @@ impl Timeline {
 pub struct SongClock {
     id: u32,
     start: f64,
+    /// The song that follows without a break, and when in this one.
+    next: Option<(u32, f64)>,
     /// `(host, song, rate)`
     state: Option<(f64, f64, f64)>,
     jitter: f64,
@@ -70,7 +72,12 @@ impl SongClock {
     }
 
     pub(crate) fn update(&mut self, timeline: &Timeline) {
-        let Some((host, song, rate)) = timeline.audible(self.id) else { return };
+        // Until the game goes over to the next song too, time runs on in this one.
+        let after = || {
+            let (id, at) = self.next?;
+            timeline.audible(id).map(|(host, song, rate)| (host, song + at, rate))
+        };
+        let Some((host, song, rate)) = timeline.audible(self.id).or_else(after) else { return };
         self.state = Some(match self.state {
             Some((h, s, r)) if r == rate => {
                 if host <= h {
@@ -87,6 +94,20 @@ impl SongClock {
             }
             _ => (host, song, rate),
         });
+    }
+
+    pub(crate) fn follow(&mut self, id: u32, at: f64) {
+        self.next = Some((id, at));
+    }
+
+    /// From now on this is the clock of the next song. Returns its number.
+    pub(crate) fn turn_over(&mut self) -> Option<u32> {
+        let (id, at) = self.next.take()?;
+        (self.id, self.start) = (id, self.start - at);
+        if let Some(state) = &mut self.state {
+            state.1 -= at;
+        }
+        Some(id)
     }
 
     /// Song time at the speakers at a host time. Until playback gets there, the start time.
@@ -175,6 +196,20 @@ mod tests {
         c.update(&t);
         assert_eq!(c.at(9.0), -3.0);
         assert!(!c.running());
+    }
+
+    #[test]
+    fn time_runs_on_into_the_next_song() {
+        let (mut c, mut t) = (SongClock::default(), Timeline::default());
+        c.reset(1, 0.0);
+        c.follow(2, 3.0);
+        t.push_anchor(anchor(0, 0.0, 1.0));
+        t.push_anchor(Anchor { id: 2, ..anchor(141_600, -0.05, 1.0) });
+        assert!(play(&mut c, &mut t, 0.0, 3.5, 0.001, |h| h) < 0.001);
+        assert_eq!(c.turn_over(), Some(2));
+        assert!((c.at(3.6) - 0.6).abs() < 0.001);
+        assert!(play(&mut c, &mut t, 3.5, 1.0, 0.001, |h| h - 3.0) < 0.001);
+        assert_eq!(c.turn_over(), None);
     }
 
     #[test]

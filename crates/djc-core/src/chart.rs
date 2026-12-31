@@ -603,6 +603,23 @@ pub struct Compiled {
 
 impl Compiled {
     /// Where the chart wants the fader.
+    /// When the next song of a set begins: on the beat that this one ends with. The music of the discs is made for that,
+    /// it dies away from there on, and the next one starts at once.
+    pub fn out(&self) -> f64 {
+        let beat = |t: f64| self.tempo.beat(t);
+        // The end of a long note is a beat of its own, a stroke or a tap only begins on one.
+        let notes = self.notes.iter().map(|n| if beat(n.end) - beat(n.start) > 0.99 { n.end } else { n.start });
+        let note = notes.fold(0.0, f64::max);
+        let fade = self.fader.last().map_or(0.0, |f| f.time);
+        let last = beat(note.max(fade));
+        // Short bridges between two songs are cut off anywhere, together with the crossfade.
+        let eighth = last * 8.0;
+        if fade > note && (eighth - eighth.round()).abs() > 0.05 {
+            return fade;
+        }
+        self.tempo.seconds_f((last - 0.02).ceil() * PPQ as f64)
+    }
+
     pub fn fader_at(&self, t: f64) -> FaderPos {
         let i = self.fader.partition_point(|f| f.time <= t);
         if i == 0 { FaderPos::Center } else { self.fader[i - 1].pos }

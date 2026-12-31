@@ -43,6 +43,13 @@ pub enum Command {
         at: f64,
         fade: f32,
     },
+    /// Starts when the music that plays now gets to a time, which then fades out under it. Replaces an earlier one.
+    Next {
+        id: u32,
+        music: Arc<Music>,
+        at: f64,
+        fade: f32,
+    },
     Stop {
         fade: f32,
     },
@@ -148,6 +155,23 @@ struct Deck {
     brake: Option<(f64, f64)>,
 }
 
+/// Music that waits for the end of the one before.
+struct Next {
+    id: u32,
+    music: Arc<Music>,
+    at: f64,
+    fade: f32,
+}
+
+/// What is left of a song while the next one plays already. Nobody has a hand on it any more.
+struct Tail {
+    music: Arc<Music>,
+    pos: f64,
+    gains: [f32; STEM_COUNT],
+    level: f32,
+    step: f32,
+}
+
 /// A hand pulling the record back.
 struct Spin {
     from: f64,
@@ -175,6 +199,26 @@ impl Spin {
 }
 
 impl Deck {
+    fn new(id: u32, music: Arc<Music>, pos: f64, fade: f32, rate: u32) -> Self {
+        Self {
+            id,
+            music,
+            old: None,
+            memory: [Memory::new(); 2],
+            lanes: SILENT,
+            hand: Memory::new(),
+            hand_at: i64::MIN,
+            pos,
+            paused: false,
+            fade: Ramp { now: if fade > 0.0 { 0.0 } else { 1.0 }, target: 1.0 },
+            fade_step: if fade > 0.0 { 1.0 / (fade * rate as f32) } else { 1.0 },
+            stopping: false,
+            spin: None,
+            spin_level: Ramp::new(1.0),
+            brake: None,
+        }
+    }
+
     /// Mean speed of the song over the next `dt` seconds.
     fn speed(&self, dt: f64) -> f64 {
         match (&self.spin, self.brake) {
@@ -265,6 +309,8 @@ struct Voice {
 pub struct Mixer {
     rate: u32,
     deck: Option<Deck>,
+    next: Option<Next>,
+    tail: Option<Tail>,
     stem_gain: [Ramp; STEM_COUNT],
     scratch: [Scratch; 3],
     grooves: [Groove; 3],
@@ -291,6 +337,8 @@ impl Mixer {
         Self {
             rate,
             deck: None,
+            next: None,
+            tail: None,
             stem_gain: [Ramp::new(1.0); STEM_COUNT],
             scratch: std::array::from_fn(|_| Scratch::new()),
             grooves: std::array::from_fn(|_| Groove::new()),
@@ -330,40 +378,72 @@ impl Mixer {
         }
     }
 
+    /// Everything around the deck as it is for a new song.
+    fn clear(&mut self) {
+        self.stem_gain = [Ramp::new(1.0); STEM_COUNT];
+        self.rack.jump();
+        self.scratch.iter_mut().for_each(Scratch::cut);
+        (self.ear, self.ear_off_red) = (Ear::new(), Ear::new());
+        self.pad.set(None, self.rate as f32);
+        self.pad.cut();
+        self.pad.forget();
+        self.grooves.iter_mut().chain(&mut self.spun).for_each(Groove::forget);
+    }
+
+    fn drop_next(&mut self) {
+        if let Some(next) = self.next.take() {
+            Self::discard(&mut self.trash, Trash::Music(next.music));
+        }
+    }
+
+    fn drop_tail(&mut self) {
+        if let Some(tail) = self.tail.take() {
+            Self::discard(&mut self.trash, Trash::Music(tail.music));
+        }
+    }
+
+    /// Goes over to the next song if its time comes in this block. It then begins with the silence that is left until
+    /// then, so that it is exactly in time.
+    fn turn_over(&mut self, block: f64) {
+        let due = |d: &Deck, n: &Next| {
+            d.pos + block > n.at && !d.paused && !d.stopping && d.spin.is_none() && d.brake.is_none()
+        };
+        if !matches!((&self.deck, &self.next), (Some(d), Some(n)) if due(d, n)) {
+            return;
+        }
+        let (Some(d), Some(n)) = (self.deck.take(), self.next.take()) else { return };
+        self.drop_tail();
+        self.tail = Some(Tail {
+            music: d.music.clone(),
+            pos: d.pos,
+            gains: self.stem_gain.each_ref().map(|g| g.now),
+            level: d.fade.now,
+            step: 1.0 / (n.fade.max(0.01) * self.rate as f32),
+        });
+        self.deck = Some(Deck::new(n.id, n.music, d.pos - n.at, 0.0, self.rate));
+        Self::discard_deck(&mut self.trash, d);
+        self.clear();
+    }
+
     fn apply(&mut self, command: Command) {
         match command {
             Command::Play { id, music, at, fade } => {
-                let fade_step = if fade > 0.0 { 1.0 / (fade * self.rate as f32) } else { 1.0 };
-                let deck = Deck {
-                    id,
-                    music,
-                    old: None,
-                    memory: [Memory::new(); 2],
-                    lanes: SILENT,
-                    hand: Memory::new(),
-                    hand_at: i64::MIN,
-                    pos: at,
-                    paused: false,
-                    fade: Ramp { now: if fade > 0.0 { 0.0 } else { 1.0 }, target: 1.0 },
-                    fade_step,
-                    stopping: false,
-                    spin: None,
-                    spin_level: Ramp::new(1.0),
-                    brake: None,
-                };
-                if let Some(old) = self.deck.replace(deck) {
+                if let Some(old) = self.deck.replace(Deck::new(id, music, at, fade, self.rate)) {
                     Self::discard_deck(&mut self.trash, old);
                 }
-                self.stem_gain = [Ramp::new(1.0); STEM_COUNT];
-                self.rack.jump();
-                self.scratch.iter_mut().for_each(Scratch::cut);
-                (self.ear, self.ear_off_red) = (Ear::new(), Ear::new());
-                self.pad.set(None, self.rate as f32);
-                self.pad.cut();
-                self.pad.forget();
-                self.grooves.iter_mut().chain(&mut self.spun).for_each(Groove::forget);
+                self.drop_next();
+                self.drop_tail();
+                self.clear();
+            }
+            Command::Next { id, music, at, fade } => {
+                self.drop_next();
+                self.next = Some(Next { id, music, at, fade });
             }
             Command::Stop { fade } => {
+                self.drop_next();
+                if let Some(t) = &mut self.tail {
+                    t.step = t.step.max(if fade > 0.0 { 1.0 / (fade * self.rate as f32) } else { 1.0 });
+                }
                 if let Some(d) = &mut self.deck {
                     d.stopping = true;
                     d.fade.target = 0.0;
@@ -371,6 +451,8 @@ impl Mixer {
                 }
             }
             Command::Brake { seconds } => {
+                self.drop_next();
+                self.drop_tail();
                 if let Some(d) = &mut self.deck {
                     d.brake = Some((1.0, 1.0 / (seconds.max(0.05) as f64 * self.rate as f64)));
                     // The fade ends together with the movement.
@@ -462,6 +544,7 @@ impl Mixer {
         let dt = 1.0 / self.rate as f64;
         // Full scale in 4 ms, against clicks.
         let ramp = 250.0 / self.rate as f32;
+        self.turn_over(out.len() as f64 * dt);
         let anchor = self.deck.as_ref().map(|d| Anchor {
             frame,
             song: d.pos,
@@ -558,6 +641,19 @@ impl Mixer {
                 d.spin_level.target = d.spin.as_ref().map_or(1.0, |s| (s.speed.abs() / 0.8).min(0.9) as f32);
                 let g = fade * music * d.music.gain * d.spin_level.tick(ramp);
                 *o = [sum[0] * g, sum[1] * g];
+                if let Some(t) = &mut self.tail {
+                    let g = t.level * music * t.music.gain;
+                    for (stem, gain) in t.music.stems.iter().zip(t.gains) {
+                        let Some(clip) = stem.as_ref().filter(|_| gain > 0.0) else { continue };
+                        let s = clip.sample(t.pos * clip.rate as f64);
+                        *o = [o[0] + s[0] * gain * g, o[1] + s[1] * gain * g];
+                    }
+                    t.pos += dt;
+                    // Only from the start of the next song on.
+                    if d.pos >= 0.0 {
+                        t.level = (t.level - t.step).max(0.0);
+                    }
+                }
                 match &d.spin {
                     Some(s) => d.pos += s.speed * dt,
                     None => {
@@ -579,6 +675,10 @@ impl Mixer {
                 let old = self.deck.take().unwrap();
                 Self::discard_deck(&mut self.trash, old);
             }
+        }
+
+        if self.tail.as_ref().is_some_and(|t| t.level <= 0.0 || self.deck.is_none()) {
+            self.drop_tail();
         }
 
         let sfx = self.sfx.target;
@@ -695,6 +795,52 @@ mod tests {
             assert_eq!(a.rate, 1.0);
             assert!((a.song - 3.0).abs() < 1e-6, "{}", a.song);
         }
+    }
+
+    #[test]
+    fn the_next_song_starts_in_time_while_the_last_one_rings_out() {
+        // The first song is on the backing at a steady level, the second counts its frames on green.
+        let (mut m, mut tx, mut trash) = rig();
+        let flat = |v: f32| Arc::new(Clip { rate: 48_000, frames: vec![[v; 2]; 96_000] });
+        let (a, b) = (music(3, flat(0.4)), music(0, ruler(48_000)));
+        // Not a whole number of blocks.
+        let at = 1.0 + 1234.0 / 48_000.0;
+        assert!(tx.push(Command::Play { id: 1, music: a.clone(), at: 1.0, fade: 0.0 }).is_ok());
+        assert!(tx.push(Command::Next { id: 2, music: b.clone(), at, fade: 0.1 }).is_ok());
+        let (mut all, mut ids, mut out) = (vec![], vec![], [[0f32; 2]; 480]);
+        for i in 0..20 {
+            ids.push(m.render(&mut out, i * 480).unwrap());
+            all.extend(out.iter().map(|o| o[0]));
+        }
+        assert_eq!((ids[1].id, ids[2].id), (1, 2));
+        assert!((ids[2].song - (960.0 - 1234.0) / 48_000.0).abs() < 1e-9, "it waits in time: {}", ids[2].song);
+        assert!((ids[2].rate, ids[3].id) == (1.0, 2));
+        assert!(all[..1234].iter().all(|v| (v - 0.4).abs() < 1e-6), "the first one goes on until then");
+        // Down to nothing over 0.1 s, on top of the second.
+        let want = |n: usize| 0.4 * (1.0 - n as f32 / 4800.0).max(0.0) + n as f32 * 1e-5;
+        for n in [0, 1, 1000, 2400, 4700, 6000, 8000] {
+            assert!((all[1234 + n] - want(n)).abs() < 2e-3, "{n}: {} {}", all[1234 + n], want(n));
+        }
+        while trash.pop().is_ok() {}
+        assert_eq!(Arc::strong_count(&a), 1, "freed on the other side");
+    }
+
+    #[test]
+    fn a_song_that_is_stopped_or_turned_back_does_not_go_over_to_the_next() {
+        let (mut m, mut tx, _t) = rig();
+        let mut out = [[0f32; 2]; 480];
+        let next = |at| Command::Next { id: 2, music: music(0, ruler(48_000)), at, fade: 1.0 };
+        assert!(tx.push(Command::Play { id: 1, music: music(3, ruler(480_000)), at: 5.0, fade: 0.0 }).is_ok());
+        assert!(tx.push(next(5.2)).is_ok());
+        assert!(tx.push(Command::SpinBack { to: 4.0, seconds: 0.3, beat: 0.0 }).is_ok());
+        // It lands at 4 s after 0.3 s, and gets to 5.2 s only then.
+        let ids: Vec<u32> = (0..180).map(|i| m.render(&mut out, i * 480).unwrap().id).collect();
+        let over = ids.iter().position(|&id| id == 2).unwrap();
+        assert!((149..152).contains(&over), "{over}");
+        assert!(tx.push(next(1.0)).is_ok());
+        assert!(tx.push(Command::Stop { fade: 0.05 }).is_ok());
+        assert!((0..100).all(|i| m.render(&mut out, i * 480).is_none_or(|a| a.id == 2)));
+        assert!(m.deck.is_none() && m.next.is_none() && m.tail.is_none());
     }
 
     #[test]

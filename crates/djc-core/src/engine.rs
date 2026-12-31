@@ -1056,6 +1056,17 @@ impl Session {
         self.phrase_item(phrase, false);
     }
 
+    /// Whether a press would be for something in this chart, for songs that overlap.
+    pub fn expects(&self, lane: Lane, t: f64) -> bool {
+        let near = self.chart.notes.iter().zip(&self.notes).take_while(|(n, _)| n.start <= t + 0.5);
+        near.filter(|(n, _)| n.lane == lane).any(|(n, state)| match n.kind {
+            NoteKind::Tap | NoteKind::Hold { .. } => {
+                state.phase == Phase::Pending && (t - n.start).abs() <= self.rules.tap_window + EPS
+            }
+            _ => t >= n.start - 0.5 && t < n.end,
+        })
+    }
+
     fn press(&mut self, lane: Lane, t: f64) {
         self.held[lane.index()] = true;
         // Nothing can be hit there, but the press is a mistake all the same.

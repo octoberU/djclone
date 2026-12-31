@@ -1410,6 +1410,17 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
             events
         })?;
     }
+    // Bots go from song to song of a set, from a little before the first one ends: `film-set-djh2-2195+djh2-2196-expert-24`
+    for name in names.iter().filter(|n| n.starts_with("film-set-")) {
+        let (ids, difficulty, seconds) = mix_spec(&name[9..])?;
+        let songs = &app.cx.library.songs;
+        let find = |id: &str| songs.iter().find(|s| s.id == id).cloned().context("unknown mix");
+        let set = ids.split('+').map(find).collect::<Result<Vec<_>, _>>()?;
+        app.cx.settings.difficulty = difficulty;
+        let play = Play::new(&mut app.cx, &set[0], difficulty, Mode::Demo)?.then(&app.cx, &set[1..]);
+        app.show(Box::new(play.near_the_end(9.0)));
+        film(out, name, &mut renderer, &mut app, &mut canvas, seconds as f32, |_, _| vec![])?;
+    }
     // The first song from a moment on, such as `film-song-108`, for 26 seconds.
     for name in names.iter().filter(|n| n.starts_with("film-song-")) {
         let from: f64 = name[10..].parse()?;

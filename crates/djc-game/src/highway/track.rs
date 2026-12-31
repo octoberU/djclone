@@ -126,6 +126,25 @@ impl Track {
         Self { lanes, flicks, hints: hints(chart, None) }
     }
 
+    /// Goes on with another track from a time on.
+    pub fn join(&mut self, next: &Track, at: f64) {
+        for (lane, more) in self.lanes.iter_mut().zip(&next.lanes) {
+            lane.retain(|s| s.from < at);
+            lane.iter_mut().for_each(|s| s.to = s.to.min(at));
+            for s in more.iter().filter(|s| s.to > 0.0) {
+                let s = Stretch { from: at + s.from.max(0.0), to: at + s.to, ..*s };
+                match lane.last_mut() {
+                    Some(l) if (l.radius, l.lit) == (s.radius, s.lit) => l.to = s.to,
+                    _ => lane.push(s),
+                }
+            }
+        }
+        for (flicks, more) in self.flicks.iter_mut().zip(&next.flicks) {
+            flicks.retain(|f| f.time < at);
+            flicks.extend(more.iter().map(|f| Flick { time: f.time + at, ..*f }));
+        }
+    }
+
     pub fn flicks(&self, lane: Lane, from: f64, to: f64) -> &[Flick] {
         let l = &self.flicks[lane.index()];
         let (a, b) = (l.partition_point(|f| f.time < from), l.partition_point(|f| f.time < to));
@@ -160,6 +179,20 @@ mod tests {
         assert_eq!(t.at(Lane::Blue, 2.6).radius, OUTER[2]);
         assert!(t.at(Lane::Green, 2.2).lit && !t.at(Lane::Green, 2.6).lit);
         assert_eq!(t.window(Lane::Red, 0.0, 10.0).len(), 1);
+    }
+
+    #[test]
+    fn a_track_goes_on_with_the_next_song() {
+        let song = |beat, pos| {
+            let chart = Chart { fader: vec![FaderChange { tick: beat * PPQ, pos }], ..Default::default() };
+            Track::new(&chart.compile(&TempoMap::constant(120.0, 0.0)).unwrap())
+        };
+        let mut t = song(4, FaderPos::Left);
+        t.join(&song(2, FaderPos::Right), 10.0);
+        assert_eq!(t.at(Lane::Green, 9.9).radius, OUTER[0]);
+        assert_eq!(t.at(Lane::Green, 10.1).radius, HOME[0]);
+        assert_eq!((t.at(Lane::Blue, 10.9).radius, t.at(Lane::Blue, 11.1).radius), (HOME[2], OUTER[2]));
+        assert_eq!(t.window(Lane::Red, 0.0, 100.0).len(), 1);
     }
 
     #[test]

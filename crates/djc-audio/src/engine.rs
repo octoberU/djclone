@@ -122,6 +122,19 @@ impl AudioEngine {
         self.clock.reset(self.next_id, at);
         self.send(Command::Play { id: self.next_id, music, at, fade });
     }
+    /// Lets other music follow when this one gets to a time, and fades this one out under it. Until [`Self::turn_over`]
+    /// the clock runs on in the time of this one. Anything that plays or stops music calls it off.
+    pub fn follow_with(&mut self, music: Arc<Music>, at: f64, fade: f32) {
+        self.next_id += 1;
+        self.clock.follow(self.next_id, at);
+        self.send(Command::Next { id: self.next_id, music, at, fade });
+    }
+    /// The clock and all commands are about the music that followed from now on.
+    pub fn turn_over(&mut self) {
+        if let Some(id) = self.clock.turn_over() {
+            self.current = Some(id);
+        }
+    }
     /// Continues at the same position with a changed version of the music.
     pub fn swap(&mut self, music: Arc<Music>) {
         self.send(Command::Swap(music));

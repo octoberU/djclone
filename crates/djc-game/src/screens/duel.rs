@@ -890,7 +890,7 @@ impl Screen for Duel {
             let from = vec2(if seat.highway.flipped { 1920.0 - 948.0 } else { 948.0 }, 1060.0);
             c.scope(|c| {
                 c.translate(CENTER[who] - from.x, 0.0).scale_at(from, SCALE, SCALE);
-                seat.highway.draw(c, &mut cx.fonts, session, now);
+                seat.highway.draw(c, &mut cx.fonts, session, now, None);
             });
         }
         self.tower.draw(c, &mut cx.fonts, &self.battle);

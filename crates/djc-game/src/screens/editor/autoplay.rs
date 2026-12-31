@@ -165,7 +165,7 @@ impl Autoplay {
     }
 
     pub fn draw(&self, c: &mut Canvas, fonts: &mut Fonts, now: f64) {
-        self.highway.draw(c, fonts, &self.session, now);
+        self.highway.draw(c, fonts, &self.session, now, None);
     }
     pub fn draw_hud(&self, c: &mut Canvas, fonts: &mut Fonts, credits: bool) {
         self.hud.draw(c, fonts, credits);

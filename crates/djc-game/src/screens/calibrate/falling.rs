@@ -84,7 +84,7 @@ impl Falling {
         if backdrop {
             c.stage = Some(self.night.at(self.view, NIGHT));
         }
-        self.highway.draw(c, fonts, &self.session, self.view);
+        self.highway.draw(c, fonts, &self.session, self.view, None);
     }
 }
 
