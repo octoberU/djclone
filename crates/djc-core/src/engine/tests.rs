@@ -338,6 +338,16 @@ fn a_tap_on_a_lane_that_is_cut_breaks_the_streak() {
     assert!(events(&mut s).contains(&Event::Stray { lane: Lane::Green }));
 }
 
+#[test]
+fn a_press_with_nothing_there_breaks_the_streak_on_every_difficulty() {
+    for d in crate::Difficulty::ALL {
+        let mut s = session_with(taps(3), Rules::for_difficulty(d));
+        s.input(at(1.0, Action::Down(Lane::Red)));
+        s.input(at(1.25, Action::Down(Lane::Blue)));
+        assert_eq!(s.streak(), 0, "{d:?}");
+    }
+}
+
 fn fades() -> Chart {
     let f = |beat: Tick, pos| FaderChange { tick: beat * PPQ, pos };
     Chart { fader: vec![f(4, FaderPos::Left), f(6, FaderPos::Center)], ..taps(1) }

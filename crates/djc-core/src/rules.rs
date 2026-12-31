@@ -90,8 +90,8 @@ impl Rules {
         use crate::Difficulty::*;
         let base = Self::default();
         match d {
-            Easy => Self { tap_window: 0.130, fade_window: 0.200, spike_window: 0.160, strict_taps: false, ..base },
-            Medium => Self { tap_window: 0.115, fade_window: 0.175, spike_window: 0.140, strict_taps: false, ..base },
+            Easy => Self { tap_window: 0.130, fade_window: 0.200, spike_window: 0.160, ..base },
+            Medium => Self { tap_window: 0.115, fade_window: 0.175, spike_window: 0.140, ..base },
             Hard | Expert => base,
         }
     }
