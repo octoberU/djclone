@@ -256,6 +256,6 @@ impl Screen for DuelResults {
         });
         let first = if t.t < VERDICT { "SKIP" } else { "CONTINUE" };
         let again = if self.setup.players.iter().all(|p| p.control.human()) { "REMATCH" } else { "TRY AGAIN" };
-        look::hints(cx, c, &[(first, theme::GREEN, "Enter"), (again, theme::BLUE, "D")]);
+        look::hints(cx, c, &[(first, theme::GREEN, "Enter"), (again, theme::BLUE, look::BLUE_KEY)]);
     }
 }

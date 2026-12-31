@@ -212,7 +212,7 @@ impl Screen for Results {
             self.draw_confetti(c, end + CHEER);
         }
         let last = if t.t < end { ("SKIP", theme::GREEN, "Enter") } else { ("CONTINUE", theme::GREEN, "Enter") };
-        look::hints(cx, c, &[last, ("PLAY AGAIN", theme::BLUE, "D")]);
+        look::hints(cx, c, &[last, ("PLAY AGAIN", theme::BLUE, look::BLUE_KEY)]);
     }
 }
 

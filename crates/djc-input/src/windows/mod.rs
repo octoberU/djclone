@@ -1,11 +1,15 @@
-//! XInput, WinUSB and HID.
+//! XInput, WinUSB, HID and raw input.
 
 mod deck;
+mod mouse;
 
 pub use deck::Deck;
+pub use mouse::Mouse;
 
 use crate::pad::{Pad, Profile};
-use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, MAPVK_VK_TO_CHAR, MAPVK_VSC_TO_VK, MapVirtualKeyW,
+};
 use windows::Win32::UI::Input::XboxController::{
     XINPUT_CAPABILITIES, XINPUT_DEVSUBTYPE_GAMEPAD, XINPUT_FLAG, XINPUT_STATE, XInputGetCapabilities, XInputGetState,
 };
@@ -71,6 +75,34 @@ impl Keys {
     pub fn down(&self, code: u8) -> bool {
         unsafe { GetAsyncKeyState(code as i32) < 0 }
     }
+}
+
+/// The sign on a key in the player's layout.
+pub fn letter(code: u8) -> Option<char> {
+    // The highest bit marks an accent that waits for its letter.
+    let sign = unsafe { MapVirtualKeyW(code as u32, MAPVK_VK_TO_CHAR) } & 0x7fff_ffff;
+    char::from_u32(sign).filter(|c| !c.is_control() && !c.is_whitespace())
+}
+
+/// See [`crate::code::at`].
+pub fn at(code: u8) -> u8 {
+    // Rows of an American keyboard, and the number of the first key.
+    const ROWS: [(&[u8], u32); 5] = [
+        (b"1234567890\xbd\xbb", 2),
+        (b"QWERTYUIOP\xdb\xdd", 16),
+        (b"ASDFGHJKL\xba\xde\xc0", 30),
+        (b"\xdcZXCVBNM\xbc\xbe\xbf", 43),
+        (b"\xe2", 86),
+    ];
+    let place = ROWS.iter().find_map(|(row, first)| Some(first + row.iter().position(|k| *k == code)? as u32));
+    let own = place.map_or(0, |p| unsafe { MapVirtualKeyW(p, MAPVK_VSC_TO_VK) }) as u8;
+    if crate::code::usable(own) { own } else { code }
+}
+
+/// See [`crate::code::european`].
+pub fn european() -> bool {
+    // Windows gives American keyboards this key too, with a sign that is already on another one.
+    at(0xe2) != 0xe2 || letter(0xe2).is_some_and(|c| c != '\\')
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ use crate::tower::Tower;
 use djc_audio::Music;
 use djc_core::battle::{self, Mode};
 use djc_core::{Action, Battle, Clash, Compiled, Difficulty, Event as Judged, Input, Lane, Power, Rival};
-use djc_input::{Button, Event, Hand, Kind, Source};
+use djc_input::{Button, Event, Hand, Hands, Kind, Source};
 use djc_platform::host_time;
 use djc_song::Song;
 use djc_ui::anim::{Ease, Timeline};
@@ -281,7 +281,8 @@ impl Duel {
         }
     }
 
-    fn platter(&mut self, cx: &mut Cx, who: usize, raw: i32, time: f64) {
+    /// `deck` as for a single player.
+    fn platter(&mut self, cx: &mut Cx, who: usize, raw: i32, time: f64, deck: bool) {
         let turned = self.seats[who].hand.read(raw, time);
         if self.spin.is_some() || self.battle.is_locked(who) {
             self.seats[who].hand.scratched();
@@ -298,7 +299,7 @@ impl Duel {
             seat.scratched[n.lane.index()] = true;
             seat.highway.platter(session);
         }
-        if scratch_near(session) || self.battle.rewind() != Some(who) {
+        if !deck || scratch_near(session) || self.battle.rewind() != Some(who) {
             seat.hand.scratched();
         } else if seat.hand.threw_back() {
             self.act(cx, who, time, Action::Rewind);
@@ -694,6 +695,15 @@ impl Screen for Duel {
         matches!(self.state, State::Playing | State::CountIn(_))
     }
 
+    fn hands(&self, cx: &Cx) -> Hands {
+        let plays = |c| self.setup.players.iter().any(|p| p.control == c);
+        match self.state {
+            State::Playing | State::CountIn(_) if plays(Control::Device(Source::Keyboard)) => Hands::KeysAndMouse,
+            State::Playing | State::CountIn(_) if plays(Control::Any) => own_hands(cx),
+            _ => Hands::Menu,
+        }
+    }
+
     fn input(&mut self, cx: &mut Cx, e: &Event) -> Go {
         let who = (0..2).find(|&w| self.setup.players[w].control.hears(e.source));
         if let Kind::Connected(false) = e.kind {
@@ -722,7 +732,7 @@ impl Screen for Duel {
                 (_, Button::Rewind, true) => self.act(cx, who, e.time, Action::Rewind),
                 _ => {}
             },
-            Kind::Platter { raw, .. } => self.platter(cx, who, raw, e.time),
+            Kind::Platter { raw, .. } => self.platter(cx, who, raw, e.time, e.source != Source::Keyboard),
             Kind::Fader { zone, .. } => self.act(cx, who, e.time, Action::Fader(zone)),
             Kind::Effects(position) => self.act(cx, who, e.time, Action::Dial(position)),
             _ => {}

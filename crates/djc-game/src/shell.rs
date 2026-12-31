@@ -13,7 +13,7 @@ mod imp {
     use super::{EventLoop, Window};
     use std::sync::Arc;
     use winit::error::EventLoopError;
-    use winit::event::WindowEvent;
+    use winit::event::{DeviceEvent, WindowEvent};
     use winit::platform::windows::{IconExtWindows, WindowExtWindows};
     use winit::raw_window_handle::{
         DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawWindowHandle, WindowHandle,
@@ -36,6 +36,7 @@ mod imp {
 
     /// `djc_input` finds out everything by itself.
     pub fn event(_: &Window, _: &WindowEvent) {}
+    pub fn device(_: &Window, _: &DeviceEvent) {}
 
     /// For `djc_platform`.
     pub fn handle(window: &Window) -> Option<isize> {
@@ -69,9 +70,10 @@ mod imp {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{EventLoop, Window};
+    use djc_input::code;
     use std::sync::Arc;
     use winit::error::EventLoopError;
-    use winit::event::{ElementState, WindowEvent};
+    use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
     use winit::keyboard::Key;
     use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
     use winit::platform::scancode::PhysicalKeyExtScancode;
@@ -130,7 +132,33 @@ mod imp {
                     djc_input::typed(key, letter, event.state == ElementState::Pressed);
                 }
             }
+            WindowEvent::MouseInput { button, state, .. } if handle(window) == Some(0) => {
+                let code = match button {
+                    MouseButton::Left => code::LEFT_BUTTON,
+                    MouseButton::Right => code::RIGHT_BUTTON,
+                    MouseButton::Middle => code::MIDDLE_BUTTON,
+                    MouseButton::Back => code::SIDE_BACK,
+                    MouseButton::Forward => code::SIDE_FORWARD,
+                    MouseButton::Other(_) => return,
+                };
+                djc_input::press(code, *state == ElementState::Pressed);
+            }
+            WindowEvent::MouseWheel { delta, .. } if handle(window) == Some(0) => {
+                djc_input::rolled(match delta {
+                    MouseScrollDelta::LineDelta(_, y) => *y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 100.0,
+                });
+            }
             _ => {}
+        }
+    }
+
+    /// The movement of the mouse, where the X server does not tell.
+    pub fn device(window: &Window, event: &DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event
+            && handle(window) == Some(0)
+        {
+            djc_input::slid(delta.0 as f32, delta.1 as f32);
         }
     }
 

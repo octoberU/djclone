@@ -478,7 +478,7 @@ impl Screen for SongSelect {
 
 /// Only the three platter buttons use the menu's colored button symbols.
 fn draw_hints(cx: &mut Cx, c: &mut Canvas, difficulty: Option<Difficulty>) {
-    let buttons = [("PLAY", theme::GREEN, "Enter"), ("BACK", theme::RED, "Esc"), ("DEMO", theme::BLUE, "D")];
+    let buttons = [("PLAY", theme::GREEN, "Enter"), ("BACK", theme::RED, "Esc"), ("DEMO", theme::BLUE, look::BLUE_KEY)];
     if cx.controller.is_none() {
         return look::hints(
             cx,

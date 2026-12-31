@@ -1,23 +1,26 @@
-//! Turntable and keyboard, read on their own threads and timestamped there.
+//! Turntable, keyboard and mouse, read on their own threads and timestamped there.
 
 mod decode;
 mod hand;
 mod keyboard;
 mod pad;
 mod ps3;
+mod rub;
 mod system;
 
-/// How this system reads devices: `Pads` for controllers of the Xbox 360, `Deck` for the PS3 mode, and `Keys`.
+/// How this system reads devices: `Pads` for controllers of the Xbox 360, `Deck` for the PS3 mode, `Keys` and
+/// `Mouse`.
 #[cfg_attr(windows, path = "windows/mod.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/mod.rs")]
 mod devices;
 
 #[cfg(target_os = "linux")]
-pub use devices::{forget_keys, typed};
+pub use devices::{forget_keys, press, rolled, slid, typed};
 
 pub use decode::{Calibration, Decoder, RawPad};
 pub use hand::Hand;
-pub use keyboard::{Key, KeyMap};
+pub use keyboard::{Control, FaderKeys, Forward, Hands, Key, KeyMap, Mouse, code};
+pub use rub::Lean;
 pub use system::{InputConfig, InputSystem, PS3_SLOT, Snapshot};
 
 use djc_core::FaderPos;
@@ -46,6 +49,7 @@ pub enum Button {
 pub enum Source {
     /// XInput slot, or `PS3_SLOT`.
     Pad(u8),
+    /// Also the mouse.
     Keyboard,
 }
 
@@ -70,6 +74,15 @@ pub enum Kind {
     /// Effects dial from -1 to 1.
     Effects(f32),
     Connected(bool),
+    /// Any key, by its [`code`], and the movement of the mouse in its own steps. Only with [`Hands::Binding`].
+    Key {
+        code: u8,
+        down: bool,
+    },
+    Mouse {
+        x: f32,
+        y: f32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

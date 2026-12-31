@@ -1,4 +1,4 @@
-use super::{Calibrate, DeckTest, List, ToolsScreen};
+use super::{Calibrate, DeckTest, List, Patch, ToolsScreen};
 use crate::app::{Cx, Go, Nav, Screen};
 use crate::look;
 use crate::settings::{FrameSync, Output, Settings};
@@ -26,6 +26,7 @@ enum Item {
     Sync,
     Chip,
     Fps,
+    Keys,
     Flipped,
     InvertPlatter,
     InvertFader,
@@ -34,11 +35,12 @@ enum Item {
 }
 
 use Item::*;
-const SECTIONS: [(&str, &[Item]); 6] = [
+const SECTIONS: [(&str, &[Item]); 7] = [
     ("Player", &[Name, LaneSpeed, Updates]),
     ("Sound", &[Master, Music, Sfx, Tune, Output]),
     ("Timing", &[Calibrate, AudioOffset, VideoOffset]),
     ("Display", &[Fullscreen, Street, Backdrop, Sync, Chip, Fps]),
+    ("Controls", &[Keys]),
     ("Turntable", &[Flipped, InvertPlatter, InvertFader, Test]),
     ("Editor", &[Tools]),
 ];
@@ -66,19 +68,20 @@ pub struct SettingsScreen {
     /// Index of the letter being changed in the name.
     editing: Option<usize>,
     clicked: bool,
+    in_song: bool,
 }
 
 impl SettingsScreen {
     pub fn new() -> Self {
-        Self::with(|_| true)
+        Self::with(false, |_| true)
     }
 
     /// Without the items that would interrupt a paused song.
     pub fn during_song() -> Self {
-        Self::with(|i| !matches!(i, Output | Tune | Calibrate | Name | Updates | Tools))
+        Self::with(true, |i| !matches!(i, Output | Tune | Calibrate | Name | Updates | Tools))
     }
 
-    fn with(keep: impl Fn(Item) -> bool) -> Self {
+    fn with(in_song: bool, keep: impl Fn(Item) -> bool) -> Self {
         let (mut sections, mut items, mut places, mut y) = (vec![], vec![], vec![], 0.0);
         for (name, all) in SECTIONS {
             let kept: Vec<Item> = all.iter().copied().filter(|&i| keep(i)).collect();
@@ -105,6 +108,7 @@ impl SettingsScreen {
             t: Timeline::default(),
             editing: None,
             clicked: false,
+            in_song,
         }
     }
 
@@ -156,7 +160,7 @@ impl SettingsScreen {
                 let i = all.iter().position(|x| *x == s.sync).unwrap_or(1) as i32;
                 s.sync = all[(i + d as i32).rem_euclid(3) as usize];
             }
-            Name | Calibrate | Test | Tools => return,
+            Name | Calibrate | Keys | Test | Tools => return,
         }
         match self.item() {
             Master | Music | Sfx => cx.apply_volumes(),
@@ -205,6 +209,7 @@ impl SettingsScreen {
                 "On laptops with two chips, the display's own avoids copying each frame. Takes effect the next time you start the game.".into(),
             ),
             Fps => ("Show frame rate", yes(s.show_fps), String::new()),
+            Keys => ("Keyboard and mouse", "Open".into(), String::new()),
             Flipped => ("Flipped buttons", yes(s.input.flipped), "For a platter turned around, with its buttons on the right. Mirrors the highway, and turns platter and crossfader to match.".into()),
             InvertPlatter => ("Reverse platter", yes(s.input.calibration.invert_platter), "Turn this on if the platter runs the wrong way on the test screen.".into()),
             InvertFader => ("Reverse crossfader", yes(s.input.calibration.invert_fader), "Turn this on if left and right are swapped on the test screen.".into()),
@@ -263,6 +268,10 @@ impl Screen for SettingsScreen {
                     cx.play_sfx(|s| &s.confirm);
                     return Go::Push(Box::new(Calibrate::new()));
                 }
+                Keys => {
+                    cx.play_sfx(|s| &s.confirm);
+                    return Go::Push(Box::new(Patch::new(cx, self.in_song)));
+                }
                 Test => {
                     cx.play_sfx(|s| &s.confirm);
                     return Go::Push(Box::new(DeckTest::new(cx.settings.input.flipped)));
@@ -294,7 +303,11 @@ impl Screen for SettingsScreen {
         look::hints(
             cx,
             c,
-            &[("SELECT", theme::GREEN, "Enter"), ("BACK", theme::RED, "Esc"), ("NEXT SECTION", theme::BLUE, "D")],
+            &[
+                ("SELECT", theme::GREEN, "Enter"),
+                ("BACK", theme::RED, "Esc"),
+                ("NEXT SECTION", theme::BLUE, look::BLUE_KEY),
+            ],
         );
     }
 }
@@ -362,7 +375,7 @@ impl SettingsScreen {
         let value = Self::describe(item, cx).1;
         let from =
             if Self::level(item, cx).is_some() { LEVEL.x } else { VALUE - cx.fonts.width(Face::Bold, &value, 32.0) };
-        (!matches!(item, Name | Calibrate | Test | Tools)).then_some((from - 28.0, VALUE + 34.0))
+        (!matches!(item, Name | Calibrate | Keys | Test | Tools)).then_some((from - 28.0, VALUE + 34.0))
     }
 
     fn level(item: Item, cx: &mut Cx) -> Option<&mut f32> {
@@ -498,14 +511,14 @@ mod tests {
     #[test]
     fn every_setting_is_in_one_section() {
         let all = SettingsScreen::new();
-        assert_eq!((all.items.len(), all.sections.len()), (22, 6));
+        assert_eq!((all.items.len(), all.sections.len()), (23, 7));
         for (i, item) in all.items.iter().enumerate() {
             assert!(!all.items[..i].contains(item));
         }
         assert!(all.places.windows(2).all(|p| p[1] - p[0] >= PITCH));
         // Sections may start with another item during a song.
         let some = SettingsScreen::during_song();
-        assert_eq!(some.items.len(), 16);
+        assert_eq!(some.items.len(), 17);
         for (s, &(_, first)) in some.sections.iter().enumerate() {
             let mut at = SettingsScreen::during_song();
             at.list.index = first;

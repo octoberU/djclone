@@ -42,16 +42,18 @@ the same screen. To keep them somewhere else, for example on another drive, make
 Everything else in the editor works without them.
 
 
-CONTROLS             TURNTABLE               KEYBOARD
+CONTROLS             TURNTABLE               KEYBOARD AND MOUSE
 
 Green, red, blue     Platter buttons         A S D
-Scratch              Platter                 J K
+Scratch              Platter                 Mouse
 Crossfader           Crossfader              Q left, E right
-Effects              Effects dial            U I
-Euphoria             Euphoria button         Space
+Effects              Effects dial            Z C
+Euphoria             Euphoria button         W
 Rewind               Spin the platter back   R
 Menus                D-pad, green, red       Arrows, Enter, Esc
 Pause                Start                   Esc
+
+All of these keys and the speed of the mouse can be changed in the settings, under Controls.
 
 Connect a PS3 or Santroller deck over USB or pair an Xbox 360 turntable with an Xbox 360 wireless receiver for Windows.
 {windows}Choose "Test turntable" to check the buttons, platter, dial and fader. Xbox 360 support was tested with simulated reports.

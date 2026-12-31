@@ -31,6 +31,27 @@ impl Table {
 
 static TYPED: Table = Table::new();
 
+/// A button of the mouse, by its virtual-key code.
+pub fn press(code: u8, down: bool) {
+    TYPED.set(code, down);
+}
+
+/// The sign on a key of an American keyboard.
+pub fn letter(code: u8) -> Option<char> {
+    const SIGNS: [(u8, &str); 2] = [(0xba, ";=,-./`"), (0xdb, "[\\]'")];
+    let sign = |(first, signs): (u8, &str)| signs.chars().nth(code.checked_sub(first)? as usize);
+    SIGNS.into_iter().find_map(sign).or((code == 0xe2).then_some('<'))
+}
+
+/// See [`crate::code::at`]. Apart from letters, codes are places here, see [`Layout`].
+pub fn at(code: u8) -> u8 {
+    code
+}
+
+pub fn european() -> bool {
+    false
+}
+
 /// For windows without the X server: a key by its number in the kernel, and the letter on it in the player's layout.
 pub fn typed(key: u32, letter: Option<char>, down: bool) {
     match letter.map(|c| c.to_ascii_uppercase()) {
@@ -256,9 +277,10 @@ mod tests {
     }
 
     #[test]
-    fn every_key_of_the_default_map_has_a_place() {
-        for (code, _) in crate::KeyMap::default().0 {
+    fn every_key_that_can_be_chosen_has_a_place() {
+        for code in crate::code::all().filter(|c| !crate::code::mouse(*c)) {
             assert_ne!(places(code)[0], 0, "{code:#x}");
+            assert_ne!(crate::code::name(code), "?", "{code:#x}");
         }
     }
 

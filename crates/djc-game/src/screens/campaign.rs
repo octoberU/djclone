@@ -323,7 +323,7 @@ impl Screen for CampaignScreen {
         }
         hints.push(("BACK", theme::RED, "Esc"));
         if !self.campaign.decks.is_empty() {
-            hints.push(("POWER DECKS", theme::BLUE, "D"));
+            hints.push(("POWER DECKS", theme::BLUE, look::BLUE_KEY));
         }
         look::hints(cx, c, &hints);
     }

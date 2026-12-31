@@ -18,5 +18,8 @@ windows.workspace = true
 libc.workspace = true
 x11rb.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true

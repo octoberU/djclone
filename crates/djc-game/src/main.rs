@@ -34,8 +34,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::event::{DeviceEvent, DeviceId, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents};
 use winit::window::{Fullscreen, Window, WindowId};
 
 /// `djc-tools dist` adds the date, so that builds can be told apart.
@@ -351,6 +351,14 @@ impl ApplicationHandler for Program {
         }
     }
 
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let Stage::Playing(game) = &self.stage
+            && let Some((window, _)) = &game.window
+        {
+            shell::device(window, &event);
+        }
+    }
+
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         match &mut self.stage {
             Stage::Loading(loading) if !loading.ready() => {
@@ -433,6 +441,10 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
     let events = shell::event_loop()?;
+    if cfg!(windows) {
+        // Only one window of a program gets the raw movement of the mouse, and `djc_input` has one for it.
+        events.listen_device_events(DeviceEvents::Never);
+    }
     djc_platform::boost_frame_thread();
     let mut program = Program { root, windowed, demo, stage: Stage::Closed, error: None };
     events.run_app(&mut program)?;

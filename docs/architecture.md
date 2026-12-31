@@ -5,7 +5,7 @@
 | `djc-core` | Charts, tempo, judging, scoring | |
 | `djc-platform` | What [every system](#systems) does its own way: clock, file dialog, clipboard, trash, child processes, downloads | |
 | `djc-audio` | Output, mixer, effects, scratching, song clock, time stretching, FLAC writer | core, platform |
-| `djc-input` | Turntable and keyboard, on their own threads | core, platform |
+| `djc-input` | Turntable, keyboard and mouse, on their own threads | core, platform |
 | `djc-song` | Song folders and zip files, library, saved scores | core |
 | `djc-analysis` | Beat, key, loudness, band splitting, waveforms | core, audio |
 | `djc-edit` | Editor document: project file, undo, publishing | core, song |
@@ -33,6 +33,7 @@ Everything that depends on the system is in one of these places. Each has a file
 - **Clock:** `djc_platform::host_time` has to be the clock that the audio positions and the input events use. That is `QueryPerformanceCounter` on Windows and `CLOCK_MONOTONIC` on Linux.
 - **Controllers:** `Pad` in `djc-input/src/pad.rs` has the units of XInput, and PS3 reports are decoded in `ps3.rs`. A system only has to fill these in.
 - **Keyboard on Linux:** X11 is used where it is available, also through XWayland, because it can be asked for the keys 1000 times a second. With Wayland alone, keys arrive with the events of the window.
+- **Mouse:** its raw movement turns the platter, without the acceleration of the system. Windows reports it to one window of a program, which is a hidden one in `djc-input/src/windows/mouse.rs`. On Linux it comes from XInput 2, or from the events of the window with Wayland alone.
 - **Graphics:** DirectX 12, then Vulkan on Windows. Vulkan on Linux.
 - **Fonts:** come from the system, so text looks different on Linux. `assets/fonts/bold.ttf`, `regular.ttf` and `poster.ttf` go first if they exist.
 
@@ -50,7 +51,7 @@ Without a Linux computer, `docs/linux.md` has a container that builds and tests 
 
 The sound card is the clock. `djc-audio` pairs the playback position with the system clock and smooths the pairs, and `SongClock::at(host_time)` converts any timestamp to song time.
 
-The input thread timestamps every change (1000 Hz polling for controllers and keyboard; PS3 reports arrive at about 100 Hz and are stamped on arrival). Judging uses these timestamps, so frame rate does not affect hits. `cargo run -p djc-input --example monitor` prints the events.
+The input thread timestamps every change (1000 Hz polling for controllers and keyboard; PS3 reports arrive at about 100 Hz and are stamped on arrival). The mouse can report more often than that, so `djc-input/src/rub.rs` turns its steps into readings like those of a platter. The hand may rub up and down or sideways: `Lean` notices which, so that the drift of a stroke does not count. Judging uses these timestamps, so frame rate does not affect hits. `cargo run -p djc-input --example monitor` prints the events.
 
 `Renderer::begin` waits for the display before input and clock are read, with at most one frame queued.
 
@@ -112,6 +113,8 @@ A `Screen` implements `nav`, `input`, `update` and `draw`, and returns a `Go` (s
 To add one: put it in `screens/`, export it from `screens/mod.rs`, push it from somewhere, and add it to `capture.rs` so it can be rendered without a window.
 
 Controls in `widgets.rs` are immediate mode and belong in `Screen::draw`. The turntable and game keys come from the input thread instead of the window; a screen with text fields returns `true` from `raw` so that typing does not trigger them.
+
+`Screen::hands` says what keyboard and mouse are for. In menus Enter, Esc and the arrows always work, whatever the player put on them. In a song the player's own keys come first, and the mouse is held and turns the platter unless somebody plays with a controller. `screens/patch` is where keys are chosen, and gets every key as `Kind::Key`.
 
 ## Editor
 

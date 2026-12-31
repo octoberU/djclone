@@ -9,7 +9,7 @@ use anyhow::Context;
 use djc_audio::{AudioEngine, Backend, Clip, Music};
 use djc_core::FaderPos;
 use djc_gfx::{Shift, Style};
-use djc_input::{Button, Event, InputSystem, Kind, Snapshot};
+use djc_input::{Button, Event, Hands, InputSystem, Kind, Snapshot};
 use djc_jobs::update::{Release, Updates};
 use djc_platform::host_time;
 use djc_song::{Library, Progress, ScoreBook, Song, Source};
@@ -121,6 +121,10 @@ pub trait Screen {
     }
     fn update(&mut self, cx: &mut Cx, dt: f32) -> Go;
     fn draw(&mut self, cx: &mut Cx, c: &mut Canvas);
+    /// What keyboard and mouse are used for.
+    fn hands(&self, _cx: &Cx) -> Hands {
+        Hands::Menu
+    }
     /// Part of playing a song. Gets a different transition than menus.
     fn song(&self) -> bool {
         false
@@ -323,7 +327,8 @@ struct Menus {
 
 /// Platter travel per menu step, in raw speed times seconds.
 const STEP: f32 = 0.20;
-const REPEAT: (f32, f32) = (0.38, 0.085);
+/// Seconds until an arrow that is held repeats, and between repeats.
+pub const REPEAT: (f32, f32) = (0.38, 0.085);
 
 impl Menus {
     fn translate(&mut self, e: &Event) -> Option<Nav> {
@@ -427,6 +432,8 @@ pub struct App {
     quit: bool,
     focused: bool,
     last: f64,
+    /// What the input system was last told.
+    hands: Hands,
 }
 
 impl App {
@@ -442,6 +449,7 @@ impl App {
             quit: false,
             focused: true,
             last: host_time(),
+            hands: Hands::Menu,
         }
     }
 
@@ -520,6 +528,11 @@ impl App {
         }
         self.shift.t += if std::mem::take(&mut self.fresh) { 0.0 } else { dt };
         self.apply(go);
+        let hands = self.stack.last().filter(|_| !self.covered()).map_or(Hands::Menu, |top| top.hands(&self.cx));
+        if hands != self.hands {
+            self.hands = hands;
+            self.cx.input.set_hands(hands);
+        }
         let quiet = !self.focused || !self.cx.settings.menu_music || self.quit || self.stack.iter().any(|s| s.quiet());
         let Cx { tune, audio, street, settings, .. } = &mut self.cx;
         tune.follow(audio, street, settings, quiet, dt);
@@ -604,7 +617,17 @@ impl App {
 
     /// Whether the pointer shows: always on desktop screens, elsewhere only just after it moved.
     pub fn show_pointer(&self) -> bool {
-        self.cx.desk.still < 1.5 || self.stack.last().is_some_and(|top| top.desktop())
+        !self.holds_mouse() && self.cx.desk.still < 1.5 || self.stack.last().is_some_and(|top| top.desktop())
+    }
+
+    /// Whether the mouse is a platter now, and no pointer.
+    pub fn holds_mouse(&self) -> bool {
+        self.focused && self.hands == Hands::KeysAndMouse
+    }
+
+    /// Whether somebody plays. Bumping the mouse does not take the song away from a turntable then.
+    pub fn playing(&self) -> bool {
+        matches!(self.hands, Hands::Keys | Hands::KeysAndMouse)
     }
 
     /// Turns a position in window pixels into layout units.
@@ -760,6 +783,37 @@ mod tests {
         run(&mut app, Some(Button::Up), 0.1);
         run(&mut app, Some(Button::Confirm), 1.2);
         assert_eq!(app.stack.len(), menu + 1, "quit returns to song select");
+        _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The mouse is a pointer in menus and a platter in songs, unless there is a real one.
+    #[test]
+    fn the_mouse_changes_hands() {
+        let root = std::env::temp_dir().join(format!("djclone-hands-{}", std::process::id()));
+        let song = crate::capture::sampler_song(&root.join("songs")).unwrap();
+        let mut cx = Cx::new(&root, true).unwrap();
+        let (hard, mode) = (djc_core::Difficulty::Hard, crate::screens::Mode::Player);
+        let play = crate::screens::Play::new(&mut cx, &song, hard, mode).unwrap();
+        let mut app = App::new(cx, Box::new(crate::screens::MainMenu::new()));
+        app.show(Box::new(play));
+        let run = |app: &mut App, events: &[Event]| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.cx.audio.update();
+            app.step(events, 0.005);
+        };
+        run(&mut app, &[]);
+        assert_eq!((app.hands, app.playing()), (Hands::Menu, false), "while it loads");
+        let limit = host_time() + 20.0;
+        while !app.playing() && host_time() < limit {
+            run(&mut app, &[]);
+        }
+        assert!(app.hands == Hands::KeysAndMouse && app.holds_mouse());
+        app.cx.controller = Some(0);
+        run(&mut app, &[]);
+        assert!(app.hands == Hands::Keys && !app.holds_mouse());
+        let kind = Kind::Button { button: Button::Start, down: true };
+        run(&mut app, &[Event { time: host_time(), source: Source::Keyboard, kind }]);
+        assert_eq!(app.hands, Hands::Menu, "paused");
         _ = std::fs::remove_dir_all(root);
     }
 

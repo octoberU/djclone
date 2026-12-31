@@ -586,6 +586,7 @@ dependencies = [
  "log",
  "rtrb",
  "serde",
+ "serde_json",
  "windows 0.101.0",
  "x11rb",
 ]

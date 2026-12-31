@@ -3,7 +3,7 @@
 use djc_audio::Backend;
 use djc_core::{Difficulty, Power};
 use djc_gfx::Sync;
-use djc_input::InputConfig;
+use djc_input::{InputConfig, Mouse};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -114,6 +114,8 @@ impl Settings {
         fix(&mut self.music, 0.0, 1.0, 0.9);
         fix(&mut self.sfx, 0.0, 1.0, 0.7);
         fix(&mut self.lane_speed, 0.5, 2.5, 1.0);
+        fix(&mut self.input.mouse.sensitivity, Mouse::LEAST, Mouse::MOST, 1.0);
+        self.input.bindings = std::mem::take(&mut self.input.bindings).sane();
         self.skill = self.skill.min(crate::screens::SKILLS - 1);
         self.player = self.player.trim().chars().take(10).collect();
         if self.player.is_empty() {
@@ -146,6 +148,10 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"player":"  ","lane_speed":99,"unknown":1}"#).unwrap();
         let s = s.sane();
         assert_eq!((s.player.as_str(), s.lane_speed, s.master), ("PLAYER", 2.5, 0.8));
+        // Before keys could be chosen they were saved as a list, which every player has. It counts for nothing now.
+        let old = r#"{"master":0.5,"input":{"flipped":true,"keys":[[65,{"button":"green"}],[74,{"platter":-6}]]}}"#;
+        let s = serde_json::from_str::<Settings>(old).unwrap().sane();
+        assert_eq!((s.master, s.input.flipped, s.input.bindings), (0.5, true, djc_input::KeyMap::default()));
         let all = serde_json::to_string(&Settings::default()).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&all).unwrap(), Settings::default());
     }

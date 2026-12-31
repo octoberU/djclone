@@ -156,6 +156,7 @@ impl DeckTest {
                 }
                 self.dial = Some(v);
             }
+            Kind::Key { .. } | Kind::Mouse { .. } => {}
             Kind::Connected(on) => {
                 self.note(if on { "Turntable connected" } else { "Turntable disconnected" }.into());
             }

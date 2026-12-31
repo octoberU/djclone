@@ -12,7 +12,7 @@ use djc_core::{
 };
 use djc_edit::Document;
 use djc_gfx::Renderer;
-use djc_input::{Button, Event, Kind, Source};
+use djc_input::{Button, Event, Kind, Source, code};
 use djc_song::{ChartRef, SONG_VERSION, Song, SongFile, Stems, Track, write_json};
 use djc_ui::anim::Ease;
 use djc_ui::{Canvas, Color, Key, Mods, MouseButton, Paint, Press, Print, Rect, ShapeKind, Stage, rgb, vec2, vec3};
@@ -381,6 +381,18 @@ fn shots(cx: &mut Cx, out: &Path, names: &[String]) -> anyhow::Result<Vec<Shot>>
     if wanted("credits") {
         add("credits", 0.5, Box::new(Credits::new()));
     }
+    if wanted("controls") {
+        add("controls", 2.5, Box::new(Patch::new(cx, false)));
+        let mut s = Patch::new(cx, false);
+        s.show(cx, &[Button::Right, Button::Right, Button::Confirm], b"SE");
+        add("controls-press", 0.35, Box::new(s));
+        let mut s = Patch::new(cx, false);
+        s.show(cx, &[Button::Down, Button::Down], b"AZ");
+        add("controls-used", 0.0, Box::new(s));
+        let mut s = Patch::new(cx, false);
+        s.show(cx, &[Button::Down], &[]);
+        add("controls-choices", 0.6, Box::new(s));
+    }
     if wanted("deck") {
         let mut s = DeckTest::new(cx.settings.input.flipped);
         deck_events().iter().for_each(|e| s.feed(e));
@@ -708,6 +720,9 @@ fn film(
         let events = press(app, i as f32 / rate as f32);
         app.step(&events, 1.0 / rate as f32);
         app.draw(canvas, SIZE);
+        if name == "film-controls" && app.cx.desk.still < 1.0 {
+            cursor(canvas, app.cx.desk.pointer);
+        }
         let shift = app.shift();
         let image = renderer.capture(canvas, &mut app.cx.fonts, shift)?;
         if images.send(image.rgba).is_err() {
@@ -755,6 +770,120 @@ fn film(
     std::fs::remove_file(&silent)?;
     println!("{}", path.display());
     Ok(())
+}
+
+/// The pointer of the system, which pictures do not have.
+fn cursor(c: &mut Canvas, at: djc_ui::Vec2) {
+    c.scope(|c| {
+        c.rotate_at(at, -2.05);
+        for (size, color) in [(46.0, rgb(0x0c080b)), (34.0, Color::WHITE)] {
+            let r = Rect::new(at.x - size + 3.0, at.y - size * 0.36, size, size * 0.72);
+            c.shape(ShapeKind::Triangle, r, 2.0, [0.0; 4], color);
+        }
+    });
+}
+
+/// Hands on a keyboard and a mouse, for the film of the screen for them.
+#[derive(Default)]
+struct Typist {
+    /// What happens when, last first.
+    left: Vec<(f32, Act)>,
+    /// Where the pointer goes from and to, and when.
+    glide: Option<(djc_ui::Vec2, djc_ui::Vec2, f32, f32)>,
+    fader: f32,
+    dial: f32,
+    turning: f32,
+    /// Speed and end of a scratch, and whether it goes sideways.
+    rub: Option<(f32, f32, bool)>,
+}
+
+#[derive(Clone, Copy)]
+enum Act {
+    Key(u8, bool),
+    Nav(Button),
+    Glide(f32, f32, f32),
+    Mouse(bool),
+    /// Back and forth this fast, for this long, and whether sideways.
+    Rub(f32, f32, bool),
+}
+
+impl Typist {
+    fn new(mut acts: Vec<(f32, Act)>) -> Self {
+        acts.sort_by(|a, b| b.0.total_cmp(&a.0));
+        Self { left: acts, ..Default::default() }
+    }
+
+    fn play(&mut self, app: &mut App, t: f32) -> Vec<Event> {
+        let mut now = vec![];
+        let desk = &mut app.cx.desk;
+        desk.end_frame(1.0 / 60.0);
+        while let Some((_, act)) = self.left.pop_if(|a| a.0 <= t) {
+            match act {
+                Act::Key(code, down) => {
+                    now.push(Kind::Key { code, down });
+                    let zone = |position: f32| {
+                        let zone = [FaderPos::Left, FaderPos::Center, FaderPos::Right][(position + 1.0) as usize];
+                        Kind::Fader { position, delta: 0.0, zone }
+                    };
+                    match app.cx.settings.input.bindings.control(code) {
+                        Some(djc_input::Control::FaderLeft) if down => {
+                            self.fader = (self.fader - 1.0).max(-1.0);
+                            now.push(zone(self.fader));
+                        }
+                        Some(djc_input::Control::FaderRight) if down => {
+                            self.fader = (self.fader + 1.0).min(1.0);
+                            now.push(zone(self.fader));
+                        }
+                        Some(djc_input::Control::EffectsLeft) => self.turning = if down { -1.0 } else { 0.0 },
+                        Some(djc_input::Control::EffectsRight) => self.turning = if down { 1.0 } else { 0.0 },
+                        _ => {}
+                    }
+                }
+                Act::Nav(button) => {
+                    let code = match button {
+                        Button::Confirm => 0x0d,
+                        Button::Back => code::ESCAPE,
+                        Button::Left => 0x25,
+                        Button::Up => 0x26,
+                        Button::Right => 0x27,
+                        Button::Down => 0x28,
+                        _ => b'D',
+                    };
+                    for down in [true, false] {
+                        now.extend([Kind::Key { code, down }, Kind::Button { button, down }]);
+                    }
+                }
+                Act::Glide(x, y, seconds) => self.glide = Some((desk.pointer, vec2(x, y), t, seconds)),
+                Act::Mouse(down) => {
+                    desk.button(MouseButton::Left, down);
+                    now.push(Kind::Key { code: code::LEFT_BUTTON, down });
+                }
+                Act::Rub(speed, seconds, sideways) => self.rub = Some((speed, t + seconds, sideways)),
+            }
+        }
+        if let Some((from, to, start, seconds)) = self.glide {
+            let was = desk.pointer;
+            desk.moved(from.lerp(to, Ease::InOutCubic.at((t - start) / seconds)));
+            let by = desk.pointer - was;
+            now.push(Kind::Mouse { x: by.x, y: by.y });
+            self.glide = self.glide.filter(|_| t < start + seconds);
+        }
+        if let Some((speed, end, sideways)) = self.rub {
+            let speed = if t < end { speed * (t * 14.0).sin() } else { 0.0 };
+            let far = speed * 14.0;
+            let (x, y) = if sideways { (far * 0.7, 0.0) } else { (0.0, -far) };
+            now.push(Kind::Mouse { x, y });
+            let raw = speed * app.cx.settings.input.mouse.sensitivity;
+            now.push(Kind::Platter { raw: raw.round() as i32, dt: 1.0 / 60.0 });
+            self.rub = self.rub.filter(|_| t < end);
+        }
+        if self.turning != 0.0 {
+            self.dial = (self.dial + self.turning * 1.5 / 60.0).clamp(-1.0, 1.0);
+            now.push(Kind::Effects(self.dial));
+        }
+        let time = djc_platform::host_time();
+        now.into_iter().map(|kind| Event { time, source: Source::Keyboard, kind }).collect()
+    }
 }
 
 /// The change of screens in the name of a picture or film.
@@ -951,6 +1080,87 @@ impl Screen for Reel {
     }
     fn draw(&mut self, cx: &mut Cx, c: &mut Canvas) {
         self.0.draw(cx, c);
+    }
+}
+
+/// A song played on keyboard and mouse, with a picture of the hands' work.
+struct Hands {
+    play: Play,
+    patch: Patch,
+    bot: Performer,
+    /// Keys that were tapped, and when they come up again.
+    taps: Vec<(u8, f64)>,
+    fader: f32,
+    dial: f32,
+    speed: i32,
+}
+
+impl Hands {
+    fn tap(&mut self, cx: &mut Cx, code: u8, until: f64) {
+        match self.taps.iter_mut().find(|t| t.0 == code) {
+            Some(t) => t.1 = until,
+            None => {
+                self.taps.push((code, until));
+                self.show(cx, Kind::Key { code, down: true });
+            }
+        }
+    }
+
+    fn show(&mut self, cx: &mut Cx, kind: Kind) {
+        self.patch.input(cx, &Event { time: 0.0, source: Source::Keyboard, kind });
+    }
+}
+
+impl Screen for Hands {
+    fn song(&self) -> bool {
+        true
+    }
+    fn update(&mut self, cx: &mut Cx, dt: f32) -> Go {
+        let now = djc_platform::host_time();
+        let events = match cx.audio.clock().running() {
+            true => self.bot.play(now, cx.audio.clock().at(now)),
+            false => vec![],
+        };
+        for e in events {
+            self.play.input(cx, &e);
+            match e.kind {
+                Kind::Button { button, down } => {
+                    let code = match button {
+                        Button::Green => b'A',
+                        Button::Red => b'S',
+                        _ => b'D',
+                    };
+                    self.show(cx, Kind::Key { code, down });
+                    if !down {
+                        self.speed = 0;
+                    }
+                }
+                Kind::Platter { raw, .. } => self.speed = raw.signum(),
+                Kind::Fader { position, .. } => {
+                    self.tap(cx, if position < self.fader { b'Q' } else { b'E' }, now + 0.12);
+                    self.fader = position;
+                }
+                Kind::Effects(v) if v != self.dial => {
+                    self.tap(cx, if v < self.dial { b'Z' } else { b'C' }, now + 0.12);
+                    self.dial = v;
+                }
+                _ => {}
+            }
+        }
+        while let Some(i) = self.taps.iter().position(|t| t.1 < now) {
+            let code = self.taps.remove(i).0;
+            self.show(cx, Kind::Key { code, down: false });
+        }
+        if self.speed != 0 {
+            self.show(cx, Kind::Mouse { x: 0.0, y: self.speed as f32 * -110.0 });
+            self.show(cx, Kind::Platter { raw: self.speed * 6, dt });
+        }
+        self.patch.update(cx, dt);
+        self.play.update(cx, dt)
+    }
+    fn draw(&mut self, cx: &mut Cx, c: &mut Canvas) {
+        self.play.draw(cx, c);
+        self.patch.draw_small(cx, c);
     }
 }
 
@@ -1448,6 +1658,78 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
             }
             now
         })?;
+    }
+    // From the settings to the keys: trying them, and then moving some.
+    if names.iter().any(|n| n == "film-controls") {
+        use Act::*;
+        use Button::{Back, Blue, Confirm, Down, Left, Right, Up};
+        let mut acts: Vec<(f32, Act)> = [0.7, 1.0, 1.3, 1.6].map(|t| (t, Nav(Blue))).into();
+        acts.push((2.3, Nav(Confirm)));
+        // Down for a moment, at each of these times.
+        for (t, key, held) in [
+            (5.2, b'A', 0.12),
+            (5.5, b'S', 0.12),
+            (5.8, b'D', 0.12),
+            (6.1, b'A', 0.12),
+            (6.25, b'S', 0.12),
+            (6.4, b'D', 0.25),
+            (6.8, b'Q', 0.12),
+            (7.1, b'E', 0.12),
+            (7.4, b'E', 0.12),
+            (7.7, b'Q', 0.12),
+            (8.1, b'Z', 0.60),
+            (8.9, b'C', 1.20),
+            (10.3, b'Z', 0.60),
+            (11.0, b'W', 0.15),
+            (11.8, b'R', 0.15),
+            // Moving three of them. The second one is taken.
+            (20.9, b'F', 0.15),
+            (23.1, b'D', 0.15),
+            (25.6, 0xa0, 0.15),
+            (27.0, 0xa0, 0.15),
+            (27.4, b'E', 0.15),
+        ] {
+            acts.extend([(t, Key(key, true)), (t + held, Key(key, false))]);
+        }
+        acts.extend([(12.6, Rub(9.0, 1.2, false)), (13.8, Rub(9.0, 1.2, true)), (14.9, Nav(Down))]);
+        acts.extend((0..12).map(|i| (15.3 + 0.07 * i as f32, Nav(Right))));
+        acts.extend([(16.4, Rub(9.0, 1.2, true)), (17.6, Rub(9.0, 1.0, false)), (19.0, Nav(Up)), (19.7, Nav(Confirm))]);
+        acts.extend([(21.9, Nav(Right)), (22.3, Nav(Confirm))]);
+        acts.extend([(24.1, Nav(Left)), (24.3, Nav(Left)), (24.5, Nav(Left)), (24.8, Nav(Confirm))]);
+        // One is pulled over to another key.
+        acts.extend([(28.2, Glide(312.0, 840.0, 0.7)), (29.0, Mouse(true)), (29.2, Glide(560.0, 1034.0, 1.0))]);
+        acts.extend([(30.4, Mouse(false)), (31.5, Key(0x20, true)), (31.8, Key(0x20, false))]);
+        acts.extend([(33.0, Glide(1580.0, 938.0, 0.7)), (33.9, Mouse(true)), (34.0, Mouse(false)), (36.6, Nav(Back))]);
+        // Before all that, the pointer goes over the sections of the mixer.
+        acts.iter_mut().filter(|a| a.0 > 3.0).for_each(|a| a.0 += 5.0);
+        let tour = [(1003.0, 4.6), (1224.0, 5.6), (1382.0, 6.4), (367.0, 7.2), (690.0, 8.3), (584.0, 9.3)];
+        acts.extend(tour.map(|(x, t)| (t, Glide(x, 300.0, 0.5))));
+        let mut typist = Typist::new(acts);
+        app.cx.tune = crate::tune::Tune::load(root, app.cx.audio.sample_rate());
+        app.cx.tune.ready();
+        app.show(Box::new(SettingsScreen::new()));
+        app.cx.desk.still = 9.0;
+        film(out, "film-controls", &mut renderer, &mut app, &mut canvas, 43.0, |app, t| typist.play(app, t))?;
+    }
+    // A mix of a disc on keyboard and mouse, the one with the most to do for the mouse and the crossfader.
+    if names.iter().any(|n| n == "film-keys") {
+        const LENGTH: f64 = 40.0;
+        let work = |song: &&Song| {
+            let Ok((chart, _)) = song.compiled(Difficulty::Hard) else { return 0 };
+            let scratches = chart.notes.iter().filter(|n| n.kind.dir().is_some() && n.start < LENGTH).count();
+            let first = chart.notes.first().map_or(99.0, |n| n.start);
+            let fades = chart.fader.iter().filter(|f| f.time < LENGTH).count();
+            if first > 8.0 { 0 } else { scratches.min(8) * 3 + fades.min(16) }
+        };
+        let songs = app.cx.library.songs.iter().filter(|s| s.on_disc());
+        let song = songs.max_by_key(work).context("there is no disc")?.clone();
+        println!("{} - {}", song.file.title(), song.file.artist());
+        let bot = Performer::new(Source::Keyboard, &song.compiled(Difficulty::Hard)?.0, &[]);
+        let play = Play::new(&mut app.cx, &song, Difficulty::Hard, Mode::Player)?;
+        let mut patch = Patch::new(&app.cx, true);
+        patch.show(&mut app.cx, &[], &[]);
+        app.show(Box::new(Hands { play, patch, bot, taps: vec![], fader: 0.0, dial: 0.0, speed: 0 }));
+        film(out, "film-keys", &mut renderer, &mut app, &mut canvas, LENGTH as f32 + 5.0, |_, _| vec![])?;
     }
     // One change of screens a few times, such as `film-shift-drop`.
     for name in names.iter().filter(|n| n.starts_with("film-shift-")) {

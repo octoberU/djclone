@@ -15,7 +15,7 @@ use djc_core::{
     Action, Compiled, Difficulty, Event as Judged, Input, Lane, Playback, Power, Recorder, Replay, Rules, Session,
     perfect_run,
 };
-use djc_input::{Button, Event, Hand, Kind, Source};
+use djc_input::{Button, Event, Hand, Hands, Kind, Source};
 use djc_platform::host_time;
 use djc_song::{ScoreEntry, Song};
 use djc_ui::anim::{Ease, Timeline};
@@ -161,6 +161,11 @@ pub(super) fn scratch_near(session: &Session) -> bool {
     let from = notes.partition_point(|n| n.start < now - 20.0);
     let near = notes[from..].iter().take_while(|n| n.start <= now + SCRATCH_AHEAD);
     near.into_iter().any(|n| n.kind.scratches() && n.end >= now)
+}
+
+/// Keyboard and mouse in a song. Beside a turntable that is being used, the mouse only lies there.
+pub(super) fn own_hands(cx: &Cx) -> Hands {
+    if cx.controller.is_none() { Hands::KeysAndMouse } else { Hands::Keys }
 }
 
 /// The lane that a button plays.
@@ -333,7 +338,8 @@ impl Play {
         rub::scratching(&self.session).map(|n| n.lane)
     }
 
-    fn platter(&mut self, cx: &mut Cx, raw: i32, time: f64) {
+    /// `deck`: it is a real platter, which can be thrown back. A mouse has to be pulled back all the time.
+    fn platter(&mut self, cx: &mut Cx, raw: i32, time: f64, deck: bool) {
         let turned = self.hand.read(raw, time);
         // During a rewind the record is not in the player's hand.
         if self.mode != Mode::Player || self.spin.is_some() {
@@ -352,7 +358,7 @@ impl Play {
                 self.highway.platter(&self.session);
             }
         }
-        if scratch_near(&self.session) || self.session.rewinds() == 0 {
+        if !deck || scratch_near(&self.session) || self.session.rewinds() == 0 {
             self.hand.scratched();
         } else if self.hand.threw_back() {
             self.act(cx, time, Action::Rewind);
@@ -734,6 +740,13 @@ impl Screen for Play {
         matches!(self.state, State::Playing | State::CountIn(_))
     }
 
+    fn hands(&self, cx: &Cx) -> Hands {
+        match self.state {
+            State::Playing | State::CountIn(_) if self.mode == Mode::Player => own_hands(cx),
+            _ => Hands::Menu,
+        }
+    }
+
     fn input(&mut self, cx: &mut Cx, e: &Event) -> Go {
         if let Kind::Connected(false) = e.kind {
             if self.device == Some(e.source) {
@@ -760,7 +773,7 @@ impl Screen for Play {
                     _ => {}
                 }
             }
-            Kind::Platter { raw, .. } => self.platter(cx, raw, e.time),
+            Kind::Platter { raw, .. } => self.platter(cx, raw, e.time, e.source != Source::Keyboard),
             Kind::Fader { zone, .. } => self.act(cx, e.time, Action::Fader(zone)),
             Kind::Effects(position) => self.act(cx, e.time, Action::Dial(position)),
             _ => {}

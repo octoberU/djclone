@@ -223,11 +223,13 @@ impl Screen for Calibrate {
         let hints: &[(&str, Color, &str)] = match self.result {
             Some(Outcome::Offset(_)) => &[
                 (if screen { "SAVE" } else { "SAVE, THEN THE SCREEN" }, theme::GREEN, "Enter"),
-                ("TRY AGAIN", theme::BLUE, "D"),
+                ("TRY AGAIN", theme::BLUE, look::BLUE_KEY),
                 ("CANCEL", theme::RED, "Esc"),
             ],
             Some(Outcome::Unsteady) => &[("TRY AGAIN", theme::GREEN, "Enter"), ("CANCEL", theme::RED, "Esc")],
-            None => &[("TAP", theme::GREEN, "Enter"), ("SKIP", theme::BLUE, "D"), ("CANCEL", theme::RED, "Esc")],
+            None => {
+                &[("TAP", theme::GREEN, "Enter"), ("SKIP", theme::BLUE, look::BLUE_KEY), ("CANCEL", theme::RED, "Esc")]
+            }
         };
         c.scope(|c| {
             if screen && self.result.is_none() {

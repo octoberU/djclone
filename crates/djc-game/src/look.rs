@@ -5,6 +5,7 @@ use crate::app::Cx;
 use crate::screens::List;
 use crate::street::Spot;
 use crate::theme;
+use djc_input::{Control, code};
 use djc_ui::anim::{Ease, Timeline};
 use djc_ui::{Align, Canvas, Color, Face, Fonts, Paint, Pattern, Print, Rect, ShapeKind, Vec2, rgb, rgba, vec2};
 
@@ -297,10 +298,22 @@ pub fn accent(spot: Spot) -> (Color, f32) {
     }
 }
 
+/// Stand for the keys that the player put these buttons on.
+pub const BLUE_KEY: &str = "blue";
+pub const EUPHORIA_KEY: &str = "euphoria";
+
 /// What the buttons do, on a strip of black along the bottom.
 pub fn hints(cx: &mut Cx, c: &mut Canvas, list: &[(&str, Color, &str)]) {
     let from = c.vertices.len();
-    let start = theme::hints(c, &mut cx.fonts, cx.controller.is_some(), list);
+    let own = |of| cx.settings.input.bindings.in_menus(of).map(code::name).unwrap_or_default();
+    let (blue, euphoria) = (own(Control::Blue), own(Control::Euphoria));
+    let list = list.iter().map(|&(text, color, key)| match key {
+        BLUE_KEY => (text, color, &*blue),
+        EUPHORIA_KEY => (text, color, &*euphoria),
+        _ => (text, color, key),
+    });
+    let list: Vec<_> = list.collect();
+    let start = theme::hints(c, &mut cx.fonts, cx.controller.is_some(), &list);
     // Its length is only known now, but it has to lie underneath.
     c.beneath(from, |c| {
         stroke(

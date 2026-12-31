@@ -7,7 +7,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::keyboard::{Key as WinitKey, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use winit::window::{CursorIcon, Window};
+use winit::window::{CursorGrabMode, CursorIcon, Window};
 
 /// What the window was last told, since telling it every frame is slow.
 #[derive(Default)]
@@ -15,6 +15,7 @@ pub struct WindowInput {
     visible: Option<bool>,
     cursor: Cursor,
     typing: bool,
+    held: bool,
 }
 
 fn named(k: NamedKey) -> Option<Key> {
@@ -47,12 +48,13 @@ fn named(k: NamedKey) -> Option<Key> {
 
 impl WindowInput {
     pub fn event(&mut self, window: &Window, app: &mut App, event: &WindowEvent) {
+        let playing = app.playing();
         let desk = &mut app.cx.desk;
         match event {
             WindowEvent::CursorMoved { position, .. } => {
                 let size = window.inner_size();
                 let at = App::locate((size.width, size.height), position.x, position.y);
-                if desk.pointer.distance_squared(at) > 0.01 {
+                if !playing && desk.pointer.distance_squared(at) > 0.01 {
                     app.cx.controller = None;
                 }
                 desk.moved(at);
@@ -65,11 +67,15 @@ impl WindowInput {
                     winit::event::MouseButton::Middle => MouseButton::Middle,
                     _ => return,
                 };
-                app.cx.controller = None;
+                if !playing {
+                    app.cx.controller = None;
+                }
                 desk.button(button, *state == ElementState::Pressed);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                app.cx.controller = None;
+                if !playing {
+                    app.cx.controller = None;
+                }
                 desk.wheel(match delta {
                     MouseScrollDelta::LineDelta(_, y) => *y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 100.0,
@@ -113,6 +119,21 @@ impl WindowInput {
         if self.visible != Some(visible) {
             self.visible = Some(visible);
             window.set_cursor_visible(visible);
+        }
+        let held = app.holds_mouse();
+        if self.held != held {
+            self.held = held;
+            // Otherwise it would leave the window, and a click there would leave the song.
+            let done = if held {
+                window
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+            } else {
+                window.set_cursor_grab(CursorGrabMode::None)
+            };
+            if let Err(e) = done {
+                log::warn!("the mouse cannot be held: {e}");
+            }
         }
         if self.cursor != desk.cursor {
             self.cursor = desk.cursor;

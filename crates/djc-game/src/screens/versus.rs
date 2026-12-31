@@ -358,10 +358,10 @@ impl Screen for Versus {
             hints.insert(0, ("PICK A MIX", theme::GREEN, "Enter"));
         }
         if self.mode() == Mode::PowerDecks && powers(cx).len() > 1 {
-            hints.push(("DECK", Color::WHITE, "Space"));
+            hints.push(("DECK", Color::WHITE, look::EUPHORIA_KEY));
         }
         if self.second.is_none() {
-            hints.push(("SKILL", theme::BLUE, "D"));
+            hints.push(("SKILL", theme::BLUE, look::BLUE_KEY));
         }
         if cx.controller.is_none() {
             hints.push(("DIFFICULTY", Color::WHITE, "Left / Right"));

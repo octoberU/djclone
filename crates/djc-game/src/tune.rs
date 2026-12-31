@@ -44,7 +44,7 @@ impl Mix {
         anyhow::ensure!(info.beats.len() > 1 && info.beats.is_sorted(), "the beats are not in order");
         Ok(Self {
             music: Arc::new(Music {
-                stems: [None, None, None, Some(clip)],
+                stems: std::array::from_fn(|i| (i == Tune::LANE).then(|| clip.clone())),
                 gain: GAIN,
                 live: None,
                 around: Some((from, to)),
@@ -74,6 +74,9 @@ pub struct Tune {
 }
 
 impl Tune {
+    /// It plays as this lane, because only lanes can be scratched.
+    pub const LANE: usize = 0;
+
     /// Loads one of the mixes in the background, chosen by the system time.
     pub fn load(root: &Path, rate: u32) -> Self {
         let file = root.join(Pack::FILE);
@@ -155,7 +158,7 @@ mod tests {
             let (from, to) = mix.music.around.unwrap();
             let bars = (mix.beat(to) - mix.beat(from)) / 4.0;
             assert!((bars - bars.round()).abs() < 0.01, "{name}: {bars} bars");
-            let clip = mix.music.stems[3].as_ref().unwrap();
+            let clip = mix.music.stems[Tune::LANE].as_ref().unwrap();
             let at = |t: f64| &clip.frames[(t * 48_000.0).round() as usize..][..2400];
             let off = at(from).iter().zip(at(to)).map(|(a, b)| (a[0] - b[0]).abs()).sum::<f32>() / 2400.0;
             let loud = at(from).iter().map(|a| a[0].abs()).sum::<f32>() / 2400.0;
