@@ -135,6 +135,7 @@ pub struct Play {
     /// Last device used, to pause when it is unplugged.
     device: Option<Source>,
     gains: [f32; 4],
+    cuts: Option<([bool; 4], djc_core::Cuts)>,
     /// Lanes currently driven by the platter.
     scratched: [bool; 3],
     /// Scratch movement for the bot.
@@ -247,6 +248,7 @@ impl Play {
             hand: Hand::default(),
             device: None,
             gains: [1.0; 4],
+            cuts: None,
             scratched: [false; 3],
             rub: Rub::default(),
             pads: Pads::default(),
@@ -354,7 +356,7 @@ impl Play {
         if !self.song.on_disc() {
             self.highway.mix_cues(&music, false);
         }
-        self.gains = [1.0; 4];
+        (self.gains, self.cuts) = ([1.0; 4], None);
         self.knob = Knob::default();
         self.rub = Rub::default();
         self.pads = Pads::default();
@@ -440,7 +442,7 @@ impl Play {
         play.shift = next.at;
         if !std::mem::replace(&mut next.open, true) {
             play.state = State::Playing;
-            play.gains = [1.0; 4];
+            (play.gains, play.cuts) = ([1.0; 4], None);
             play.find_fader(cx, now);
             // Buttons can stay down from one song to the other.
             if play.mode == Mode::Player {
@@ -628,15 +630,29 @@ impl Play {
     /// Mutes missed and faded lanes and sets up the dial effect.
     fn mix(&mut self, cx: &mut Cx) {
         let mut gains = [1.0; 4];
+        // Known in advance, so that the mixer makes them to the sample and not when the next frame gets to it.
+        let cuts = self.session.cuts();
+        let mut stems = [false; 4];
         for lane in Lane::ALL {
             // A scratch is heard even while its lane is out of the mix.
-            let on = self.session.lane_audible(lane) || self.scratched[lane.index()];
-            gains[lane.index()] = if on { 1.0 } else { 0.0 };
+            let (i, scratched) = (lane.index(), self.scratched[lane.index()]);
+            let on = if cuts.is_some() { self.session.lane_kept(lane) } else { self.session.lane_audible(lane) };
+            gains[i] = if on || scratched { 1.0 } else { 0.0 };
+            stems[i] = !scratched;
+        }
+        let cuts = cuts.map(|c| (stems, c));
+        // Before the gains when they begin and after them when they end, so that nothing slips through.
+        if cuts.is_some() && cuts != self.cuts {
+            cx.audio.cuts(cuts);
         }
         if gains != self.gains {
             self.gains = gains;
             cx.audio.stem_gains(gains);
         }
+        if cuts.is_none() && self.cuts.is_some() {
+            cx.audio.cuts(None);
+        }
+        self.cuts = cuts;
         self.knob.follow(&mut cx.audio, &self.session);
         match self.mode {
             Mode::Demo | Mode::Replay => self.rub.follow(&mut cx.audio, Some(&self.session)),

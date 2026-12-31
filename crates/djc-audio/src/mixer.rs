@@ -5,6 +5,7 @@ use crate::effect::{EffectSetup, Rack};
 use crate::pad::Pad;
 use crate::plan::{CHUNK, Lanes, Memory, Plan, SILENT};
 use crate::scratch::{Ear, Groove, Needle, Scratch};
+use djc_core::Cuts;
 use std::sync::Arc;
 
 pub const STEM_COUNT: usize = 4;
@@ -72,6 +73,8 @@ pub enum Command {
         stem: usize,
         gain: f32,
     },
+    /// Where the crossfader is at which song time, and which stems it cuts. With `None` only their gains count.
+    Cuts(Option<([bool; STEM_COUNT], Cuts)>),
     /// Speed of the scratch on one lane, 1 is normal. `None` ends it.
     Scratch {
         stem: usize,
@@ -312,6 +315,9 @@ pub struct Mixer {
     next: Option<Next>,
     tail: Option<Tail>,
     stem_gain: [Ramp; STEM_COUNT],
+    /// The gains that were asked for, before `cuts`.
+    asked: [f32; STEM_COUNT],
+    cuts: Option<([bool; STEM_COUNT], Cuts)>,
     scratch: [Scratch; 3],
     grooves: [Groove; 3],
     /// The lanes alone, for records that were let go.
@@ -340,6 +346,8 @@ impl Mixer {
             next: None,
             tail: None,
             stem_gain: [Ramp::new(1.0); STEM_COUNT],
+            asked: [1.0; STEM_COUNT],
+            cuts: None,
             scratch: std::array::from_fn(|_| Scratch::new()),
             grooves: std::array::from_fn(|_| Groove::new()),
             spun: std::array::from_fn(|_| Groove::new()),
@@ -381,6 +389,7 @@ impl Mixer {
     /// Everything around the deck as it is for a new song.
     fn clear(&mut self) {
         self.stem_gain = [Ramp::new(1.0); STEM_COUNT];
+        (self.asked, self.cuts) = ([1.0; STEM_COUNT], None);
         self.rack.jump();
         self.scratch.iter_mut().for_each(Scratch::cut);
         (self.ear, self.ear_off_red) = (Ear::new(), Ear::new());
@@ -503,8 +512,8 @@ impl Mixer {
                 }
             }
             Command::StemGain { stem, gain } => {
-                if let Some(g) = self.stem_gain.get_mut(stem) {
-                    g.target = gain;
+                if let Some(g) = self.asked.get_mut(stem) {
+                    *g = gain;
                 }
             }
             Command::Scratch { stem, speed } => {
@@ -515,6 +524,7 @@ impl Mixer {
                     }
                 }
             }
+            Command::Cuts(cuts) => self.cuts = cuts,
             Command::Freestyle(zone) => self.pad.set(zone, self.rate as f32),
             Command::Tap(at) => self.pad.tap(at, self.rate as f32),
             Command::Effect(setup) => self.rack.set(setup),
@@ -597,7 +607,13 @@ impl Mixer {
                 }
                 let fade = d.fade.tick(d.fade_step);
                 let music = self.music.tick(ramp);
-                let gains: [f32; STEM_COUNT] = std::array::from_fn(|i| self.stem_gain[i].tick(ramp));
+                let out_of_it = self.cuts.as_ref().map(|(stems, cuts)| (stems, cuts.at(d.pos)));
+                let gains: [f32; STEM_COUNT] = std::array::from_fn(|i| {
+                    let lane = djc_core::Lane::ALL.get(i);
+                    let cut = out_of_it.is_some_and(|(s, pos)| s[i] && lane.is_some_and(|&l| !pos.lane_audible(l)));
+                    self.stem_gain[i].target = if cut { 0.0 } else { self.asked[i] };
+                    self.stem_gain[i].tick(ramp)
+                });
                 if d.paused {
                     continue;
                 }
@@ -1279,6 +1295,27 @@ mod tests {
         assert!(power(&heard[4800 + 240..9600]) < 1e-6, "gone within 5 ms");
         assert!(power(&heard[9600 + 240..]) > 0.2, "and back");
         assert!(roughest(&heard) < 0.01);
+    }
+
+    #[test]
+    fn a_crossfade_known_in_advance_is_made_to_the_sample() {
+        let (mut m, mut tx, _t) = rig();
+        let flat = |v: f32| Some(Arc::new(Clip { rate: 48_000, frames: vec![[v; 2]; 48_000] }));
+        let music = Arc::new(Music { gain: 1.0, stems: [flat(0.1), None, flat(0.4), None], ..Default::default() });
+        // Over to the right for 1/32 beat.
+        let spike = djc_core::Spike { tick: 480, pos: djc_core::FaderPos::Right, len: 15 };
+        let chart = djc_core::Chart { spikes: vec![spike], ..Default::default() };
+        let chart = chart.compile(&djc_core::TempoMap::constant(120.0, 0.0)).unwrap();
+        let cuts = Some(([true; STEM_COUNT], chart.cuts(0.45, 0.75)));
+        assert!(tx.push(Command::Play { id: 1, music, at: 0.45, fade: 0.0 }).is_ok());
+        assert!(tx.push(Command::Cuts(cuts)).is_ok());
+        // One long block, as after a slow frame.
+        let mut out = vec![[0f32; 2]; 9600];
+        m.render(&mut out, 0);
+        let ms = |t: f64| out[((t - 0.45) * 48_000.0) as usize][0];
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        assert!(near(ms(0.4995), 0.5) && near(ms(0.5045), 0.4), "{} {}", ms(0.4995), ms(0.5045));
+        assert!(near(ms(0.515), 0.4) && near(ms(0.5201), 0.5), "{} {}", ms(0.515), ms(0.5201));
     }
 
     #[test]

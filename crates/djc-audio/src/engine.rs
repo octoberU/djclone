@@ -166,6 +166,10 @@ impl AudioEngine {
             self.send(Command::StemGain { stem, gain });
         }
     }
+    /// Cuts stems exactly in time with the song, as the crossfader does in a chart.
+    pub fn cuts(&mut self, cuts: Option<([bool; STEM_COUNT], djc_core::Cuts)>) {
+        self.send(Command::Cuts(cuts));
+    }
     pub fn scratch(&mut self, stem: usize, speed: Option<f32>) {
         self.send(Command::Scratch { stem, speed });
     }

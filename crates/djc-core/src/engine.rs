@@ -1,7 +1,7 @@
 //! Judging and scoring. Feed [`Input`]s in time order, call [`Session::advance`] every frame, then drain the
 //! [`Event`]s. All times are song seconds.
 
-use crate::chart::{Compiled, CompiledNote, CompiledSpike, FaderPos, Lane, NoteKind, ScratchDir};
+use crate::chart::{Compiled, CompiledFade, CompiledNote, CompiledSpike, Cuts, FaderPos, Lane, NoteKind, ScratchDir};
 use crate::effect::Dial;
 use crate::power::Power;
 use crate::rules::Rules;
@@ -447,7 +447,70 @@ impl Session {
     }
     fn heard(&self) -> FaderPos {
         let auto = self.chart.auto_at(self.time).filter(|_| self.free_fader().is_none());
-        auto.unwrap_or_else(|| self.mix())
+        auto.or_else(|| self.on_time().then(|| self.chart.mix_at(self.time))).unwrap_or_else(|| self.mix())
+    }
+    /// Crossfades and spikes sound as written, a little before or after the hand makes them. So it is in the original: in
+    /// recordings of DJ Hero 2 they are all within 2 ms of the chart. Only a hand that is wrong is heard itself.
+    fn on_time(&self) -> bool {
+        if self.free_fader().is_some() || self.mix_lost {
+            return false;
+        }
+        let (t, c) = (self.time, &self.chart);
+        let now = c.spikes.partition_point(|s| s.time <= t).checked_sub(1);
+        if let Some(i) = now.filter(|&i| t < c.spikes[i].until) {
+            return self.kept_up(i);
+        }
+        if self.fader == c.fader_at(t) || self.over_for(t).any(|i| self.kept_up(i)) {
+            return true;
+        }
+        // Late for the last crossfade, or early for the next one.
+        let next = c.fader.partition_point(|f| f.time <= t);
+        next.checked_sub(1).is_some_and(|i| t <= self.fade_window(i).1 && self.follows(i))
+            || next < c.fader.len() && t >= self.fade_window(next).0 && self.follows(next)
+    }
+    /// The hand is on its way along a crossfade that was made or can still be. If it left long before, that was heard
+    /// already, and going back for a moment would only stutter.
+    fn follows(&self, i: usize) -> bool {
+        let fade = self.chart.fader[i];
+        let (a, b) = (self.chart.fader_at(fade.time - EPS) as i32, fade.pos as i32);
+        let between = (a.min(b)..=a.max(b)).contains(&(self.fader as i32));
+        let left = self.fader as i32 == a || self.fader_moved >= self.fade_window(i).0;
+        fade.judged() && self.fades[i] != Phase::Missed && !self.idle(i) && between && left
+    }
+    /// The crossfade before this one was missed, and the crossfader has not moved since.
+    fn idle(&self, i: usize) -> bool {
+        i > 0 && self.fades[i - 1] == Phase::Missed && self.fader_moved < self.fade_window(i - 1).0
+    }
+    /// A spike was made, or can still be, and the one before it was not missed.
+    fn kept_up(&self, i: usize) -> bool {
+        match self.spikes[i] {
+            Phase::Missed => false,
+            Phase::Pending => !self.chart.spikes[i].free && (i == 0 || self.spikes[i - 1] != Phase::Missed),
+            _ => !self.chart.spikes[i].free,
+        }
+    }
+    /// What is heard from now on, if that is what the chart says. Otherwise it is up to [`Self::lane_audible`].
+    pub fn cuts(&self) -> Option<Cuts> {
+        const AHEAD: f64 = 0.3;
+        let (t, c) = (self.time, &self.chart);
+        if self.free_fader().is_some() || !t.is_finite() {
+            return None;
+        }
+        if self.automatic() {
+            return Some(c.cuts(t, t + AHEAD));
+        }
+        if c.auto_at(t).is_none() && !self.on_time() {
+            return None;
+        }
+        // Up to where it depends on the hand again.
+        let fade = c.fader.partition_point(|f| f.time <= t);
+        let own = |(i, f): &(usize, &CompiledFade)| f.free || f.judged() && self.idle(*i);
+        let fade = c.fader.iter().enumerate().skip(fade).take_while(|(_, f)| f.time < t + AHEAD).find(own);
+        let spike = c.spikes.partition_point(|s| s.time <= t);
+        let spike = c.spikes.get(spike).filter(|_| !self.kept_up(spike)).map(|s| s.time);
+        let zone = c.free_fader.iter().map(|z| z.0).find(|&z| z > t);
+        let stops = [fade.map(|(_, f)| f.time), spike, zone];
+        Some(c.cuts(t, stops.into_iter().flatten().fold(t + AHEAD, f64::min)))
     }
     pub fn note(&self, index: usize) -> &NoteState {
         &self.notes[index]
@@ -496,6 +559,10 @@ impl Session {
     /// Not cut by a miss or by the crossfader.
     pub fn lane_audible(&self, lane: Lane) -> bool {
         self.lane_cut[lane.index()].is_none() && self.heard().lane_audible(lane)
+    }
+    /// Not cut by a miss.
+    pub fn lane_kept(&self, lane: Lane) -> bool {
+        self.lane_cut[lane.index()].is_none()
     }
     pub fn lane_state(&self, lane: Lane) -> LaneState {
         match (self.lane_cut[lane.index()].is_some(), self.lane_started[lane.index()]) {

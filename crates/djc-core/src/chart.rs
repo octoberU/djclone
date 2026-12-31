@@ -585,6 +585,22 @@ fn at(fader: &[FaderChange], tick: Tick) -> FaderPos {
     fader.iter().rev().find(|f| f.tick <= tick).map_or(FaderPos::Center, |f| f.pos)
 }
 
+const CUTS: usize = 10;
+
+/// Where the crossfader is heard in the next moment, for the mixer to be exactly in time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cuts {
+    steps: [(f64, FaderPos); CUTS],
+    len: usize,
+}
+
+impl Cuts {
+    pub fn at(&self, t: f64) -> FaderPos {
+        let steps = &self.steps[..self.len];
+        steps[steps.partition_point(|s| s.0 <= t).max(1) - 1].1
+    }
+}
+
 fn steps_of(kind: NoteKind) -> Tick {
     let step = if let NoteKind::Scratch { step, .. } = kind { step } else { SLOW_STEP };
     (kind.len() / step).max(1)
@@ -680,6 +696,38 @@ impl Compiled {
     pub fn mix_at(&self, t: f64) -> FaderPos {
         let i = self.spikes.partition_point(|s| s.time <= t);
         self.spikes[..i].last().filter(|s| t < s.until).map_or_else(|| self.fader_at(t), |s| s.pos)
+    }
+
+    /// What is heard between two times if everything is played as written.
+    pub fn cuts(&self, from: f64, to: f64) -> Cuts {
+        let inside = |t: &f64| (from..to).contains(t) && *t > from;
+        let spikes = &self.spikes[self.spikes.partition_point(|s| s.until < from)..];
+        let auto = &self.auto_fader[self.auto_fader.partition_point(|a| a.1 < from)..];
+        let fades = &self.fader[self.fader.partition_point(|f| f.time < from)..];
+        // Goes on from where it was before the first one.
+        let mut cuts = Cuts { steps: [(f64::NEG_INFINITY, self.played_at(from)); CUTS], len: 1 };
+        let mut last = from;
+        while cuts.len < CUTS {
+            let after = |t: &f64| inside(t) && *t > last;
+            let spikes = spikes.iter().take_while(|s| s.time < to).flat_map(|s| [s.time, s.until]);
+            let auto = auto.iter().take_while(|a| a.0 < to).flat_map(|a| [a.0, a.1]);
+            let fades = fades.iter().map(|f| f.time).take_while(|&t| t < to);
+            let next = spikes.chain(auto).chain(fades).filter(after).fold(f64::INFINITY, f64::min);
+            if next == f64::INFINITY {
+                break;
+            }
+            last = next;
+            let pos = self.played_at(next);
+            if pos != cuts.steps[cuts.len - 1].1 {
+                cuts.steps[cuts.len] = (next, pos);
+                cuts.len += 1;
+            }
+        }
+        cuts
+    }
+
+    fn played_at(&self, t: f64) -> FaderPos {
+        self.auto_at(t).unwrap_or_else(|| self.mix_at(t))
     }
 
     /// Where the game has the crossfader, if it moves it for the player now.

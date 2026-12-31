@@ -142,6 +142,114 @@ fn the_game_makes_automatic_crossfades_alone() {
     assert!(s.stats().full_combo());
 }
 
+/// On the left, then from side to side every eighth of a beat, ending on the right.
+fn zigzag() -> Chart {
+    let f = |tick, pos| FaderChange { tick, pos };
+    let side = |i: Tick| if i % 2 == 0 { FaderPos::Right } else { FaderPos::Left };
+    Chart {
+        notes: vec![note(1.0, Lane::Red, NoteKind::Tap), note(8.0, Lane::Red, NoteKind::Tap)],
+        fader: vec![f(PPQ, FaderPos::Left), f(4 * PPQ, FaderPos::Center), f(9 * PPQ / 2, FaderPos::Right)],
+        spikes: (0..4).map(|i| crate::Spike { tick: 4 * PPQ + i * PPQ / 8, pos: side(i), len: PPQ / 8 }).collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn spikes_from_side_to_side_count_one_by_one_and_are_heard_as_written() {
+    use FaderPos::*;
+    let play = |late: [f64; 4], back: f64| {
+        let mut s = session(zigzag());
+        s.input(at(0.5, Action::Down(Lane::Red)));
+        s.input(at(0.51, Action::Fader(Left)));
+        for (i, late) in late.into_iter().enumerate() {
+            s.input(at(2.0 + 0.0625 * i as f64 + late, Action::Fader(if i % 2 == 0 { Right } else { Left })));
+        }
+        s.input(at(2.25 + back, Action::Fader(Right)));
+        s
+    };
+    // The step to the middle is not judged: a tap, two crossfades and four spikes.
+    let mut s = play([0.05, -0.02, 0.04, 0.0], 0.02);
+    s.advance(3.0);
+    assert_eq!((missed(&s), s.streak(), s.stats().fades_total), (0, 7, 6));
+    // Whatever the hand does in between, the lanes change on the beat.
+    let mut s = session(zigzag());
+    s.input(at(0.5, Action::Fader(Left)));
+    s.advance(1.9);
+    let cuts = s.cuts().unwrap();
+    let heard = [1.99, 2.01, 2.06, 2.07, 2.12, 2.13, 2.18, 2.19, 2.24].map(|t| cuts.at(t));
+    assert_eq!(heard, [Left, Right, Right, Left, Left, Right, Right, Left, Left]);
+    assert_eq!(cuts.at(2.1), Left);
+    // Nobody at the crossfader is not heard as if somebody was.
+    s.advance(2.4);
+    assert!(missed(&s) > 0 && s.cuts().is_none());
+    assert!(s.lane_audible(Lane::Green) || !s.lane_kept(Lane::Green));
+}
+
+#[test]
+fn a_spike_lasts_as_long_as_it_says_however_long_the_hand_takes() {
+    let mut chart = spikes();
+    chart.spikes[0].len = PPQ / 4;
+    let mut s = session(chart);
+    s.input(at(0.5, Action::Down(Lane::Red)));
+    s.input(at(0.95, Action::Fader(FaderPos::Right)));
+    s.advance(0.99);
+    assert!(s.lane_audible(Lane::Green), "early is not heard");
+    s.advance(1.12);
+    assert!(!s.lane_audible(Lane::Green));
+    s.advance(1.13);
+    assert!(s.lane_audible(Lane::Green), "late back is not heard");
+    s.input(at(1.14, Action::Fader(FaderPos::Center)));
+    s.advance(1.15);
+    let cuts = s.cuts().unwrap();
+    assert_eq!((cuts.at(1.2), cuts.at(1.26)), (FaderPos::Center, FaderPos::Right));
+}
+
+#[test]
+fn crossfades_are_heard_on_the_beat_unless_the_hand_is_wrong() {
+    use FaderPos::*;
+    let f = |beat, pos| FaderChange { tick: beat * PPQ, pos };
+    // To the left at 2 s, and through the middle to the right at 4 s.
+    let chart = || Chart {
+        notes: vec![note(1.0, Lane::Red, NoteKind::Tap), note(12.0, Lane::Red, NoteKind::Tap)],
+        fader: vec![f(4, Left), f(8, Right)],
+        ..Default::default()
+    };
+    // When blue goes out and comes back, by what the mixer is told every 10 ms, 20 ms ahead of what is judged.
+    let heard = |moves: &[(f64, FaderPos)]| {
+        let mut s = session(chart());
+        let (mut moves, mut out) = (moves.iter().peekable(), vec![]);
+        let mut before = true;
+        for k in 0..600 {
+            let t = k as f64 * 0.01;
+            while let Some(&(time, pos)) = moves.next_if(|m| m.0 <= t) {
+                s.input(at(time, Action::Fader(pos)));
+            }
+            s.advance(t);
+            let plan = s.cuts();
+            for ms in 0..10 {
+                let t = t + 0.02 + ms as f64 * 0.001;
+                let now = s.lane_kept(Lane::Blue)
+                    && plan.map_or_else(|| s.lane_audible(Lane::Blue), |p| p.at(t).lane_audible(Lane::Blue));
+                if now != std::mem::replace(&mut before, now) {
+                    out.push((t * 1000.0).round() as i32);
+                }
+            }
+        }
+        out
+    };
+    let close = |heard: Vec<i32>, wanted: &[i32]| {
+        let near = heard.len() == wanted.len() && heard.iter().zip(wanted).all(|(a, b)| (a - b).abs() <= 1);
+        assert!(near, "{heard:?} instead of {wanted:?}");
+    };
+    close(heard(&[(1.93, Left), (3.92, Center), (3.95, Right)]), &[2000, 4000]);
+    close(heard(&[(2.08, Left), (4.05, Center), (4.09, Right)]), &[2000, 4000]);
+    // Far too early is heard at once, and only once.
+    close(heard(&[(1.5, Left), (4.0, Right)]), &[1520, 4000]);
+    // Whoever does not come at all hears it until it is too late, and nothing of the next one.
+    let missed = heard(&[]);
+    assert!(missed.len() == 2 && missed[0] == 2000 && (2150..2200).contains(&missed[1]), "{missed:?}");
+}
+
 /// Three quick crossfades to the right, an eighth of a beat apart, and one from the left to the middle.
 fn spikes() -> Chart {
     let f = |beat: f64, pos| FaderChange { tick: (beat * PPQ as f64) as Tick, pos };

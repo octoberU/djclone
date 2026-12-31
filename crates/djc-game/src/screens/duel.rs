@@ -121,6 +121,7 @@ pub struct Duel {
     music: Option<Arc<Music>>,
     spin: Option<SpinBack>,
     gains: [f32; 4],
+    cuts: Option<([bool; 4], djc_core::Cuts)>,
     /// Stems that somebody scratches.
     driven: [bool; 3],
     pads: Pads,
@@ -201,6 +202,7 @@ impl Duel {
             music: None,
             spin: None,
             gains: [1.0; 4],
+            cuts: None,
             driven: [false; 3],
             pads: Pads::default(),
             knob: Knob::default(),
@@ -235,7 +237,7 @@ impl Duel {
         if !self.song.on_disc() {
             self.seats.iter_mut().for_each(|s| s.highway.mix_cues(music, false));
         }
-        (self.gains, self.driven, self.dial) = ([1.0; 4], [false; 3], None);
+        (self.gains, self.cuts, self.driven, self.dial) = ([1.0; 4], None, [false; 3], None);
         (self.knob, self.pads) = (Knob::default(), Pads::default());
         for stem in 0..3 {
             cx.audio.scratch(stem, None);
@@ -391,21 +393,39 @@ impl Duel {
     fn mix(&mut self, cx: &mut Cx) {
         let now = self.view;
         let mut gains = [1.0; 4];
+        // Both have the same crossfades, so they are heard as written while both keep to them.
+        let mut plans = (0..2).filter(|&w| !self.battle.is_locked(w)).map(|w| self.battle.sides[w].cuts());
+        let plan = plans.next().flatten().filter(|first| plans.all(|p| p.as_ref() == Some(first)));
+        let mut stems = [false; 4];
         for lane in Lane::ALL {
             let i = lane.index();
+            stems[i] = !self.seats.iter().any(|s| s.scratched[i]);
             let playing = (0..2).filter(|&w| !self.battle.is_locked(w) && !self.seats[w].chart.resting(lane, now));
-            let on: Vec<bool> =
-                playing.map(|w| self.battle.sides[w].lane_audible(lane) || self.seats[w].scratched[i]).collect();
+            let on: Vec<bool> = playing
+                .map(|w| {
+                    let side = &self.battle.sides[w];
+                    self.seats[w].scratched[i]
+                        || if plan.is_some() { side.lane_kept(lane) } else { side.lane_audible(lane) }
+                })
+                .collect();
             gains[i] = match on.iter().filter(|on| **on).count() {
                 n if n == on.len() => 1.0,
                 0 => 0.0,
                 _ => HALF,
             };
         }
+        let cuts = plan.map(|p| (stems, p));
+        if cuts.is_some() && cuts != self.cuts {
+            cx.audio.cuts(cuts);
+        }
         if gains != self.gains {
             self.gains = gains;
             cx.audio.stem_gains(gains);
         }
+        if cuts.is_none() && self.cuts.is_some() {
+            cx.audio.cuts(None);
+        }
+        self.cuts = cuts;
         self.scratch(cx);
         // The dial of whoever turned it first.
         let turned = |w: &usize| self.battle.sides[*w].effect().is_some() && !self.battle.is_locked(*w);
