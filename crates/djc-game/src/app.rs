@@ -172,7 +172,9 @@ pub fn load_music(song: &Song, difficulty: Option<djc_core::Difficulty>, rate: u
         let load = || {
             let samples = difficulty.map(|d| song.disc_samples(d)).transpose()?.flatten();
             let preview = difficulty.is_none().then_some(song.file.preview);
-            djc_jobs::disc_music(song.stems(), samples, song.file.gain, rate, preview, &|| wanted.strong_count() > 0)
+            djc_jobs::disc_music(song.stems(), samples, song.file.gain, song.disc_padding(), rate, preview, &|| {
+                wanted.strong_count() > 0
+            })
         };
         _ = tx.send(load());
     });

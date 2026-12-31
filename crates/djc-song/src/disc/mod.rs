@@ -54,6 +54,13 @@ impl Song {
         self.disc().map(|mix| if mix.sequel { "DJ Hero 2" } else { "DJ Hero" })
     }
 
+    /// Seconds of silence that the encoder of the disc has put before the music. The charts do not know about it, so it
+    /// has to be left out. Found by comparing the beginnings of the sounds with the notes, on all mixes alike, and with
+    /// the crossfades that are heard in recordings of the original.
+    pub fn disc_padding(&self) -> f64 {
+        self.disc().map_or(0.0, |mix| if mix.sequel { 0.025 } else { 0.033 })
+    }
+
     /// A short piece between two mixes of a megamix, which is not for playing by itself.
     pub fn is_bridge(&self) -> bool {
         self.disc().is_some_and(|mix| mix.bridge)

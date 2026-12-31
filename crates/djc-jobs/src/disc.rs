@@ -66,6 +66,7 @@ pub fn disc_music(
     banks: [Option<Source>; 4],
     samples: Option<(Source, Vec<SampleCue>)>,
     gain: f32,
+    padding: f64,
     rate: u32,
     preview: Option<f64>,
     wanted: &dyn Fn() -> bool,
@@ -79,9 +80,9 @@ pub fn disc_music(
     let temp = Work::new(&home, &format!("playing-{}", std::process::id()))?;
     let path = temp.0.join("audio.fsb");
     let bank = banks[0].as_ref().context("missing DJ bank")?;
-    let mut clips = decode(&exe, &path, bank, false, preview, wanted)?;
+    let mut clips = decode(&exe, &path, bank, false, padding, preview, wanted)?;
     if let Some(backing) = &banks[3] {
-        clips[3] = decode(&exe, &path, backing, true, preview, wanted)?[3].take();
+        clips[3] = decode(&exe, &path, backing, true, padding, preview, wanted)?[3].take();
     }
     if preview.is_some() {
         let end = clips[0].as_ref().context("missing preview")?.seconds();
@@ -126,6 +127,7 @@ fn decode(
     path: &Path,
     bank: &Source,
     guitar: bool,
+    padding: f64,
     preview: Option<f64>,
     wanted: &dyn Fn() -> bool,
 ) -> Result<[Option<Clip>; 4]> {
@@ -134,7 +136,7 @@ fn decode(
     command.args(["-i", "-p", "-W", "1"]);
     if let Some(at) = preview {
         // vgmstream seeks in source frames. Both PS3 games use 44.1 kHz banks.
-        command.arg("-k").arg(((at * 44_100.0).round() as u64).to_string());
+        command.arg("-k").arg((((at + padding) * 44_100.0).round() as u64).to_string());
     }
     std::fs::write(path, bytes)?;
     let mut tool = Tool::start(
@@ -162,9 +164,17 @@ fn decode(
         let mut sample = || -> Result<f32> { Ok(samples.next().context("truncated disc audio")?? as f32 / 32768.0) };
         Ok([sample()?, sample()?])
     };
+    // Samples of the padding, which a preview has skipped already.
+    let skip = if preview.is_some() { 0 } else { (padding * rate as f64).round() as usize };
     for i in 0..take {
         if i % 16384 == 0 {
             ensure!(wanted(), "cancelled");
+        }
+        if i < skip {
+            for _ in 0..channels / 2 {
+                pair()?;
+            }
+            continue;
         }
         if guitar {
             let (a, b) = (pair()?, pair()?);
