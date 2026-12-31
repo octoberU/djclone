@@ -1421,6 +1421,23 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
         app.show(Box::new(play.near_the_end(9.0)));
         film(out, name, &mut renderer, &mut app, &mut canvas, seconds as f32, |_, _| vec![])?;
     }
+    // Previews of sets, and of the mixes in one.
+    if names.iter().any(|n| n == "film-previews") {
+        let campaign = app.cx.library.campaigns.last().context("there is no disc")?.clone();
+        let screen = CampaignScreen::new(campaign, 0, &mut app.cx).heard();
+        app.show(Box::new(screen));
+        let mut keys = vec![(4.0, Button::Down), (8.0, Button::Right), (12.0, Button::Down)];
+        film(out, "film-previews", &mut renderer, &mut app, &mut canvas, 16.0, |_, t| {
+            let Some(&(_, button)) = keys.first().filter(|k| k.0 <= t) else { return vec![] };
+            keys.remove(0);
+            let event = |down| Event {
+                source: Source::Pad(0),
+                time: djc_platform::host_time(),
+                kind: Kind::Button { button, down },
+            };
+            vec![event(true), event(false)]
+        })?;
+    }
     // The first song from a moment on, such as `film-song-108`, for 26 seconds.
     for name in names.iter().filter(|n| n.starts_with("film-song-")) {
         let from: f64 = name[10..].parse()?;

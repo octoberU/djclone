@@ -3,22 +3,27 @@
 use super::decks::{PowerDecks, power, power_name};
 use super::duel::{Control, Duel, Player, Setup, draw_power};
 use super::{List, Mode as PlayMode, Play, pop};
-use crate::app::{Cx, Finished, Go, Nav, Screen};
+use crate::app::{Cx, Finished, Go, Loading, Nav, Screen, load_music};
+use crate::highway::effects::Dice;
 use crate::look::{self, Hang};
 use crate::street::Spot;
 use crate::theme;
 use djc_core::battle::Mode;
 use djc_core::{Difficulty, Power};
+use djc_platform::host_time;
 use djc_song::{Campaign, Set, SetKind, Song};
 use djc_ui::anim::{Ease, Timeline};
 use djc_ui::{Align, Canvas, Color, Face, Paint, Rect, Vec2, rgb, rgba, vec2};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// Sets that fit on the left board, and mixes on the right one.
 const SETS: usize = 7;
 const SET_PITCH: f32 = 98.0;
 const MIXES: usize = 5;
 const MIX_PITCH: f32 = 86.0;
+/// Seconds before a preview loads, so scrolling stays cheap.
+const SETTLE: f32 = 0.2;
 /// Seconds that each piece of news stays.
 const NEWS: f32 = 4.0;
 
@@ -57,6 +62,15 @@ pub struct CampaignScreen {
     problem: Option<String>,
     t: Timeline,
     clicked: bool,
+    previews: bool,
+    /// The set and mix that are heard, and how long they are chosen already.
+    chosen: (usize, usize),
+    still: Timeline,
+    preview: Option<Loading>,
+    previewed: bool,
+    /// Something has been heard, so the menu music stays off.
+    heard: bool,
+    dice: Dice,
 }
 
 impl CampaignScreen {
@@ -81,12 +95,25 @@ impl CampaignScreen {
             problem: None,
             t: Timeline::default(),
             clicked: false,
+            previews: !cx.offline,
+            chosen: (usize::MAX, 0),
+            still: Timeline::default(),
+            preview: None,
+            previewed: false,
+            heard: false,
+            dice: Dice::new(host_time().to_bits() as u32),
         };
         // Where the player left off: the first open set with something left to do.
         let next = (0..screen.sets.len()).find(|&i| screen.open(i) && screen.left(cx, i).is_some());
         screen.list.jump(next.unwrap_or(0));
         screen.show_set(cx);
         screen
+    }
+
+    /// For films: with previews.
+    pub fn heard(mut self) -> Self {
+        self.previews = true;
+        self
     }
 
     /// For films: as if somebody came back from a battle that they won.
@@ -134,6 +161,47 @@ impl CampaignScreen {
         0.25 + 0.65 * self.sets[set].1 as f32 / last as f32
     }
 
+    /// Previews the chosen mix, or any one of the chosen set.
+    fn update_preview(&mut self, cx: &mut Cx) {
+        let set = self.list.index;
+        if self.chosen.0 != set || (self.inside && self.chosen.1 != self.mixes.index) {
+            let any = (self.dice.unit() * self.songs[set].len() as f32) as usize;
+            self.chosen = (set, if self.inside { self.mixes.index } else { any });
+            self.silence(cx, 0.25);
+        }
+        if self.previewed || self.still.t < SETTLE || !self.previews {
+            return;
+        }
+        let Some(song) = self.songs[set].get(self.chosen.1) else { return };
+        match &self.preview {
+            None => self.preview = Some(load_music(song, None, cx.audio.sample_rate())),
+            Some(rx) => {
+                let Ok(result) = rx.try_recv() else { return };
+                match result {
+                    Ok(music) => {
+                        // Disc previews have already been cut at their loop start.
+                        let at = music.around.map_or(song.file.preview, |(start, _)| start);
+                        cx.audio.play(Arc::new(music), at, 0.25);
+                        cx.audio.effect(None);
+                        cx.audio.stem_gains([1.0; 4]);
+                        self.heard = true;
+                    }
+                    Err(e) => log::warn!("preview {}: {e:#}", song.id),
+                }
+                (self.previewed, self.preview) = (true, None);
+            }
+        }
+    }
+
+    /// Ends the preview, or the wait for it.
+    fn silence(&mut self, cx: &mut Cx, fade: f32) {
+        self.still.restart();
+        self.preview = None;
+        if std::mem::take(&mut self.previewed) {
+            cx.audio.stop(fade);
+        }
+    }
+
     /// Whether there is a mix to choose.
     fn choice(&self) -> bool {
         self.set().kind != SetKind::Megamix && self.set().mixes.len() > 1
@@ -177,6 +245,8 @@ impl CampaignScreen {
                 cx.save_settings();
                 cx.finished.clear();
                 self.playing = Some(index);
+                // The play screen brings the record to a stop.
+                (self.preview, self.previewed) = (None, false);
                 Go::Push(screen)
             }
             Err(e) => {
@@ -279,13 +349,21 @@ impl Screen for CampaignScreen {
                 self.inside = false;
                 cx.play_sfx(|s| &s.back);
             }
-            Nav::Back => return pop(cx),
+            Nav::Back => {
+                self.silence(cx, 0.4);
+                return pop(cx);
+            }
             _ => {}
         }
         Go::Stay
     }
 
+    fn quiet(&self) -> bool {
+        self.heard
+    }
+
     fn resume(&mut self, cx: &mut Cx) {
+        self.still.restart();
         self.t.restart();
         self.collect(cx);
     }
@@ -299,6 +377,8 @@ impl Screen for CampaignScreen {
             self.news.pop_front();
             self.news_t.restart();
         }
+        self.still.tick(dt);
+        self.update_preview(cx);
         if std::mem::take(&mut self.clicked) { self.nav(cx, Nav::Confirm) } else { Go::Stay }
     }
 
@@ -306,6 +386,13 @@ impl Screen for CampaignScreen {
         let t = self.t;
         let (x, w) = (124.0, 800.0);
         cx.street.label = theme::difficulty(cx.settings.difficulty);
+        if self.previewed
+            && cx.audio.clock().running()
+            && let Some(song) = self.songs[self.chosen.0].get(self.chosen.1)
+        {
+            let offset = if song.on_disc() { song.file.preview } else { 0.0 };
+            cx.street.hear(song.file.tempo.beat(offset + cx.audio.clock().at(host_time())));
+        }
         let club = &self.campaign.clubs[self.club].name;
         let title = if club.is_empty() { self.campaign.name().to_uppercase() } else { club.clone() };
         let most = self.campaign.sets().map(|(_, s, _)| s.mixes.len() as u32 * 5).sum();
@@ -487,8 +574,9 @@ impl CampaignScreen {
         look::slab(c, r, color, 23.0);
         let (set, needs) = self.sets[index].clone();
         let k = Ease::OutQuint.at(self.list.since / 0.3);
-        // The mix that is selected, on its sleeve.
-        let mix = self.mixes.index.min(self.songs[index].len().saturating_sub(1));
+        // The mix that is selected, or heard, on its sleeve.
+        let mix = if self.previewed && !self.inside { self.chosen.1 } else { self.mixes.index };
+        let mix = mix.min(self.songs[index].len().saturating_sub(1));
         let cover = Rect::centered(vec2(r.x + 122.0, r.y + 142.0), 184.0, 184.0);
         let song = self.songs[index].get(mix).map(|s| s.id.clone());
         look::raised(c, cover.center(), 40.0, |c| {
@@ -585,6 +673,52 @@ impl CampaignScreen {
 mod tests {
     use super::*;
     use djc_song::Club;
+
+    #[test]
+    fn a_set_is_played_as_a_whole_or_from_a_mix_on() {
+        let root = std::env::temp_dir().join(format!("djclone-set-{}", std::process::id()));
+        let song = crate::capture::sampler_song(&root.join("songs")).unwrap();
+        let mut cx = Cx::new(&root, true).unwrap();
+        cx.library.songs = vec![song; 3];
+        cx.library.songs.iter_mut().enumerate().for_each(|(i, s)| s.id = format!("mix-{i}"));
+        let set = |kind| Set {
+            id: "set".into(),
+            name: "SET".into(),
+            needs: 0,
+            kind,
+            mixes: (0..3).map(|i| format!("mix-{i}")).collect(),
+            opponent: None,
+        };
+        let sets = vec![set(SetKind::Mixes), set(SetKind::DjBattle)];
+        let campaign = Campaign { game: 1, clubs: vec![Club { sets, ..Default::default() }], decks: vec![] };
+        let mut s = CampaignScreen::new(campaign, 0, &mut cx);
+        // Any mix of the set is heard, then the chosen one.
+        s.previews = true;
+        let hear = |s: &mut CampaignScreen, cx: &mut Cx| {
+            let limit = host_time() + 5.0;
+            s.update(cx, 0.01);
+            assert!(!s.previewed);
+            while !s.previewed {
+                assert!(host_time() < limit);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                s.update(cx, 0.05);
+            }
+            s.chosen
+        };
+        assert!(hear(&mut s, &mut cx).1 < 3 && s.quiet());
+        assert!(matches!(s.nav(&mut cx, Nav::Confirm), Go::Push(_)) && !s.inside, "the whole set");
+        s.nav(&mut cx, Nav::Right);
+        assert!(s.inside);
+        for mix in [1, 2] {
+            s.nav(&mut cx, Nav::Down);
+            assert_eq!(hear(&mut s, &mut cx), (0, mix));
+        }
+        assert!(matches!(s.nav(&mut cx, Nav::Confirm), Go::Push(_)));
+        s.nav(&mut cx, Nav::Left);
+        s.nav(&mut cx, Nav::Down);
+        assert!(!s.direct(), "one battle is chosen");
+        _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn stars_open_sets_and_a_lost_battle_earns_none() {
