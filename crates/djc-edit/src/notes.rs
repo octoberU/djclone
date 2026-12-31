@@ -6,7 +6,9 @@
 //! Older charts may already break a rule. An edit is only refused for mistakes it adds.
 
 use djc_core::chart::MAX_TICK;
-use djc_core::{Chart, Effect, EffectZone, FaderChange, FaderPos, Lane, Note, NoteKind, PPQ, ScratchDir, Span, Tick};
+use djc_core::{
+    Chart, Effect, EffectZone, FaderChange, FaderPos, Lane, Note, NoteKind, PPQ, ScratchDir, Span, Spike, Tick,
+};
 use std::collections::{HashMap, HashSet};
 
 /// Identifies something in a chart by its position, so it stays valid when other items are added or removed.
@@ -331,10 +333,12 @@ impl<N: Fn(Note) -> Note, F: Fn(FaderChange) -> FaderChange, S: Fn(Span) -> Span
             next.spikes.iter().copied().partition(|s| chosen.contains(&Item::Spike(s.tick)));
         for s in &mut moved {
             let was = *s;
-            *s = (self.fade)(*s);
+            let to = |pos| (self.fade)(FaderChange { tick: was.tick, pos });
+            let there = to(was.pos);
+            (s.tick, s.pos) = (there.tick, there.pos);
             // Somewhere else the crossfader may be on the other side.
             if fader_at(&next, s.tick) == s.pos {
-                s.pos = (self.fade)(FaderChange { pos: fader_at(chart, was.tick), ..was }).pos;
+                s.pos = to(fader_at(chart, was.tick)).pos;
             }
             now.insert(Item::Spike(was.tick), Item::Spike(s.tick));
         }
@@ -374,7 +378,7 @@ fn added_mistake(before: &Chart, after: &Chart, now: &HashMap<Item, Item>) -> Op
         return Some(Mistake::Crossed);
     }
     let outside = |tick: Tick, len: Tick| tick < 0 || tick.saturating_add(len) > MAX_TICK;
-    if after.fader.iter().chain(&after.spikes).any(|f| outside(f.tick, 0))
+    if after.moves().any(|t| outside(t, 0))
         || Phrase::ALL.iter().any(|p| p.of(after).iter().any(|s| outside(s.tick, s.len)))
     {
         return Some(Mistake::Outside);
@@ -532,12 +536,12 @@ pub fn spikes(chart: &Chart, ticks: &[Tick], pos: FaderPos) -> Result<Edit, Refu
             why = Mistake::Crossed;
         } else if fader_at(chart, tick) != pos {
             next.spikes.retain(|s| s.tick != tick);
-            next.spikes.push(FaderChange { tick, pos });
+            next.spikes.push(Spike { tick, pos, len: 0 });
             items.push(Item::Spike(tick));
         }
     }
     if items.is_empty() {
-        let tried = ticks.iter().map(|&tick| FaderChange { tick, pos }).collect();
+        let tried = ticks.iter().map(|&tick| Spike { tick, pos, len: 0 }).collect();
         return Err(Refused { why, tried: Chart { spikes: tried, ..Default::default() } });
     }
     next.normalize();
@@ -646,7 +650,8 @@ pub fn copy(chart: &Chart, items: &[Item]) -> Option<(Clip, Tick)> {
     let to = extents.iter().map(|e| e.1.max(e.0 + 1)).max()?;
     let mut part = part(chart, items);
     part.notes.iter_mut().for_each(|n| n.tick -= from);
-    part.fader.iter_mut().chain(&mut part.spikes).for_each(|f| f.tick -= from);
+    part.fader.iter_mut().for_each(|f| f.tick -= from);
+    part.spikes.iter_mut().for_each(|s| s.tick -= from);
     Phrase::ALL.iter().for_each(|p| p.of_mut(&mut part).into_iter().for_each(|s| s.tick -= from));
     Some((Clip { part, len: to - from }, from))
 }
@@ -977,7 +982,7 @@ mod tests {
 
     fn spiked(fader: &[(Tick, FaderPos)], ticks: &[(Tick, FaderPos)]) -> Chart {
         Chart {
-            spikes: ticks.iter().map(|&(tick, pos)| FaderChange { tick, pos }).collect(),
+            spikes: ticks.iter().map(|&(tick, pos)| Spike { tick, pos, len: 0 }).collect(),
             ..faded(&[tap(0, Red)], fader)
         }
     }

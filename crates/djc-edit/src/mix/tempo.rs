@@ -123,7 +123,8 @@ fn scale_chart(chart: &mut Chart, k: f64) {
             Scratch { len, step, .. } => [len, step].into_iter().for_each(scale),
         }
     }
-    chart.fader.iter_mut().chain(&mut chart.spikes).for_each(|f| scale(&mut f.tick));
+    chart.fader.iter_mut().for_each(|f| scale(&mut f.tick));
+    chart.spikes.iter_mut().for_each(|s| [&mut s.tick, &mut s.len].into_iter().for_each(scale));
     chart
         .euphoria
         .iter_mut()

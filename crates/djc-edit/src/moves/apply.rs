@@ -3,7 +3,7 @@
 use super::{Board, Made, Move, Put, STEP};
 use crate::Project;
 use crate::mix::{Clip, Edge, Mix, Route, Row, Sound, Voice, fader_at, paint_fader};
-use djc_core::{Chart, Difficulty, EffectZone, FaderChange, FaderPos, Note, NoteKind, Span, Tick};
+use djc_core::{Chart, Difficulty, EffectZone, FaderChange, FaderPos, Note, NoteKind, Span, Spike, Tick};
 use std::sync::Arc;
 
 impl Made {
@@ -149,7 +149,7 @@ pub fn tape(chart: &Chart, until: Tick, stretches: &[(Tick, Tick)]) -> Chart {
         let fades = chart.fader.iter().filter(|f| within(f.tick) && f.tick > from).copied();
         out.fader.extend(std::iter::once(start).chain(fades).map(|f| FaderChange { tick: f.tick + by, ..f }));
         let spikes = chart.spikes.iter().filter(|f| within(f.tick));
-        out.spikes.extend(spikes.map(|f| FaderChange { tick: f.tick + by, ..*f }));
+        out.spikes.extend(spikes.map(|s| Spike { tick: s.tick + by, ..*s }));
         let cut = |s: &Span| Span { tick: s.tick + by, len: s.len.min(to - s.tick) };
         out.euphoria.extend(chart.euphoria.iter().filter(|s| within(s.tick)).map(cut));
         out.mix_green.extend(chart.mix_green.iter().filter(|s| within(s.tick)).map(cut));

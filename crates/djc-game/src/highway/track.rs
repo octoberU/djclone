@@ -118,8 +118,7 @@ impl Track {
         let flicks = LANES.map(|lane| {
             let flicks = chart.spikes.iter().filter(|s| !s.free).map(|s| {
                 let (from, to) = (radius(lane, s.from), radius(lane, s.pos));
-                let shown = from != to || (s.pos.lane_audible(lane) && !s.from.lane_audible(lane));
-                shown.then_some(Flick { time: s.time, from, to })
+                (from != to).then_some(Flick { time: s.time, from, to })
             });
             flicks.flatten().collect()
         });
@@ -260,14 +259,14 @@ mod tests {
         let f = |beat, pos| FaderChange { tick: beat * PPQ, pos };
         let chart = Chart {
             fader: vec![f(5, FaderPos::Left)],
-            spikes: vec![f(2, FaderPos::Right), f(7, FaderPos::Center), f(8, FaderPos::Right)],
+            spikes: [f(2, FaderPos::Right), f(7, FaderPos::Center), f(8, FaderPos::Right)].map(Into::into).to_vec(),
             ..Default::default()
         };
         let t = Track::new(&chart.compile(&TempoMap::constant(120.0, 0.0)).unwrap());
         let of = |lane| t.flicks(lane, 0.0, 10.0).iter().map(|f| (f.time, f.from, f.to)).collect::<Vec<_>>();
         assert_eq!(of(Lane::Green), [(3.5, OUTER[0], HOME[0]), (4.0, OUTER[0], HOME[0])]);
-        assert_eq!(of(Lane::Blue), [(1.0, HOME[2], OUTER[2]), (3.5, HOME[2], HOME[2]), (4.0, HOME[2], OUTER[2])]);
+        assert_eq!(of(Lane::Blue), [(1.0, HOME[2], OUTER[2]), (4.0, HOME[2], OUTER[2])]);
         assert!(of(Lane::Red).is_empty());
-        assert_eq!(t.flicks(Lane::Blue, 1.1, 3.6).len(), 1);
+        assert_eq!(t.flicks(Lane::Green, 1.1, 3.6).len(), 1);
     }
 }

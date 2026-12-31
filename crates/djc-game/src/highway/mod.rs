@@ -407,9 +407,9 @@ impl Highway {
             if from == to {
                 continue;
             }
-            let joint = Joint { at, from, to, lit: (false, false), spike: true, depth: DEPTH };
+            let joint = Joint { at, from, to, lit: (false, false), spike: true, depth: SPIKE };
             let Some(beam) = joint.beam([0.0; 3], None) else { continue };
-            let angles = [-1.0, 1.0].map(|k| self.angle(spike.time, now) + k * 1.6 * DEPTH / ALONG);
+            let angles = [-1.0, 1.0].map(|k| self.angle(spike.time, now) + k * 1.6 * SPIKE / ALONG);
             let look = palette::beam(lane);
             let paint = match outline {
                 Some(color) => paint_beam(Paint::from(color.scale(0.7)).glow(0.0, color.scale(0.6)), color),
@@ -967,10 +967,15 @@ impl Highway {
             let at = along(self.angle(f.time, now));
             let i = joints.partition_point(|j| j.at <= at);
             let lit = stretches.iter().any(|s| s.lit && (s.from..s.to).contains(&f.time));
-            joints.insert(
-                i,
-                Joint { at, from: place(f.from), to: place(f.to), lit: (lit, lit), spike: true, depth: DEPTH },
-            );
+            let mut spike =
+                Joint { at, from: place(f.from), to: place(f.to), lit: (lit, lit), spike: true, depth: SPIKE };
+            // The first or last one of a row is where the lane begins or ends to be heard.
+            if let Some(border) = i.checked_sub(1).map(|i| &mut joints[i]).filter(|j| j.at == at && j.from == j.to) {
+                spike.lit = border.lit;
+                *border = spike;
+                continue;
+            }
+            joints.insert(i, spike);
         }
         // Leave room between neighbours.
         for i in 1..joints.len() {
@@ -1357,8 +1362,10 @@ fn paint_beam(p: Paint, core: djc_ui::Color) -> Paint {
     Paint { fill: djc_ui::Fill::Linear(band, core, 0.0), ..p }
 }
 
-/// Half the length of a step or spike along the lane.
+/// Half the length of a step along the lane.
 const DEPTH: f32 = 38.0;
+/// The same for a spike. Measured against the width of the lane in footage of the original.
+const SPIKE: f32 = 32.0;
 /// Further along than anything in sight.
 const ENDLESS: f32 = 1e6;
 
@@ -1381,10 +1388,11 @@ impl Joint {
         let moves = self.from != self.to;
         let lit = match self.lit {
             (true, true) => (-ENDLESS, ENDLESS),
-            // For a moment only: a short piece, or the foot of a spike.
-            (false, false) if self.spike && moves => (self.at, self.at),
-            (false, false) if self.spike => (self.at - self.depth + ROUND, self.at + self.depth - ROUND),
+            // Only the foot of a spike.
+            (false, false) if self.spike => (self.at, self.at),
             (false, false) => return None,
+            (true, false) if self.spike => (-ENDLESS, self.at + self.depth - ROUND),
+            (false, true) if self.spike => (self.at - self.depth + ROUND, ENDLESS),
             // A step belongs to the side that is heard. Otherwise it ends round.
             (true, false) => (-ENDLESS, if moves { self.at } else { self.at - ROUND }),
             (false, true) => (if moves { self.at } else { self.at + ROUND }, ENDLESS),
@@ -1639,7 +1647,7 @@ mod tests {
         let f = |tick, pos| FaderChange { tick, pos };
         let chart = Chart {
             fader: vec![f(PPQ, FaderPos::Right), f(2 * PPQ, FaderPos::Center)],
-            spikes: (0..4).map(|i| f(3 * PPQ + i * PPQ / 8, FaderPos::Right)).collect(),
+            spikes: (0..4).map(|i| f(3 * PPQ + i * PPQ / 8, FaderPos::Right).into()).collect(),
             ..Default::default()
         };
         let h = Highway::new(Arc::new(chart.compile(&TempoMap::constant(120.0, 0.0)).unwrap()));
@@ -1651,6 +1659,24 @@ mod tests {
         let (joints, _) = h.joints(Lane::Green, 0.0);
         assert_eq!(joints.len(), 2);
         assert!(joints.iter().all(|j| j.from == j.to));
+    }
+
+    #[test]
+    fn a_lane_begins_to_be_heard_with_the_first_spike_of_a_row() {
+        use djc_core::{Chart, FaderChange, PPQ, Spike, TempoMap};
+        let f = |tick, pos| FaderChange { tick, pos };
+        let side = |i: i32| if i % 2 == 0 { FaderPos::Right } else { FaderPos::Left };
+        let chart = Chart {
+            fader: vec![f(PPQ, FaderPos::Left), f(2 * PPQ, FaderPos::Center), f(3 * PPQ, FaderPos::Right)],
+            spikes: (0..4).map(|i| Spike { tick: (8 + i) * PPQ / 4, pos: side(i), len: PPQ / 4 }).collect(),
+            ..Default::default()
+        };
+        let h = Highway::new(Arc::new(chart.compile(&TempoMap::constant(120.0, 0.0)).unwrap()));
+        let look = |lane| h.joints(lane, 0.0).0.iter().map(|j| (j.spike, j.lit)).collect::<Vec<_>>();
+        let on = (true, true);
+        assert_eq!(look(Lane::Blue), [(false, (true, false)), (true, (false, true)), (true, on), (false, on)]);
+        assert_eq!(look(Lane::Green), [(false, on), (false, on), (true, on), (true, on), (false, (true, false))]);
+        assert!(h.joints(Lane::Blue, 0.0).0.iter().filter(|j| j.spike).all(|j| j.depth == SPIKE));
     }
 
     #[test]

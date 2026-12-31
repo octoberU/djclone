@@ -3,7 +3,8 @@
 use super::image::be;
 use anyhow::{Result, ensure};
 use djc_core::{
-    AutoFade, Chart, Effect, EffectZone, FaderChange, FaderPos, Lane, Note, NoteKind, PPQ, ScratchDir, Span, Tick,
+    AutoFade, Chart, Effect, EffectZone, FaderChange, FaderPos, Lane, Note, NoteKind, PPQ, ScratchDir, Span, Spike,
+    Tick,
 };
 use std::collections::HashMap;
 
@@ -118,26 +119,42 @@ pub(super) fn decode(bytes: &[u8], sequel: bool, samples: &HashMap<u32, Lane>) -
             zone.effect = effect;
         }
     }
-    share(&mut chart, moves, &automatic);
+    share(&mut chart, moves, &automatic, sequel);
     normalize(&mut chart);
     switches.sort_unstable();
     Ok(Decoded { chart, cues, switches })
 }
 
 /// Gives each move to the player or to the game.
-fn share(chart: &mut Chart, moves: Vec<Move>, automatic: &[Span]) {
+fn share(chart: &mut Chart, moves: Vec<Move>, automatic: &[Span], sequel: bool) {
     // Some marks are a little off. The shortest moves are four times as long.
     const SLACK: Tick = PPQ / 32;
     let marked =
         |s: Span| automatic.iter().any(|a| a.tick <= s.tick + SLACK && s.tick + s.len <= a.tick + a.len + SLACK);
     // DJ Hero 2 hardly ever marks the middle. If that is all that is left, the player does not need the crossfader.
     let unused = !automatic.is_empty() && moves.iter().all(|m| m.pos == FaderPos::Center || marked(m.span));
-    for Move { span, pos, spike } in moves {
+    let mut moves = moves;
+    moves.sort_by_key(|m| m.span.tick);
+    let own = |m: &Move| !unused && !marked(m.span);
+    let mut rest = FaderPos::Center;
+    for (i, m) in moves.iter().enumerate() {
+        let Move { span, pos, spike } = *m;
         let change = FaderChange { tick: span.tick, pos };
-        match spike {
-            _ if unused || marked(span) => chart.auto_fader.push(AutoFade { span, pos }),
-            true => chart.spikes.push(change),
-            false => chart.fader.push(change),
+        if !own(m) {
+            chart.auto_fader.push(AutoFade { span, pos });
+        } else if !spike {
+            chart.fader.push(change);
+            rest = pos;
+        } else {
+            // The crossfader goes from side to side in a row of them. The lanes rest in the middle then, as in footage
+            // of the original, and only stay at the side for a single one that comes back there.
+            let next = moves.get(i + 1).filter(|n| own(n));
+            let leaves = next.is_some_and(|n| n.spike || n.pos != rest);
+            if sequel && leaves && pos != rest && rest != FaderPos::Center && pos != FaderPos::Center {
+                chart.fader.push(FaderChange { tick: span.tick, pos: FaderPos::Center });
+                rest = FaderPos::Center;
+            }
+            chart.spikes.push(Spike { tick: span.tick, pos, len: span.len });
         }
     }
 }
@@ -165,7 +182,11 @@ fn normalize(chart: &mut Chart) {
     chart.fader.dedup_by_key(|f| f.tick);
     chart.normalize();
     chart.spikes.dedup_by_key(|s| s.tick);
-    chart.spikes.retain(|s| chart.fader.binary_search_by_key(&s.tick, |f| f.tick).is_err());
+    let fader = &chart.fader;
+    chart.spikes.retain(|s| {
+        let same = fader.binary_search_by_key(&s.tick, |f| f.tick);
+        same.is_err() || s.pos != FaderPos::Center && same.is_ok_and(|i| fader[i].pos == FaderPos::Center)
+    });
     chart.auto_fader.dedup_by_key(|a| a.span.tick);
     trim(chart.auto_fader.iter_mut().rev().map(|a| &mut a.span));
     chart.effects.dedup_by_key(|e| e.span.tick);

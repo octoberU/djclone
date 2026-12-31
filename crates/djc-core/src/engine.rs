@@ -562,7 +562,7 @@ impl Session {
         let hit = |p: Phase| matches!(p, Phase::Hit | Phase::Active) as u32;
         let counted = || self.chart.notes.iter().zip(&self.notes).filter(|n| !n.0.kind.is_free());
         let moves = || {
-            let fades = self.chart.fader.iter().map(|f| f.free).zip(&self.fades);
+            let fades = self.chart.fader.iter().map(|f| !f.judged()).zip(&self.fades);
             fades.chain(self.chart.spikes.iter().map(|s| s.free).zip(&self.spikes)).filter(|m| !m.0)
         };
         Stats {
@@ -599,7 +599,7 @@ impl Session {
                 count(n.start, s.phase, s.perfect);
             }
         }
-        c.fader.iter().zip(&self.fades).filter(|(f, _)| !f.free).for_each(|(f, &p)| count(f.time, p, false));
+        c.fader.iter().zip(&self.fades).filter(|(f, _)| f.judged()).for_each(|(f, &p)| count(f.time, p, false));
         c.spikes.iter().zip(&self.spikes).filter(|(s, _)| !s.free).for_each(|(s, &p)| count(s.time, p, false));
         tally
     }
@@ -802,7 +802,18 @@ impl Session {
 
     fn spike_window(&self, i: usize) -> (f64, f64) {
         let t = self.chart.spikes[i].time;
-        let (before, after) = self.room(t);
+        let (mut before, mut after) = self.room(t);
+        // From side to side there is no mistaking one for the next, so all the time between them is fine.
+        let row = |a: usize, b: usize| {
+            let Some((a, b)) = self.chart.spikes.get(a).zip(self.chart.spikes.get(b)) else { return false };
+            b.came == a.pos && b.came != b.from && (b.time - a.until).abs() < 1e-6
+        };
+        if i > 0 && row(i - 1, i) {
+            before *= 2.0;
+        }
+        if row(i, i + 1) {
+            after *= 2.0;
+        }
         (t - self.rules.spike_window.min(before), t + self.rules.spike_window.min(after))
     }
 
@@ -846,12 +857,14 @@ impl Session {
         let (fades, spikes) = (&self.chart.fader, &self.chart.spikes);
         let (f, s) = (fades.partition_point(|f| f.time < t), spikes.partition_point(|s| s.time < t));
         let before = [
-            fades[..f].iter().rev().find(|f| !f.free).map(|f| f.time),
+            fades[..f].iter().rev().find(|f| f.judged()).map(|f| f.time),
             spikes[..s].iter().rev().find(|s| !s.free).map(|s| s.time),
         ];
         let (f, s) = (fades.partition_point(|f| f.time <= t), spikes.partition_point(|s| s.time <= t));
-        let after =
-            [fades[f..].iter().find(|f| !f.free).map(|f| f.time), spikes[s..].iter().find(|s| !s.free).map(|s| s.time)];
+        let after = [
+            fades[f..].iter().find(|f| f.judged()).map(|f| f.time),
+            spikes[s..].iter().find(|s| !s.free).map(|s| s.time),
+        ];
         let nearest = |times: [Option<f64>; 2]| {
             times.into_iter().flatten().map(|o| (o - t).abs() / 2.0).fold(f64::INFINITY, f64::min)
         };
@@ -865,8 +878,8 @@ impl Session {
             if t < open {
                 break;
             }
-            let CompiledSpike { from, pos, free, .. } = self.chart.spikes[i];
-            let across = !free && self.fader.reached(from, pos) && !self.fader_before.reached(from, pos);
+            let CompiledSpike { came, pos, free, .. } = self.chart.spikes[i];
+            let across = !free && self.fader.reached(came, pos) && !self.fader_before.reached(came, pos);
             if self.spikes[i] == Phase::Pending && t <= close && across {
                 self.hit_spike(i);
                 return;
@@ -875,9 +888,9 @@ impl Session {
     }
 
     fn hit_spike(&mut self, i: usize) {
-        let CompiledSpike { from, pos, phrase, .. } = self.chart.spikes[i];
+        let CompiledSpike { came, pos, phrase, .. } = self.chart.spikes[i];
         self.spikes[i] = Phase::Hit;
-        self.switch_on(from, pos);
+        self.switch_on(came, pos);
         let points = self.award(self.rules.fade_points);
         self.events.push(Event::SpikeHit { index: i, pos, points });
         self.extend_streak();
@@ -913,11 +926,15 @@ impl Session {
 
     /// The crossfader is away from where the chart wants it, but for a spike.
     fn on_a_spike(&self, t: f64) -> bool {
-        let near = self.chart.spikes.partition_point(|s| s.time + self.rules.spike_window < t);
-        self.chart.spikes[near..]
-            .iter()
-            .take_while(|s| s.time - self.rules.spike_window <= t)
-            .any(|s| self.fader.reached(s.from, s.pos))
+        self.over_for(t).next().is_some()
+    }
+
+    /// The spikes around `t` that the crossfader is over for.
+    fn over_for(&self, t: f64) -> impl Iterator<Item = usize> {
+        let (spikes, window) = (&self.chart.spikes, self.rules.spike_window);
+        let near = spikes.partition_point(|s| s.until + window < t);
+        let around = spikes[near..].iter().take_while(move |s| s.time - window <= t).enumerate();
+        around.filter(|(_, s)| self.fader.reached(s.from, s.pos)).map(move |(i, _)| near + i)
     }
 
     /// Makes a lane heard.
@@ -932,7 +949,7 @@ impl Session {
                 continue;
             }
             let fade = self.chart.fader[i];
-            if fade.free {
+            if !fade.judged() {
                 if t < fade.time {
                     break;
                 }

@@ -31,6 +31,30 @@ fn freestyle_stem_markers_are_visual_only() {
 }
 
 #[test]
+fn spikes_in_a_row_go_from_side_to_side_with_the_lanes_in_the_middle() {
+    use FaderPos::*;
+    // Each move lasts until the next one, as in all real charts. 0 to 2 are crossfades, 18 to 20 spikes left, right and
+    // to the middle.
+    let decode = |moves: &[(f32, u32)]| {
+        let ends = moves.iter().skip(1).map(|m| m.0).chain([32.0]);
+        let events: Vec<_> =
+            moves.iter().zip(ends).map(|(m, end)| (m.0 / 4.0, 9 + m.1, (end - m.0) / 4.0, 0)).collect();
+        let c = chart::decode(&markup(&events), true, &HashMap::new()).unwrap().chart;
+        c.check().unwrap();
+        let beat = |t: Tick| t as f32 / PPQ as f32;
+        let spikes: Vec<_> = c.spikes.iter().map(|s| (beat(s.tick), s.pos, beat(s.len))).collect();
+        (c.fader.iter().map(|f| (beat(f.tick), f.pos)).collect::<Vec<_>>(), spikes)
+    };
+    let (fader, spikes) = decode(&[(0.0, 2), (4.0, 19), (4.25, 18), (4.5, 19), (4.75, 18), (5.0, 0)]);
+    assert_eq!(fader, [(0.0, Left), (4.0, Center), (5.0, Right)]);
+    assert_eq!(spikes, [(4.0, Right, 0.25), (4.25, Left, 0.25), (4.5, Right, 0.25), (4.75, Left, 0.25)]);
+    // A single one comes back to the side, or to the middle.
+    let (fader, spikes) = decode(&[(0.0, 0), (4.0, 18), (4.25, 0), (8.0, 20), (8.125, 0), (9.0, 18), (9.25, 1)]);
+    assert_eq!(fader, [(0.0, Right), (9.0, Center)]);
+    assert_eq!(spikes, [(4.0, Left, 0.25), (8.0, Center, 0.125), (9.0, Left, 0.25)]);
+}
+
+#[test]
 fn interprets_bars_directions_effects_and_spikes() {
     let bytes = markup(&[
         (0.0, 2, 0.03125, 0),

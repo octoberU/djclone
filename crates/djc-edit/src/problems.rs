@@ -165,7 +165,7 @@ fn chart_problems(difficulty: Difficulty, chart: &Chart, tempo: &TempoMap, lengt
             .collect::<Vec<_>>()
     };
     let overlaps = places(Mistake::Overlap);
-    let mut moves: Vec<Tick> = chart.fader.iter().chain(&chart.spikes).map(|f| f.tick).collect();
+    let mut moves: Vec<Tick> = chart.moves().collect();
     moves.sort();
     let same_time: Vec<Tick> = moves.windows(2).filter(|w| w[0] == w[1]).map(|w| w[1]).collect();
     let sound = overlaps.is_empty() && same_time.is_empty();

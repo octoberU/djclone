@@ -23,15 +23,21 @@ pub enum Task<'a> {
 /// A run in which `play` decides about each note and crossfade: how many seconds late it is, or `None` to leave it out.
 pub fn run(chart: &Compiled, mut play: impl FnMut(Task) -> Option<f64>) -> Vec<Input> {
     let mut out: Vec<Input> = vec![];
-    for (i, f) in chart.fader.iter().enumerate() {
+    let moves: Vec<_> = chart.fader.iter().filter(|f| !f.joined).collect();
+    for (i, f) in moves.iter().enumerate() {
         let late = play(Task::Fade(f)).unwrap_or(0.45);
-        let next = chart.fader.get(i + 1).map_or(f64::INFINITY, |n| n.time);
+        let next = moves.get(i + 1).map_or(f64::INFINITY, |n| n.time);
         out.push(Input { time: (f.time + late).min((f.time + next) / 2.0), action: Action::Fader(f.pos) });
     }
-    for s in &chart.spikes {
+    for (i, s) in chart.spikes.iter().enumerate() {
         let Some(late) = play(Task::Spike(s)) else { continue };
         let fader = |time, pos| Input { time, action: Action::Fader(pos) };
-        out.extend([fader(s.time + late, s.pos), fader(s.until + late, s.from)]);
+        out.push(fader(s.time + late, s.pos));
+        // The next move takes it away from there.
+        let ends = |t: f64| (t - s.until).abs() < 1e-6;
+        if !chart.spikes.get(i + 1).is_some_and(|n| ends(n.time)) && !moves.iter().any(|f| ends(f.time)) {
+            out.push(fader(s.until + late, s.from));
+        }
     }
     let mut platter = 1;
     for (i, n) in chart.notes.iter().enumerate() {

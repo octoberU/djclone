@@ -434,7 +434,7 @@ pub fn chart(todo: &[Todo], start: Tick, end: Tick) -> Chart {
                 continue;
             }
             Act::Spike(pos) => {
-                c.spikes.push(FaderChange { tick, pos });
+                c.spikes.push(FaderChange { tick, pos }.into());
                 continue;
             }
             Act::Effect(effect) => {

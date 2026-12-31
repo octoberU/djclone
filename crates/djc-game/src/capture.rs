@@ -86,7 +86,7 @@ fn sampler() -> Chart {
     let spikes = [37.0, 37.5].map(|b| f(b, Left)).into_iter();
     let spikes = spikes.chain([38.5, 38.75, 39.0, 39.25].map(|b| f(b, Right)));
     let spikes = spikes.chain([f(44.0, Center), f(44.5, Center), f(46.0, Right)]);
-    let spikes = spikes.chain([94.0, 94.5, 95.0].map(|b| f(b, Right))).collect();
+    let spikes = spikes.chain([94.0, 94.5, 95.0].map(|b| f(b, Right))).map(Into::into).collect();
     let zone = |beat: f64, lane, effect| EffectZone { span: Span { tick: at(beat), len: at(8.0) }, lane, effect };
     let effects = vec![zone(64.0, None, Effect::BeatRoll), zone(76.0, Some(Blue), Effect::Delay)];
     let mut chart = Chart {

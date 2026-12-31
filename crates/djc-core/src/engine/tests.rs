@@ -148,12 +148,9 @@ fn spikes() -> Chart {
     Chart {
         notes: vec![note(1.0, Lane::Red, NoteKind::Tap), note(12.0, Lane::Red, NoteKind::Tap)],
         fader: vec![f(6.0, FaderPos::Left)],
-        spikes: vec![
-            f(2.0, FaderPos::Right),
-            f(2.5, FaderPos::Right),
-            f(3.0, FaderPos::Right),
-            f(8.0, FaderPos::Center),
-        ],
+        spikes: [f(2.0, FaderPos::Right), f(2.5, FaderPos::Right), f(3.0, FaderPos::Right), f(8.0, FaderPos::Center)]
+            .map(crate::Spike::from)
+            .to_vec(),
         ..Default::default()
     }
 }
@@ -527,7 +524,7 @@ fn everything() -> Chart {
             pos: [FaderPos::Left, FaderPos::Center, FaderPos::Right, FaderPos::Center][i as usize % 4],
         })
         .collect();
-    let spikes = (0..6).map(|i| FaderChange { tick: 36 * PPQ + i * PPQ / 4, pos: FaderPos::Right }).collect();
+    let spikes = (0..6).map(|i| crate::Spike { tick: 36 * PPQ + i * PPQ / 4, pos: FaderPos::Right, len: 0 }).collect();
     let mut c =
         Chart { notes, fader, spikes, euphoria: vec![Span { tick: 4 * PPQ, len: 8 * PPQ }], ..Default::default() };
     c.normalize();
@@ -1014,7 +1011,7 @@ fn free_mix() -> Chart {
     Chart {
         notes: vec![note(3.0, Lane::Red, NoteKind::Tap), note(8.0, Lane::Red, NoteKind::Tap)],
         fader: vec![f(3, FaderPos::Right), f(4, FaderPos::Left), f(6, FaderPos::Center)],
-        spikes: vec![FaderChange { tick: 5 * PPQ, pos: FaderPos::Right }],
+        spikes: vec![crate::Spike { tick: 5 * PPQ, pos: FaderPos::Right, len: 0 }],
         free_fader: vec![Span { tick: 2 * PPQ, len: 4 * PPQ }],
         euphoria: vec![Span { tick: 0, len: 10 * PPQ }],
         ..Default::default()

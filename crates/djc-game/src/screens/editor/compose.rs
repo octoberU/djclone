@@ -9,7 +9,7 @@ use crate::highway::camera::TURN_RATE;
 use crate::street::Spot;
 use crate::widgets::{paragraph, text, tooltip};
 use crate::{look, theme};
-use djc_core::{Chart, CompiledSpike, FaderChange, FaderPos, Lane, PPQ, TempoMap, Tick};
+use djc_core::{Chart, CompiledSpike, FaderPos, Lane, PPQ, Spike, TempoMap, Tick};
 use djc_edit::notes::{self, Clip, Item};
 use djc_ui::{Align, Canvas, Color, Cursor, Face, Id, Key, Mods, MouseButton, Paint, Rect, Vec2, rgb, rgba, vec2};
 use std::sync::Arc;
@@ -586,7 +586,7 @@ fn proposed(p: &Proposal) -> (Chart, bool) {
 }
 
 /// Spikes in seconds, from where the crossfader is in `chart`.
-fn flicks(chart: &Chart, spikes: &[FaderChange], tempo: &TempoMap) -> Vec<CompiledSpike> {
+fn flicks(chart: &Chart, spikes: &[Spike], tempo: &TempoMap) -> Vec<CompiledSpike> {
     if spikes.is_empty() {
         return vec![];
     }

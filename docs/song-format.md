@@ -113,7 +113,7 @@ Time is in ticks: 480 to a quarter note, so 120 is a sixteenth.
 | `free_scratch` | Green and blue only. Hold the button and scratch freely for a bonus. |
 | `freestyle` | Red only. Every tap within `len` plays the sample at its start again, for a few points. Taps are optional. Put the sample on the red track where the zone begins; the rest of the track is not heard inside. |
 | `fader` | From `tick` on, the crossfader belongs at `left`, `center` or `right`. Songs start at center. |
-| `spikes` | Quick crossfades, best in rows: at `tick` the crossfader goes over to `pos` and straight back to where `fader` has it. Can be left out. |
+| `spikes` | Quick crossfades, best in rows: at `tick` the crossfader goes over to `pos` and straight back to where `fader` has it. `len` is how many ticks the other side is heard, a moment if it is left out. Can be left out. |
 | `free_fader` | Optional spans where the player mixes freely for a bonus. Only red notes go with them. The game detects audible passages independently on the green and blue stems before applying the crossfader. With only a backing track it uses the authored `fader` and `spikes` as suggestions. |
 | `mix_green`, `mix_blue` | Optional arrays of `{ "tick": 960, "len": 480 }` spans. Adding any cue in a free section replaces automatic detection for both sides of that section. Overlap across colors is allowed. Keep each color sorted and free of overlaps. Cues are visual only. In Compose, use Freestyle (0) to draw a section and drag inside it on green or blue to set cues. Delete its cues to restore automatic detection. |
 | `euphoria` | Hit every note inside to earn one bar of euphoria. |
@@ -135,6 +135,6 @@ Time is in ticks: 480 to a quarter note, so 120 is a sixteenth.
 Rules the game enforces:
 
 - Notes are in time order, and notes in one lane do not overlap.
-- Fader changes, spikes, euphoria phrases and effects are in time order. Phrases do not overlap, and a spike is never on the same tick as a fader change.
+- Fader changes, spikes, euphoria phrases and effects are in time order. Phrases do not overlap, and a spike is never on the same tick as a fader change, except for one to the middle that begins a row from side to side.
 
 Rules worth following: on the left only green sounds and on the right only blue, with red always open. Do not put notes in a silent lane.

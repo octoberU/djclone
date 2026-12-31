@@ -167,6 +167,26 @@ impl Difficulty {
     }
 }
 
+/// A quick crossfade: over to `pos` and straight back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spike {
+    pub tick: Tick,
+    pub pos: FaderPos,
+    /// How long the other side is heard, or 0 for a moment. The discs say it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub len: Tick,
+}
+
+fn is_zero(len: &Tick) -> bool {
+    *len == 0
+}
+
+impl From<FaderChange> for Spike {
+    fn from(f: FaderChange) -> Self {
+        Self { tick: f.tick, pos: f.pos, len: 0 }
+    }
+}
+
 pub const CHART_VERSION: u32 = 1;
 /// Nothing may start or end past this tick (about 20,000 beats), so tick arithmetic cannot overflow.
 pub const MAX_TICK: Tick = 10_000_000;
@@ -178,9 +198,10 @@ pub struct Chart {
     pub notes: Vec<Note>,
     #[serde(default)]
     pub fader: Vec<FaderChange>,
-    /// Quick crossfades: over to `pos` and straight back to where `fader` has it.
+    /// Quick crossfades: over to `pos` and straight back to where `fader` has it. In a row from side to side the lanes
+    /// rest in the middle, so `fader` can go there on the tick of a spike. That is no move of its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub spikes: Vec<FaderChange>,
+    pub spikes: Vec<Spike>,
     /// Only heard, never judged or shown. Easier charts from the discs have them, so they are not saved.
     #[serde(skip)]
     pub auto_fader: Vec<AutoFade>,
@@ -287,8 +308,7 @@ impl Chart {
         let mine = |tick: Tick| has(tick, 0) || has(tick, 2);
         c.euphoria.retain(|p| {
             let inside = |t: Tick| (p.tick..p.tick + p.len).contains(&t);
-            c.notes.iter().any(|n| inside(n.tick) && !n.kind.is_free())
-                || self.fader.iter().chain(&self.spikes).any(|f| inside(f.tick) && mine(f.tick))
+            c.notes.iter().any(|n| inside(n.tick) && !n.kind.is_free()) || self.moves().any(|t| inside(t) && mine(t))
         });
         c
     }
@@ -319,6 +339,11 @@ impl Chart {
         });
         marks.push(end);
         marks
+    }
+
+    /// When the crossfader moves, spikes included.
+    pub fn moves(&self) -> impl Iterator<Item = Tick> {
+        self.fader.iter().map(|f| f.tick).chain(self.spikes.iter().map(|s| s.tick))
     }
 
     /// Sorts everything by time and drops crossfades that change nothing. Call before saving.
@@ -353,7 +378,8 @@ impl Chart {
         }
         let too_late = |tick: Tick, len: Tick| tick > MAX_TICK || len > MAX_TICK || tick.saturating_add(len) > MAX_TICK;
         if self.notes.iter().any(|n| too_late(n.tick, n.kind.len()))
-            || self.fader.iter().chain(&self.spikes).any(|f| f.tick > MAX_TICK)
+            || self.moves().any(|t| t > MAX_TICK)
+            || self.spikes.iter().any(|s| !(0..=MAX_TICK).contains(&s.len))
             || self.spans().any(|s| too_late(s.tick, s.len))
         {
             return Err(format!("chart runs past tick {MAX_TICK}"));
@@ -391,7 +417,14 @@ impl Chart {
         if self.spikes.windows(2).any(|w| w[1].tick <= w[0].tick) || self.spikes.iter().any(|s| s.tick < 0) {
             return Err("spikes must be in increasing, non-negative tick order".into());
         }
-        if let Some(s) = self.spikes.iter().find(|s| self.fader.binary_search_by_key(&s.tick, |f| f.tick).is_ok()) {
+        let clash = |s: &&Spike| {
+            self.fader.binary_search_by_key(&s.tick, |f| f.tick).is_ok_and(|i| {
+                self.fader[i].pos != FaderPos::Center
+                    || s.pos == FaderPos::Center
+                    || at(&self.fader[..i], s.tick) == s.pos
+            })
+        };
+        if let Some(s) = self.spikes.iter().find(clash) {
             return Err(format!("the crossfader has two moves at tick {}", s.tick));
         }
         let effects = self.effects.iter().map(|e| e.span).collect();
@@ -473,16 +506,22 @@ impl Chart {
             .iter()
             .map(|f| {
                 let (free, phrase) = move_in(f.tick);
-                CompiledFade { time: sec(f.tick), pos: f.pos, free, phrase }
+                let joined = self.spikes.binary_search_by_key(&f.tick, |s| s.tick).is_ok();
+                CompiledFade { time: sec(f.tick), pos: f.pos, free, joined, phrase: phrase.filter(|_| !joined) }
             })
             .collect();
         let mut spikes: Vec<_> = self
             .spikes
             .iter()
-            .map(|s| {
+            .enumerate()
+            .map(|(i, s)| {
                 let (time, from) = (sec(s.tick), at(&self.fader, s.tick));
+                let before = i.checked_sub(1).map(|i| self.spikes[i]);
+                let before = before.filter(|b| b.len > 0 && b.tick + b.len == s.tick && b.pos != s.pos);
+                let came = before.map_or_else(|| at(&self.fader, s.tick - 1), |b| b.pos);
                 let (free, phrase) = move_in(s.tick);
-                CompiledSpike { time, until: time + SPIKE, from, pos: s.pos, free, phrase }
+                let until = if s.len > 0 { sec(s.tick + s.len) } else { f64::INFINITY };
+                CompiledSpike { time, until, from, came, pos: s.pos, free, phrase }
             })
             .filter(|s| s.from != s.pos)
             .collect();
@@ -491,7 +530,8 @@ impl Chart {
             let time = spikes[i].time;
             let next = fader.iter().map(|f: &CompiledFade| f.time).find(|&t| t > time).unwrap_or(f64::INFINITY);
             let next = next.min(spikes.get(i + 1).map_or(f64::INFINITY, |s: &CompiledSpike| s.time));
-            spikes[i].until = spikes[i].until.min(time + (next - time) * 0.5);
+            let until = &mut spikes[i].until;
+            *until = if until.is_finite() { until.min(next) } else { (time + SPIKE).min(time + (next - time) * 0.5) };
         }
         let auto_fader =
             self.auto_fader.iter().map(|a| (sec(a.span.tick), sec(a.span.tick + a.span.len), a.pos)).collect();
@@ -537,7 +577,7 @@ impl Chart {
     }
 }
 
-/// Seconds a spike lasts when the game plays it itself.
+/// Seconds a spike lasts that does not say how long it is.
 const SPIKE: f64 = 0.10;
 
 /// Where `fader` is at a tick.
@@ -569,16 +609,27 @@ pub struct CompiledFade {
     pub pos: FaderPos,
     /// Only suggested, as the player mixes freely here.
     pub free: bool,
+    /// Part of the spike at the same time.
+    pub joined: bool,
     pub phrase: Option<usize>,
+}
+
+impl CompiledFade {
+    /// Whether the player has to make it.
+    pub fn judged(&self) -> bool {
+        !self.free && !self.joined
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct CompiledSpike {
     pub time: f64,
-    /// When it is over, if the game plays it.
+    /// Until then the other side is heard.
     pub until: f64,
-    /// Where the crossfader comes from and returns to.
+    /// Where the lanes are before and after it.
     pub from: FaderPos,
+    /// Where the crossfader comes from: `from`, or the other side in a row from side to side.
+    pub came: FaderPos,
     pub pos: FaderPos,
     pub free: bool,
     pub phrase: Option<usize>,
@@ -713,12 +764,14 @@ mod tests {
         let f = |tick, pos| FaderChange { tick, pos };
         let mut c = Chart {
             fader: vec![f(960, FaderPos::Left)],
-            spikes: vec![f(1200, FaderPos::Left), f(480, FaderPos::Right), f(1440, FaderPos::Center)],
+            spikes: [f(1200, FaderPos::Left), f(480, FaderPos::Right), f(1440, FaderPos::Center)]
+                .map(Spike::from)
+                .to_vec(),
             ..Default::default()
         };
         c.normalize();
         // One that stays where it is does nothing.
-        assert_eq!(c.spikes, vec![f(480, FaderPos::Right), f(1440, FaderPos::Center)]);
+        assert_eq!(c.spikes, [f(480, FaderPos::Right), f(1440, FaderPos::Center)].map(Spike::from));
         let k = c.compile(&TempoMap::constant(120.0, 0.0)).unwrap();
         assert_eq!(k.spikes[1].from, FaderPos::Left);
         let at = |t| k.mix_at(t);

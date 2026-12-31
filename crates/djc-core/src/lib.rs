@@ -16,7 +16,7 @@ pub use battle::{Battle, Clash, Rival};
 pub use bot::perfect_run;
 pub use chart::{
     AutoFade, Chart, Compiled, CompiledNote, CompiledSpike, Difficulty, FaderChange, FaderPos, Lane, Note, NoteKind,
-    ScratchDir, Span, Turn,
+    ScratchDir, Span, Spike, Turn,
 };
 pub use effect::{CompiledEffect, Effect, EffectZone};
 pub use engine::{Action, Event, Freestyle, Input, LaneState, Phase, Session, Stats, Tally};
