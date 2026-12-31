@@ -133,6 +133,7 @@ fn share(chart: &mut Chart, moves: Vec<Move>, automatic: &[Span], sequel: bool) 
         |s: Span| automatic.iter().any(|a| a.tick <= s.tick + SLACK && s.tick + s.len <= a.tick + a.len + SLACK);
     // DJ Hero 2 hardly ever marks the middle. If that is all that is left, the player does not need the crossfader.
     let unused = !automatic.is_empty() && moves.iter().all(|m| m.pos == FaderPos::Center || marked(m.span));
+    let moves = if sequel || unused { moves } else { find_spikes(moves, |m| marked(m.span)) };
     let mut moves = moves;
     moves.sort_by_key(|m| m.span.tick);
     let own = |m: &Move| !unused && !marked(m.span);
@@ -157,6 +158,37 @@ fn share(chart: &mut Chart, moves: Vec<Move>, automatic: &[Span], sequel: bool) 
             chart.spikes.push(Spike { tick: span.tick, pos, len: span.len });
         }
     }
+}
+
+/// The first game has no spikes, it writes them as two crossfades, over and straight back. In the second one, which has
+/// both, no crossfade is taken back within a quarter of a beat. The moves that the game makes stay as they are.
+fn find_spikes(mut moves: Vec<Move>, automatic: impl Fn(&Move) -> bool) -> Vec<Move> {
+    moves.sort_by_key(|m| m.span.tick);
+    let mut out: Vec<Move> = Vec::with_capacity(moves.len());
+    // Where the crossfader is apart from spikes, and since when.
+    let mut home: Option<(FaderPos, Tick, bool)> = None;
+    let mut moves = moves.into_iter().peekable();
+    while let Some(mut m) = moves.next() {
+        let own = !automatic(&m);
+        if !m.spike
+            && own
+            && let Some((pos, since, true)) = home
+            && let Some(back) = moves.peek().filter(|b| !b.spike && b.pos == pos && !automatic(b))
+        {
+            let away = back.span.tick - m.span.tick;
+            if pos != m.pos && away < PPQ / 4 && away <= back.span.len && away <= m.span.tick - since {
+                m.spike = true;
+                out.push(m);
+                moves.next();
+                continue;
+            }
+        }
+        if !m.spike {
+            home = Some((m.pos, m.span.tick, own));
+        }
+        out.push(m);
+    }
+    out
 }
 
 fn normalize(chart: &mut Chart) {

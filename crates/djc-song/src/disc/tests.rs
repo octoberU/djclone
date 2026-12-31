@@ -31,6 +31,40 @@ fn freestyle_stem_markers_are_visual_only() {
 }
 
 #[test]
+fn quick_crossfades_of_the_first_game_are_spikes() {
+    // In beats: when, where to (0 is right, 1 the middle, 2 left).
+    let decode = |moves: &[(f32, u32)], marks: &[(f32, u32, f32, u32)], sequel| {
+        let ends = moves.iter().skip(1).map(|m| m.0).chain([32.0]);
+        let moves = moves.iter().zip(ends).map(|(m, end)| (m.0 / 4.0, 9 + m.1, (end - m.0) / 4.0, 0));
+        let events: Vec<_> = moves.chain(marks.iter().copied()).collect();
+        let c = chart::decode(&markup(&events), sequel, &HashMap::new()).unwrap().chart;
+        let beats = |list: &[djc_core::FaderChange]| -> Vec<(f32, FaderPos)> {
+            list.iter().map(|f| (f.tick as f32 / PPQ as f32, f.pos)).collect()
+        };
+        (
+            beats(&c.fader),
+            beats(&c.spikes.iter().map(|s| djc_core::FaderChange { tick: s.tick, pos: s.pos }).collect::<Vec<_>>()),
+        )
+    };
+    use FaderPos::*;
+    // As at the end of a real chart, then one that stays for a quarter, which is a crossfade.
+    let moves = [(0.0, 1), (4.0, 0), (4.0625, 1), (4.25, 0), (4.3125, 1), (8.0, 0), (8.25, 1)];
+    let (fader, spikes) = decode(&moves, &[], false);
+    assert_eq!(spikes, [(4.0, Right), (4.25, Right)]);
+    assert_eq!(fader, [(8.0, Right), (8.25, Center)], "it is in the middle from the start");
+    // Straight back to the middle from a side, in even steps, and at last to the other side.
+    let moves = [(0.0, 2), (4.0, 1), (4.125, 2), (4.25, 1), (4.375, 2), (8.0, 1), (8.125, 0)];
+    let (fader, spikes) = decode(&moves, &[], false);
+    assert_eq!(spikes, [(4.0, Center), (4.25, Center)]);
+    assert_eq!(fader, [(0.0, Left), (8.0, Center), (8.125, Right)]);
+    // The second game says what is a spike, and the moves of the game itself stay as they are.
+    let moves = [(0.0, 1), (4.0, 0), (4.0625, 1), (8.0, 0), (8.0625, 1)];
+    assert_eq!(decode(&moves, &[], true).1, []);
+    let (fader, spikes) = decode(&moves, &[(0.9, 51, 0.5, 0)], false);
+    assert_eq!((fader, spikes), (vec![], vec![(8.0, Right)]));
+}
+
+#[test]
 fn spikes_in_a_row_go_from_side_to_side_with_the_lanes_in_the_middle() {
     use FaderPos::*;
     // Each move lasts until the next one, as in all real charts. 0 to 2 are crossfades, 18 to 20 spikes left, right and
@@ -97,7 +131,7 @@ fn crossfades_marked_as_automatic_are_not_for_the_player() {
         (3.0, 10, 1.0, 0),
     ];
     let all = decode(&events, true);
-    assert_eq!((all.fader.len(), all.auto_fader.len()), (4, 0), "Expert has no marks");
+    assert_eq!((all.fader.len(), all.spikes.len(), all.auto_fader.len()), (4, 0, 0), "Expert has no marks");
     events.extend([(2.0, 23, 0.25, 0), (2.25, 23, 0.0625, 0)]);
     let c = decode(&events, true);
     let by_hand = [FaderChange { tick: 4 * PPQ, pos: Left }, FaderChange { tick: 12 * PPQ, pos: Center }];
