@@ -25,6 +25,8 @@ pub(crate) struct Mix {
     pub files: HashMap<String, Source>,
     samples: HashMap<u32, Lane>,
     sequel: bool,
+    /// Only leads from one mix of a megamix to the next.
+    bridge: bool,
 }
 
 /// Where to put a clip from the disc's separate freestyle bank, in seconds.
@@ -50,6 +52,11 @@ impl Mix {
 impl Song {
     pub fn disc_game(&self) -> Option<&'static str> {
         self.disc().map(|mix| if mix.sequel { "DJ Hero 2" } else { "DJ Hero" })
+    }
+
+    /// A short piece between two mixes of a megamix, which is not for playing by itself.
+    pub fn is_bridge(&self) -> bool {
+        self.disc().is_some_and(|mix| mix.bridge)
     }
 
     pub fn disc_samples(&self, difficulty: Difficulty) -> Result<Option<(Source, Vec<SampleCue>)>> {
@@ -228,6 +235,7 @@ fn song(
         Some(name)
     };
     let guitar = field(track, "IsAGuitarTrack") == "1";
+    let bridge = field(track, "IsMegamixBridge") == "1";
     let bank = if sequel {
         "DJ.FSB"
     } else if guitar {
@@ -283,7 +291,7 @@ fn song(
         charts,
     };
     file.validate().map_err(anyhow::Error::msg)?;
-    Ok(Song::from_disc(id, path.join(folder), file, Mix { files, samples, sequel }))
+    Ok(Song::from_disc(id, path.join(folder), file, Mix { files, samples, sequel, bridge }))
 }
 
 #[cfg(test)]

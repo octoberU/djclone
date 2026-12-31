@@ -1266,7 +1266,7 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
             .or_else(|| app.cx.library.songs.iter().position(|s| s.file.charts.len() == 4))
             .context("no song with four difficulties")?;
         app.cx.settings.difficulty = Difficulty::Medium;
-        let select = SongSelect::for_film(&mut app.cx, first);
+        let select = SongSelect::for_film(&mut app.cx, first, 0);
         app.show(Box::new(select));
         let mut deck = djc_input::Decoder::new(Source::Pad(0));
         let mut keyboard = false;
@@ -1291,7 +1291,7 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
     // Rotate a simulated absolute dial through a full wrap and back.
     // Send the readings through the same decoder and menu as a real turntable.
     if names.iter().any(|n| n == "film-alphabet") {
-        let select = SongSelect::for_film(&mut app.cx, 0);
+        let select = SongSelect::for_film(&mut app.cx, 0, 0);
         app.show(Box::new(select));
         let mut deck = djc_input::Decoder::new(Source::Pad(0));
         film(out, "film-alphabet", &mut renderer, &mut app, &mut canvas, 16.0, |_, t| {
@@ -1353,7 +1353,7 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
         inputs.sort_by(|a, b| a.time.total_cmp(&b.time));
         let mut inputs = inputs.into_iter().peekable();
         let first = index.saturating_sub(back);
-        let select = SongSelect::for_film(&mut app.cx, first);
+        let select = SongSelect::for_film(&mut app.cx, index, back);
         app.show(Box::new(select));
         let mut cursor = first;
         let mut fader = 0.0;
@@ -1526,7 +1526,6 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
             keys.extend([(13.6, a, Green), (16.0, a, Down), (17.4, a, Green)]);
             performers.push(Performer::new(a, &charts[0], &[(15.0, 15.6), (31.0, 32.2)]));
         }
-        let index = app.cx.library.songs.iter().position(|s| s.id == id).unwrap_or(0);
         app.cx.controller = Some(0);
         app.show(Box::new(MainMenu::new()));
         let mut left = keys.into_iter().peekable();
@@ -1550,7 +1549,7 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
                     }),
                 };
                 let mut songs = SongSelect::for_battle(&mut app.cx, setup);
-                songs.start_at(index - 2);
+                songs.start_at(id, 2);
                 app.show(Box::new(songs));
             }
             for (at, button) in [(10.8, Down), (11.4, Down), (12.8, Green)] {
@@ -1587,7 +1586,7 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
             }
         }
         // With turns or without, as the mode has it.
-        let performer = |app: &App, id: &str, turns: bool| -> anyhow::Result<(usize, Performer)> {
+        let performer = |app: &App, id: &str, turns: bool| -> anyhow::Result<Performer> {
             let songs = &app.cx.library.songs;
             let at = songs.iter().position(|s| s.id == id).context("the disc is missing")?;
             let mut chart = songs[at].chart(Difficulty::Medium)?;
@@ -1596,10 +1595,10 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
             }
             let tempo = &songs[at].file.tempo;
             let (charts, _) = djc_core::battle::prepare([&chart, &chart], tempo).map_err(anyhow::Error::msg)?;
-            Ok((at, Performer::new(a, &charts[0], &[])))
+            Ok(Performer::new(a, &charts[0], &[]))
         };
-        let (_, mut first) = performer(&app, "djh2-2211", true)?;
-        let (at, mut second) = performer(&app, "djh2-2234", false)?;
+        let mut first = performer(&app, "djh2-2211", true)?;
+        let mut second = performer(&app, "djh2-2234", false)?;
         let screen = CampaignScreen::new(campaign.clone(), 0, &mut app.cx);
         app.show(Box::new(screen));
         const WON: f32 = 30.0;
@@ -1639,7 +1638,7 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
                 ];
                 let setup = Setup { mode: djc_core::battle::Mode::PowerDecks, players };
                 let mut songs = SongSelect::for_battle(&mut app.cx, setup);
-                songs.start_at(at);
+                songs.start_at("djh2-2234", 0);
                 app.show(Box::new(songs));
             }
             let now = djc_platform::host_time();

@@ -125,7 +125,7 @@ impl SongSelect {
             .library
             .songs
             .iter()
-            .filter(|s| wanted(s))
+            .filter(|s| !s.is_bridge() && wanted(s))
             .map(|s| Row {
                 charts: s
                     .file
@@ -160,16 +160,17 @@ impl SongSelect {
     }
 
     /// Film a menu selection with the real preview loader, without saving settings.
-    pub fn for_film(cx: &mut Cx, first: usize) -> Self {
+    pub fn for_film(cx: &mut Cx, song: usize, before: usize) -> Self {
         let mut screen = Self::new(cx);
-        screen.start_at(first);
+        screen.start_at(&cx.library.songs[song].id, before);
         screen
     }
 
-    /// For films: with a row selected, and previews.
-    pub fn start_at(&mut self, row: usize) {
+    /// For films: a few rows before a song, and with previews.
+    pub fn start_at(&mut self, id: &str, before: usize) {
         self.previews = true;
-        self.list.jump(row);
+        let row = self.songs.iter().position(|r| r.song.id == id).unwrap_or(0);
+        self.list.jump(row.saturating_sub(before));
     }
 
     /// Whether a device belongs to the second player of a battle.
