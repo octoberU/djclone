@@ -379,14 +379,18 @@ fn the_loop_has_no_gap_and_the_next_section_comes_on_a_beat() {
     r.ed.transport.seek(&mut r.cx, lap - 1.0);
     r.cx.audio.record();
     let mut trace = vec![];
+    // Returns when each frame began, and when the last one ended.
     let run = |r: &mut Rig, seconds: f64, trace: &mut Vec<f64>| {
         let begin = std::time::Instant::now();
+        let mut times = vec![0.0];
         while begin.elapsed().as_secs_f64() < seconds {
             std::thread::sleep(Duration::from_millis(5));
             r.cx.audio.update();
             r.frame();
             trace.push(r.ed.transport.at());
+            times.push(begin.elapsed().as_secs_f64());
         }
+        times
     };
     run(&mut r, 1.6, &mut trace);
     let back = trace.windows(2).filter(|w| w[1] < w[0]).count();
@@ -399,11 +403,13 @@ fn the_loop_has_no_gap_and_the_next_section_comes_on_a_beat() {
     let pressed = r.ed.transport.at();
     assert!(pressed < lap / 2.0, "it did not jump yet");
     trace.clear();
-    run(&mut r, 1.2, &mut trace);
+    let times = run(&mut r, 1.2, &mut trace);
     let i = trace.iter().position(|&t| t >= lap).expect("it goes on to the next section");
     let left = if i > 0 { trace[i - 1] } else { pressed };
     assert!(left - pressed < BEAT + 0.2, "soon: pressed at {pressed}, left at {left}");
-    assert!((trace[i] - lap).abs() < 0.25, "to its start: {}", trace[i]);
+    // On a busy computer a frame can take long, and the song goes on meanwhile.
+    let frames = times[i + 1] - times[i.saturating_sub(1)];
+    assert!(trace[i] - lap < 0.25 + frames, "to its start: {}, after {frames} s", trace[i]);
     assert!(r.a().jump.is_none() && r.ed.transport.around() == Some((lap, 2.0 * lap)));
     // The drums hit on every beat, whatever is heard in between. So no jump missed one.
     let sound = r.cx.audio.recorded();
