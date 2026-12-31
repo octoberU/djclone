@@ -170,7 +170,7 @@ fn beam(s: Shape, place: vec2f, unit: f32) -> vec4f {
     let bright = clamp(max(rail, third), 0.0, 1.0) * s.k.z;
     let color = mix(s.fill0.rgb * solid, s.fill1.rgb, bright);
     let pulse = exp(-pow((p.y - s.k.x) / max(s.k.y, 1.0), 2.0)) * step(0.5, s.k.y);
-    let fall = clamp(1.0 - d / 25.6, 0.0, 1.0);
+    let fall = clamp(1.0 - d / (25.6 + s.params.y), 0.0, 1.0);
     let light = s.glow.rgb * s.glow.a * fall * mix(1.0, fall, 0.35) * (1.0 - band) * (1.0 + pulse);
     let body = vec4f(mix(color, vec3f(1.0), pulse * 0.85) * s.fill0.a, s.fill0.a) * band;
     if torn <= 0.0 { return body + vec4f(light, 0.0); }

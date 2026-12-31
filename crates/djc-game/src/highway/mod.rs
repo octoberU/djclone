@@ -16,7 +16,7 @@ use djc_core::{
 };
 use djc_ui::anim::{Ease, Spring};
 use djc_ui::{Beam, Canvas, Color, Fonts, Paint, ShapeKind, Vec2, rgb, vec2};
-use draw::{ALONG, along};
+use draw::{ALONG, Bend, Line, along};
 use effects::Effects;
 use notes::Skin;
 use std::collections::VecDeque;
@@ -105,6 +105,9 @@ pub struct Highway {
     scratches: Vec<Vec<usize>>,
     /// The note before each one on the same strip.
     before: Vec<Option<usize>>,
+    /// How far the effects dial pulls the lanes to a side, -1 to 1, and the zone in which it was turned last.
+    pull: Spring,
+    pulled: Option<usize>,
     glitter: f32,
     /// Where the knobs of green and blue were lately, where the crossfader is free. By song time.
     trail: VecDeque<(f64, [f32; 2])>,
@@ -186,6 +189,8 @@ impl Highway {
             slide: [Spring::new(0.0, 7.0, 0.85); 3],
             press: [Spring::new(0.0, 14.0, 0.7); 3],
             tone: [Tone::of(LaneState::Waiting); 3],
+            pull: Spring::new(0.0, 5.0, 0.7),
+            pulled: None,
             glitter: 0.0,
             trail: VecDeque::new(),
             euphoria: 0.0,
@@ -283,6 +288,7 @@ impl Highway {
             self.slide[i].snap((track::radius(lane, session.mix()) - track::radius(lane, FaderPos::Center)) * UNIT);
             self.press[i].snap(session.held(lane) as u8 as f32);
         }
+        self.pull.snap(0.0);
     }
 
     fn angle(&self, t: f64, now: f64) -> f32 {
@@ -393,7 +399,9 @@ impl Highway {
                 Some(color) => paint_beam(Paint::from(color.scale(0.7)).glow(0.0, color.scale(0.6)), color),
                 None => paint_beam(Paint::from(look.band).glow(0.0, look.light), look.core),
             };
-            self.facing(c, |c| draw::lane(c, home, (angles[0].max(NEAR), angles[1].min(FAR)), false, &beam, &paint));
+            self.facing(c, |c| {
+                draw::lane(c, home.into(), (angles[0].max(NEAR), angles[1].min(FAR)), false, &beam, &paint)
+            });
         }
     }
 
@@ -535,6 +543,12 @@ impl Highway {
             let away = track::radius(lane, session.fader()) != track::radius(lane, self.chart.fader_at(session.time()));
             self.tone[i].update(dt, state, session.mix_lost() && (away || silent));
         }
+        if let Some((zone, _)) = session.effect() {
+            self.pulled = Some(zone);
+        }
+        // The dial is not mirrored, so the lanes have to follow the hand.
+        self.pull.target = session.effect().map_or(0.0, |e| e.1) * if self.flipped { -1.0 } else { 1.0 };
+        self.pull.tick(dt);
         self.platter(session);
         self.heat(dt, session);
         self.mixing(dt, session);
@@ -558,6 +572,21 @@ impl Highway {
             });
         }
         self.meter.update(dt, session);
+    }
+
+    /// The line of a lane at a radius, pulled aside by the effects dial. The knob stays where it is.
+    fn line(&self, lane: Lane, r: f32, now: f64) -> Line {
+        /// A tenth of the distance between two lanes.
+        const PULL: f32 = 0.0135;
+        let zone = self.pulled.and_then(|z| self.chart.effects.get(z)).filter(|z| z.lane.is_none_or(|l| l == lane));
+        let bend = zone.map_or(Bend::default(), |z| {
+            let to = self.angle(z.end, now).min(FAR);
+            // The end of the zone pulls it straight.
+            let room = ((to - PLAY_ANGLE) / 0.10).clamp(0.0, 1.0);
+            // A larger radius is further to the left.
+            Bend { by: -PULL * self.pull.value * room, heat: (self.pull.value.abs() * room).min(1.0), to }
+        });
+        Line { r, bend }
     }
 
     /// Whether the other player was first in the freestyle that a lane is in.
@@ -932,7 +961,7 @@ impl Highway {
     /// `ends` when the lane runs into its knob, which it misses while the crossfader is elsewhere.
     fn lane(&self, c: &mut Canvas, lane: Lane, session: &Session, now: f64, ends: bool) {
         let tone = &self.tone[lane.index()];
-        let home = track::radius(lane, FaderPos::Center);
+        let home = self.line(lane, track::radius(lane, FaderPos::Center), now);
         let near = if ends && tone.life > 0.5 { PLAY_ANGLE } else { NEAR - 0.03 };
         let colors = self.colors(lane, session, now);
         let pulse = tone.pulse * FRONT * ALONG;
@@ -1001,7 +1030,7 @@ impl Highway {
 
     fn scratch_path(&self, lane: Lane, start: f64, end: f64, now: f64) -> notes::Path {
         let r = track::radius(lane, self.chart.fader_at(start));
-        let mut path = notes::Path { start: r, bends: vec![] };
+        let mut path = notes::Path { start: r, bends: vec![], bend: self.line(lane, r, now).bend };
         let mut previous = r;
         let fades = &self.chart.fader;
         let from = fades.partition_point(|f| f.time <= start);
@@ -1122,7 +1151,8 @@ impl Highway {
             let shown = self.trial.filter(|t| n.start >= t.from - 1e-6).map_or(1.0, |t| t.look(n.start - now).1);
             c.scope(|c| {
                 c.fade(if lost { 0.35 } else { shown });
-                notes::freestyle(c, track::radius(n.lane, FaderPos::Center), angles, skin, lit);
+                let r = track::radius(n.lane, FaderPos::Center);
+                notes::freestyle(c, self.line(n.lane, r, now), angles, skin, lit);
             });
         }
     }
@@ -1204,7 +1234,7 @@ impl Highway {
         let missed = look.phase == Phase::Missed;
         let skin = Skin::new(n.lane, look.white, missed).bleach(if missed { 0.0 } else { self.euphoria });
         let (mut a, b) = (self.angle(n.start, now), self.angle(n.end, now));
-        let r = track::radius(n.lane, self.chart.fader_at(n.start));
+        let r = self.line(n.lane, track::radius(n.lane, self.chart.fader_at(n.start)), now);
         c.scope(|c| {
             c.fade(if missed { 0.55 } else { 1.0 });
             if let Some(dir) = n.kind.dir() {

@@ -1,7 +1,7 @@
 //! Notes and receptors: stacks of flat shapes at rising heights, which the camera turns into solids.
 
 use super::camera::{self, UNIT};
-use super::draw::{ALONG, on_record, sector};
+use super::draw::{ALONG, Bend, Line, on_record, sector};
 use super::palette;
 use super::track;
 use djc_core::{FaderPos, Lane, NoteKind, ScratchDir};
@@ -66,7 +66,7 @@ fn turn(units: f32) -> f32 {
     units / ALONG
 }
 
-pub fn gem(c: &mut Canvas, r: f32, angle: f32, skin: Skin) {
+pub fn gem(c: &mut Canvas, r: Line, angle: f32, skin: Skin) {
     on_record(c, r, angle, 0.0, |c| c.circle(Vec2::ZERO, GEM, Paint::from(rgba(0, 0.9)).glow(11.0, skin.light)));
     for i in 0..5 {
         let k = i as f32 / 4.0;
@@ -104,7 +104,7 @@ pub(super) struct Stroke {
     pub end: Option<f32>,
 }
 
-fn mark(c: &mut Canvas, r: f32, angle: f32, dir: ScratchDir, pitch: f32) {
+fn mark(c: &mut Canvas, r: Line, angle: f32, dir: ScratchDir, pitch: f32) {
     if !(camera::NEAR - 0.03..camera::FAR).contains(&angle) {
         return;
     }
@@ -136,9 +136,18 @@ fn mark(c: &mut Canvas, r: f32, angle: f32, dir: ScratchDir, pitch: f32) {
 pub(super) struct Path {
     pub start: f32,
     pub bends: Vec<(f32, f32)>,
+    pub bend: Bend,
 }
 
 impl Path {
+    fn line(&self, r: f32) -> Line {
+        Line { r, bend: self.bend }
+    }
+
+    fn at(&self, angle: f32) -> Line {
+        self.line(self.radius(angle))
+    }
+
     fn radius(&self, angle: f32) -> f32 {
         self.bends.iter().rev().find(|b| b.0 <= angle).map_or(self.start, |b| b.1)
     }
@@ -154,12 +163,20 @@ impl Path {
             }
             let lo = (at - turn(half)).max(near);
             let hi = (at + turn(half)).min(far);
-            sector(c, r, (from, hi), height, half, round, paint);
-            sector(c, (r + next) * 0.5, (lo, hi), height, half + (next - r).abs() * UNIT * 0.5, round, paint);
+            sector(c, self.line(r), (from, hi), height, half, round, paint);
+            sector(
+                c,
+                self.line((r + next) * 0.5),
+                (lo, hi),
+                height,
+                half + (next - r).abs() * UNIT * 0.5,
+                round,
+                paint,
+            );
             from = lo;
             r = next;
         }
-        sector(c, r, (from, far), height, half, round, paint);
+        sector(c, self.line(r), (from, far), height, half, round, paint);
     }
 }
 
@@ -242,7 +259,7 @@ pub(super) fn scratch(c: &mut Canvas, path: &Path, steps: &[Stroke], skin: Skin)
                 let pitch = before.min(after);
                 // A late triangle yields to the incoming one before they touch.
                 if position(a + after) - center >= pitch.min(turn(88.0)) * 0.75 {
-                    mark(c, path.radius(center), center, step.dir, pitch * ALONG);
+                    mark(c, path.at(center), center, step.dir, pitch * ALONG);
                 }
             }
         }
@@ -267,7 +284,7 @@ fn bidirectional(c: &mut Canvas, path: &Path, start: f32, stop: f32, skin: Skin)
         if angle < near + turn(42.0) {
             break;
         }
-        mark(c, path.radius(angle), angle, ScratchDir::Any, pitch * ALONG);
+        mark(c, path.at(angle), angle, ScratchDir::Any, pitch * ALONG);
     }
 }
 
@@ -296,7 +313,7 @@ fn slow_arrow(c: &mut Canvas, path: &Path, (near, far): (f32, f32), dir: Scratch
         path.layer(c, (from, to), mm(FACE), half, half * 0.6, &Paint::from(color));
     };
     let head = |c: &mut Canvas, size: Vec2, shift: f32, color: Color| {
-        on_record(c, path.radius(tip), (tip + neck) / 2.0, mm(FACE), |c| {
+        on_record(c, path.at(tip), (tip + neck) / 2.0, mm(FACE), |c| {
             c.rotate_at(Vec2::ZERO, if up { -1.0 } else { 1.0 } * std::f32::consts::FRAC_PI_2);
             let place = Rect::centered(vec2(shift, 0.0), size.x, size.y);
             c.shape(ShapeKind::Triangle, place, 0.0, [0.0; 4], Paint::from(color));
@@ -311,7 +328,7 @@ fn slow_arrow(c: &mut Canvas, path: &Path, (near, far): (f32, f32), dir: Scratch
     shaft(c, 10.0, turn(9.0), overlap + turn(9.0), inside);
 }
 
-fn zone(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, active: bool, fill: Paint) {
+fn zone(c: &mut Canvas, r: Line, angles: (f32, f32), skin: Skin, active: bool, fill: Paint) {
     let glow = if active { 26.0 } else { 15.0 };
     sector(
         c,
@@ -325,7 +342,7 @@ fn zone(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, active: bool, fi
 }
 
 /// A gem with a narrow tube behind it for as long as the button stays down.
-pub fn hold(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, active: bool) {
+pub fn hold(c: &mut Canvas, r: Line, angles: (f32, f32), skin: Skin, active: bool) {
     const HALF: f32 = 36.0;
     let (near, far) = angles;
     if far - near > turn(HALF * 0.5) {
@@ -357,7 +374,7 @@ pub fn hold(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, active: bool
 }
 
 /// A single steady marker for the free zone. The glow follows the platter.
-pub fn free_scratch(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, active: bool, lit: f32) {
+pub fn free_scratch(c: &mut Canvas, r: Line, angles: (f32, f32), skin: Skin, active: bool, lit: f32) {
     if angles.1 <= camera::PLAY_ANGLE {
         return;
     }
@@ -366,7 +383,7 @@ pub fn free_scratch(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, acti
     let pad = turn(STROKE + 4.0);
     let start = (angles.0 - pad).max(camera::PLAY_ANGLE);
     let stop = (start + 2.0 * pad).min(angles.1);
-    tile(c, &Path { start: r, bends: vec![] }, (start, stop), skin);
+    tile(c, &Path { start: r.r, bends: vec![], bend: r.bend }, (start, stop), skin);
     let pitch = (stop - start) * ALONG - 2.0 * (TILE[0] - TILE[2]);
     if pitch > 0.0 {
         mark(c, r, (start + stop) * 0.5, ScratchDir::Any, pitch);
@@ -382,7 +399,7 @@ fn dark(skin: Skin, lit: f32) -> Paint {
 }
 
 /// A wide band to play in as one likes, from below the knob to its round end.
-fn band(c: &mut Canvas, r: f32, angles: (f32, f32), (half, round): (f32, f32), skin: Skin, lit: f32) {
+fn band(c: &mut Canvas, r: Line, angles: (f32, f32), (half, round): (f32, f32), skin: Skin, lit: f32) {
     sector(c, r, angles, 0.0, half, round, &dark(skin, lit).glow(12.0 + 10.0 * lit, skin.light.fade(0.4 + 0.4 * lit)));
     // The edges are bright lines.
     let line = skin.line.mix(rgb(0xffffff), 0.35 + 0.4 * lit);
@@ -392,7 +409,7 @@ fn band(c: &mut Canvas, r: f32, angles: (f32, f32), (half, round): (f32, f32), s
 }
 
 /// Where every tap plays a sample.
-pub fn freestyle(c: &mut Canvas, r: f32, angles: (f32, f32), skin: Skin, lit: f32) {
+pub fn freestyle(c: &mut Canvas, r: Line, angles: (f32, f32), skin: Skin, lit: f32) {
     band(c, r, angles, (64.0, 51.0), skin, lit);
 }
 
