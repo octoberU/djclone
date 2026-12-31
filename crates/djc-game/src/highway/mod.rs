@@ -1003,8 +1003,11 @@ impl Highway {
         let list = if joints.is_empty() { std::slice::from_ref(&still) } else { &joints[..] };
         let angle = |v: f32| PLAY_ANGLE + v / ALONG;
         // Nothing of the lane is seen in a freestyle.
-        let hidden: Vec<(f32, f32)> =
-            if lane == Lane::Red { self.free(now).map(|f| f.1).collect() } else { self.free_faders(now).collect() };
+        let hidden: Vec<(f32, f32)> = if lane == Lane::Red {
+            self.free(now).into_iter().map(|f| f.2).collect()
+        } else {
+            self.free_faders(now).collect()
+        };
         let draw_lane = |c: &mut Canvas, part: (f32, f32), ends: bool, beam: &Beam, paint: &Paint| {
             let mut from = part.0;
             for &(a, b) in &hidden {
@@ -1157,19 +1160,30 @@ impl Highway {
         }
     }
 
-    /// The freestyles in sight. They lie under the knobs and go on behind them.
-    fn free(&self, now: f64) -> impl Iterator<Item = (&CompiledNote, (f32, f32))> {
-        let seen = self.chart.notes.iter().take_while(move |n| n.start < now + self.ahead());
-        let free =
-            seen.filter(|n| n.kind.is_free()).map(move |n| (n, (self.angle(n.start, now), self.angle(n.end, now))));
-        free.filter(|(_, (_, end))| *end > NEAR - 0.03)
+    /// The freestyles in sight. They lie under the knobs and go on behind them. The discs cut one up for the samples in
+    /// it, but as long as the pieces touch, it is one: its first and last note, and the angles.
+    fn free(&self, now: f64) -> Vec<(usize, usize, (f32, f32))> {
+        let all = &self.chart.notes;
+        let mut runs: Vec<(usize, usize)> = vec![];
+        for (i, n) in all.iter().enumerate().filter(|(_, n)| n.kind.is_free()) {
+            let touches = runs.last().is_some_and(|run| n.start - all[run.1].end < 1e-3);
+            if !touches && n.start >= now + self.ahead() {
+                break;
+            }
+            match runs.last_mut().filter(|_| touches) {
+                Some(run) => run.1 = i,
+                None => runs.push((i, i)),
+            }
+        }
+        let runs = runs.into_iter().map(|(a, b)| (a, b, (self.angle(all[a].start, now), self.angle(all[b].end, now))));
+        runs.filter(|run| run.2.1 > NEAR - 0.03).collect()
     }
 
     fn freestyles(&self, c: &mut Canvas, session: &Session, now: f64) {
-        for (n, angles) in self.free(now) {
+        for (first, last, angles) in self.free(now) {
             // Lights up with every tap.
-            let index = self.chart.notes.iter().position(|m| std::ptr::eq(m, n)).unwrap_or(0);
-            let lost = self.note_lost(session, index, n);
+            let n = &self.chart.notes[first];
+            let lost = (first..=last).any(|i| self.note_lost(session, i, &self.chart.notes[i]));
             let playing = !lost && angles.0 <= PLAY_ANGLE && angles.1 > PLAY_ANGLE && session.time() > n.start - 0.2;
             let lit = if playing { (-5.0 * self.tone[n.lane.index()].pulse).exp() } else { 0.0 };
             let skin = Skin::new(n.lane, false, false).bleach(self.euphoria);
