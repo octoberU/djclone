@@ -305,6 +305,39 @@ fn one_flick_cannot_clear_a_whole_scratch() {
     assert_eq!(s.note(0).phase, Phase::Missed);
 }
 
+#[test]
+fn a_lane_is_only_played_with_the_crossfader_on_it() {
+    use FaderPos::*;
+    // Green and blue on every beat, on the left from 2 s and in the middle again from 4 s.
+    let fader = vec![FaderChange { tick: 4 * PPQ, pos: Left }, FaderChange { tick: 8 * PPQ, pos: Center }];
+    let notes: Vec<_> = (2..12).map(|b| note(b as f64, Lane::Green, NoteKind::Tap)).collect();
+    let hits = |pos: FaderPos, moved: f64, beat: f64| {
+        let mut s = session(Chart { notes: notes.clone(), fader: fader.clone(), ..Default::default() });
+        s.input(at(0.9, Action::Down(Lane::Red)));
+        s.input(at(moved, Action::Fader(pos)));
+        s.input(at(beat * 0.5, Action::Down(Lane::Green)));
+        s.note(beat as usize - 2).phase == Phase::Hit
+    };
+    // At once, long before the mix is lost.
+    assert!(!hits(Right, 1.45, 3.0) && !hits(Left, 1.45, 3.0));
+    assert!(hits(Center, 1.45, 3.0));
+    // Around a crossfade there is time to make it.
+    assert!(hits(Left, 1.98, 4.0) && hits(Center, 1.98, 4.0) && !hits(Right, 1.98, 4.0));
+    assert!(hits(Left, 2.0, 5.0) && !hits(Center, 2.0, 5.0));
+}
+
+#[test]
+fn a_tap_on_a_lane_that_is_cut_breaks_the_streak() {
+    let notes = vec![note(2.0, Lane::Red, NoteKind::Tap), note(3.0, Lane::Green, NoteKind::Tap)];
+    let mut s = session(Chart { notes, ..Default::default() });
+    s.input(at(1.0, Action::Down(Lane::Red)));
+    s.input(at(1.48, Action::Fader(FaderPos::Right)));
+    assert_eq!(s.streak(), 1);
+    s.input(at(1.5, Action::Down(Lane::Green)));
+    assert_eq!((s.note(1).phase, s.streak()), (Phase::Pending, 0));
+    assert!(events(&mut s).contains(&Event::Stray { lane: Lane::Green }));
+}
+
 fn fades() -> Chart {
     let f = |beat: Tick, pos| FaderChange { tick: beat * PPQ, pos };
     Chart { fader: vec![f(4, FaderPos::Left), f(6, FaderPos::Center)], ..taps(1) }
@@ -510,7 +543,7 @@ fn a_wrong_crossfader_ends_the_streak_until_it_is_put_right() {
     assert_eq!((s.streak(), s.mix_lost()), (3, false), "there is time to move it");
     play(&mut s, 5..8);
     assert_eq!((s.streak(), s.mix_lost()), (0, true));
-    assert_eq!(s.note(3).phase, Phase::Hit, "green still sounds with the crossfader in the middle");
+    assert_eq!(s.note(3).phase, Phase::Missed, "green is further out than the crossfader");
     s.input(at(3.8, Action::Fader(FaderPos::Left)));
     assert!(!s.mix_lost());
     play(&mut s, 8..10);

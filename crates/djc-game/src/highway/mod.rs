@@ -587,7 +587,7 @@ impl Highway {
         /// Seconds that the first stroke may take.
         const FIRST: f64 = 0.15;
         let pressed = session.held(lane) || self.arming[lane.index()];
-        if !pressed || (session.mix_lost() && !session.fader().lane_audible(lane)) {
+        if !pressed || session.off_lane(lane) {
             return None;
         }
         let all = &self.chart.notes;

@@ -512,9 +512,32 @@ impl Session {
         }
         Some(if self.stroke > 0 { ScratchDir::Up } else { ScratchDir::Down })
     }
-    /// While the mix is lost, the lane that the crossfader has cut cannot be played.
-    fn silenced(&self, lane: Lane) -> bool {
-        self.mix_lost && !self.fader.lane_audible(lane)
+    /// The player's crossfader has the lane somewhere else than the chart, or cuts it, so it cannot be played. Around a
+    /// crossfade both sides are fine for as long as it can still be made.
+    pub fn off_lane(&self, lane: Lane) -> bool {
+        self.astray(lane, self.time)
+    }
+    fn astray(&self, lane: Lane, t: f64) -> bool {
+        let fits = |wanted: FaderPos| {
+            let away = |pos| matches!((lane, pos), (Lane::Green, FaderPos::Left) | (Lane::Blue, FaderPos::Right));
+            away(self.fader) == away(wanted) && (self.fader.lane_audible(lane) || !wanted.lane_audible(lane))
+        };
+        let wanted = self.chart.fader_at(t);
+        if lane == Lane::Red || fits(wanted) || self.euphoria_active() || self.unbound(t) || self.on_a_spike(t) {
+            return false;
+        }
+        let next = self.chart.fader.partition_point(|f| f.time <= t);
+        let early = self.chart.fader.get(next).is_some_and(|f| t >= self.fade_window(next).0 && fits(f.pos));
+        let late = next.checked_sub(1).is_some_and(|last| {
+            t <= self.fade_window(last).1 && fits(self.chart.fader_at(self.chart.fader[last].time - EPS))
+        });
+        !early && !late
+    }
+    /// The crossfader may be anywhere: it is free or moved by the game, or was until just now.
+    fn unbound(&self, t: f64) -> bool {
+        [t, t - self.rules.fade_window]
+            .into_iter()
+            .any(|t| self.chart.free_at(t).is_some() || self.chart.auto_at(t).is_some() || self.chart.fader_rests(t))
     }
     /// 0 to 5, linear between the thresholds.
     pub fn star_progress(&self) -> f32 {
@@ -707,7 +730,7 @@ impl Session {
                     } else {
                         // The button may be let go and pressed again at any time.
                         let on =
-                            self.held[lane.index()] && !self.silenced(lane) && t >= start - self.rules.scratch_slack;
+                            self.held[lane.index()] && !self.astray(lane, t) && t >= start - self.rules.scratch_slack;
                         self.notes[i].phase = if on { Phase::Active } else { Phase::Pending };
                         if on {
                             self.start_scratch(i, t);
@@ -715,7 +738,7 @@ impl Session {
                     }
                 }
                 (Phase::Pending, NoteKind::FreeScratch { .. })
-                    if t >= start && self.held[lane.index()] && !self.silenced(lane) =>
+                    if t >= start && self.held[lane.index()] && !self.astray(lane, t) =>
                 {
                     // Holding the button before it starts counts as an on-time press.
                     self.hit_tap(i, start.max(self.time));
@@ -732,7 +755,7 @@ impl Session {
                     }
                 }
                 (Phase::Active, _) => {
-                    if self.silenced(lane) || !self.held[lane.index()] {
+                    if self.astray(lane, t) || !self.held[lane.index()] {
                         self.notes[i].scored_to = t;
                     }
                     self.accrue(i, t.min(end));
@@ -970,11 +993,7 @@ impl Session {
         let next = self.chart.fader.partition_point(|f| f.time <= t);
         let early =
             self.chart.fader.get(next).is_some_and(|f| f.pos == self.fader && f.time - t <= self.rules.fade_window);
-        // Free or moved by the game, or just until now.
-        let free = [t, t - self.rules.fade_window]
-            .into_iter()
-            .any(|t| self.chart.free_at(t).is_some() || self.chart.auto_at(t).is_some() || self.chart.fader_rests(t));
-        if self.fader == wanted || early || free || self.euphoria_active() || self.on_a_spike(t) {
+        if self.fader == wanted || early || self.unbound(t) || self.euphoria_active() || self.on_a_spike(t) {
             if self.mix_lost && !self.euphoria_active() {
                 self.switch_on(self.fader_before, self.fader);
             }
@@ -1033,9 +1052,8 @@ impl Session {
 
     fn press(&mut self, lane: Lane, t: f64) {
         self.held[lane.index()] = true;
-        if self.silenced(lane) {
-            return;
-        }
+        // Nothing can be hit there, but the press is a mistake all the same.
+        let astray = self.astray(lane, t);
         let mut forgiven = false;
         let mut free = None;
         for i in 0..self.notes.len() {
@@ -1055,11 +1073,16 @@ impl Session {
                 continue;
             }
             let judged = n.kind.dir().is_some();
-            if !judged && self.notes[i].phase == Phase::Pending && (t - n.start).abs() <= self.rules.tap_window + EPS {
+            if !judged
+                && !astray
+                && self.notes[i].phase == Phase::Pending
+                && (t - n.start).abs() <= self.rules.tap_window + EPS
+            {
                 self.hit_tap(i, t);
                 return;
             }
             if judged
+                && !astray
                 && !matches!(self.notes[i].phase, Phase::Hit | Phase::Missed)
                 && t >= n.start - self.rules.scratch_slack
                 // A tap can start on the exact tick this scratch ends.
@@ -1150,7 +1173,7 @@ impl Session {
             if over
                 || (!fresh && !slow && t < n.start)
                 || !self.held[lane.index()]
-                || self.silenced(lane)
+                || self.astray(lane, t)
                 || (dir == ScratchDir::Up && sign < 0)
                 || (dir == ScratchDir::Down && sign > 0)
             {

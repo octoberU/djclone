@@ -61,7 +61,7 @@ The input thread timestamps every change (1000 Hz polling for controllers and ke
 
 `Session` takes timestamped `Input`s and `advance(time)` and returns `Event`s. It is deterministic; the bot and the tests drive the same code. All windows and points are in `Rules`, measured from footage of the original game.
 
-- **Crossfader:** may be off by `Rules::fade_window` around a change. After that the streak is lost and the lane is cut until it is back. Euphoria plays the crossfader automatically.
+- **Crossfader:** may be off by `Rules::fade_window` around a change. After that the streak is lost and the lane is cut until it is back. Notes can only be hit with the crossfader where their lane is (`Session::off_lane`), and a press anywhere else is a stray one. Euphoria plays the crossfader automatically.
 - **Spikes:** the crossfader has to arrive on the other side within `Rules::spike_window`, or half the distance to the next move, once for each spike. Coming back late only counts as a wrong crossfader.
 - **Automatic crossfades:** easier charts from the discs leave some crossfades to the game (`Chart::auto_fader`). They change what is heard, but the highway and judging stay with `Chart::fader`. Meanwhile the player's crossfader may be anywhere.
 - **Scratches:** green and blue only. One stroke per step while the button is held, with `scratch_slack` on both sides. A slow scratch is judged the same way, in quarters of a beat, so steady motion fills all of them.
