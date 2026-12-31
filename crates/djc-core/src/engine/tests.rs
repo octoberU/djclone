@@ -279,7 +279,7 @@ fn scratch_needs_button_motion_and_direction() {
             s.input(at(0.9, Action::Down(Lane::Blue)));
         }
         for i in 0..4 {
-            s.input(at(1.05 + i as f64 * 0.25, Action::Motion(sign)));
+            s.input(at(1.02 + i as f64 * 0.25, Action::Motion(sign)));
         }
         s.advance(2.5);
         s.note(0).phase
@@ -303,6 +303,66 @@ fn one_flick_cannot_clear_a_whole_scratch() {
     }
     s.advance(2.5);
     assert_eq!(s.note(0).phase, Phase::Missed);
+}
+
+/// Arrows up and down in turn, an eighth of a second apart from 1 s on.
+fn arrows(count: i32) -> Session {
+    let len = PPQ / 4;
+    let notes = (0..count)
+        .map(|i| {
+            let dir = if i % 2 == 0 { ScratchDir::Up } else { ScratchDir::Down };
+            Note { tick: 2 * PPQ + i * len, lane: Lane::Blue, kind: NoteKind::Scratch { len, step: len, dir } }
+        })
+        .collect();
+    let mut s = session(Chart { notes, ..Default::default() });
+    s.input(at(0.9, Action::Down(Lane::Blue)));
+    s
+}
+/// Turns the platter for a while, as a slow hand does: every other reading is a rest.
+fn turn(s: &mut Session, from: f64, to: f64, way: i32) {
+    let mut t = from;
+    while t < to {
+        s.input(at(t, Action::Motion(way)));
+        s.input(at(t + 0.005, Action::Motion(0)));
+        t += 0.01;
+    }
+}
+
+#[test]
+fn an_arrow_wants_the_record_to_turn_as_it_crosses_the_line() {
+    let hit = |from: f64, to: f64| {
+        let mut s = arrows(1);
+        turn(&mut s, 1.0 + from, 1.0 + to, 1);
+        s.note(0).steps[0]
+    };
+    assert!(hit(-0.10, 0.02), "still on its way");
+    assert!(hit(-0.06, -0.01), "a quick flick");
+    assert!(hit(0.04, 0.10));
+    assert!(!hit(-0.09, -0.03), "over too soon");
+    assert!(!hit(0.055, 0.12), "too late");
+}
+
+#[test]
+fn rubbing_out_of_time_does_not_clear_arrows() {
+    // As fast as the arrows, but half a stroke off: each one is over before its arrow, and the next goes the other way.
+    let mut s = arrows(8);
+    for i in 0..9 {
+        let from = 0.93 + i as f64 * 0.125 - 0.125;
+        turn(&mut s, from, from + 0.04, if i % 2 == 0 { -1 } else { 1 });
+    }
+    s.advance(3.0);
+    assert!((0..8).all(|i| s.note(i).phase == Phase::Missed));
+}
+
+#[test]
+fn one_stroke_is_one_arrow_however_long_it_is() {
+    let len = PPQ / 4;
+    let kind = NoteKind::Scratch { len, step: len, dir: ScratchDir::Up };
+    let notes = (0..3).map(|i| Note { tick: 2 * PPQ + i * len, lane: Lane::Blue, kind }).collect();
+    let mut s = session(Chart { notes, ..Default::default() });
+    s.input(at(0.9, Action::Down(Lane::Blue)));
+    turn(&mut s, 1.0, 1.4, 1);
+    assert_eq!([0, 1, 2].map(|i| s.note(i).steps[0]), [true, false, false]);
 }
 
 #[test]
@@ -615,7 +675,7 @@ fn bidirectional_steps_report_the_motion_that_earned_them() {
 
 #[test]
 fn scratch_strokes_may_be_early_or_late() {
-    for shift in [-0.08, -0.04, 0.0, 0.06, 0.09] {
+    for shift in [-0.05, -0.02, 0.0, 0.06, 0.09] {
         let mut s = scratching(&[1.0 + shift, 1.25 + shift, 1.5 + shift, 1.75 + shift]);
         assert_eq!(s.note(0).steps, [true; 4], "shifted by {shift}");
         s.advance(2.5);
@@ -635,8 +695,8 @@ fn one_push_does_not_clear_the_next_up_arrow_in_a_fast_run() {
         .collect();
     let mut s = session(Chart { notes, ..Default::default() });
     s.input(at(1.0, Action::Down(Lane::Blue)));
-    // 62.5 ms apart, so the third arrow's early window overlaps the first.
-    for time in [1.04, 1.044, 1.048] {
+    // 62.5 ms apart.
+    for time in [1.03, 1.034, 1.038] {
         s.input(at(time, Action::Motion(3)));
         assert!(s.note(0).steps[0]);
         assert!(!s.note(2).steps[0]);

@@ -9,7 +9,9 @@ pub struct Rules {
     pub fade_window: f64,
     /// Seconds either side of a spike in which the crossfader must get across.
     pub spike_window: f64,
-    /// How early or late the motion for a scratch step may be.
+    /// The platter has to turn the way of an arrow from so many seconds before it to so many after it.
+    pub arrow_window: (f64, f64),
+    /// How early or late the motion for a step of the other scratches may be.
     pub scratch_slack: f64,
     /// Fraction of scratch steps needed to keep the streak.
     pub scratch_pass: f64,
@@ -57,7 +59,8 @@ impl Default for Rules {
             perfect_window: 0.025,
             fade_window: 0.150,
             spike_window: 0.120,
-            scratch_slack: 0.090,
+            arrow_window: (0.020, 0.045),
+            scratch_slack: 0.060,
             scratch_pass: 0.5,
             tap_points: 100,
             perfect_points: 5,
@@ -90,8 +93,22 @@ impl Rules {
         use crate::Difficulty::*;
         let base = Self::default();
         match d {
-            Easy => Self { tap_window: 0.130, fade_window: 0.200, spike_window: 0.160, ..base },
-            Medium => Self { tap_window: 0.115, fade_window: 0.175, spike_window: 0.140, ..base },
+            Easy => Self {
+                tap_window: 0.130,
+                fade_window: 0.200,
+                spike_window: 0.160,
+                arrow_window: (0.040, 0.080),
+                scratch_slack: 0.090,
+                ..base
+            },
+            Medium => Self {
+                tap_window: 0.115,
+                fade_window: 0.175,
+                spike_window: 0.140,
+                arrow_window: (0.030, 0.060),
+                scratch_slack: 0.075,
+                ..base
+            },
             Hard | Expert => base,
         }
     }

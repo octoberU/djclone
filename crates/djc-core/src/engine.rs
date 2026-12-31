@@ -249,6 +249,10 @@ pub struct Session {
     last_motion: f64,
     /// Direction of the current stroke. 0 at rest.
     stroke: i32,
+    /// The same, but a slow turn also reads as a rest again and again, which does not end it.
+    way: i32,
+    /// Lanes on which the current stroke has scored. It does so only once.
+    spent: [bool; 3],
     /// When the lane was cut by a miss.
     lane_cut: [Option<f64>; 3],
     lane_started: [bool; 3],
@@ -342,6 +346,8 @@ impl Session {
             mix_lost: false,
             last_motion: f64::NEG_INFINITY,
             stroke: 0,
+            way: 0,
+            spent: [false; 3],
             lane_cut: [None; 3],
             lane_started: [false; 3],
             score: 0,
@@ -1154,8 +1160,11 @@ impl Session {
     }
 
     fn motion(&mut self, sign: i32, t: f64) {
-        let fresh = sign != self.stroke || t - self.last_motion > STROKE_GAP;
-        (self.stroke, self.last_motion) = (sign, t);
+        let fresh = sign != self.way || t - self.last_motion > STROKE_GAP;
+        (self.stroke, self.way, self.last_motion) = (sign, sign, t);
+        if fresh {
+            self.spent = [false; 3];
+        }
         // Adjacent directional notes can have overlapping timing windows.
         // One report can satisfy only one stroke per lane, and repeated reports
         // from that same motion must not consume a later arrow early.
@@ -1171,7 +1180,8 @@ impl Session {
             let over =
                 matches!(self.notes[i].phase, Phase::Hit | Phase::Missed) || t > n.end + self.rules.scratch_slack;
             if over
-                || (!fresh && !slow && t < n.start)
+                || (!slow && self.spent[lane.index()])
+                || (!fresh && dir == ScratchDir::Any && t < n.start)
                 || !self.held[lane.index()]
                 || self.astray(lane, t)
                 || (dir == ScratchDir::Up && sign < 0)
@@ -1181,6 +1191,20 @@ impl Session {
             }
             let done = &self.notes[i].steps;
             let last = done.len() - 1;
+            if !slow && dir != ScratchDir::Any {
+                let (before, after) = self.rules.arrow_window;
+                let step = (0..=last).find(|&k| {
+                    let (at, room) = (n.steps[k], n.steps[k + 1] - n.steps[k]);
+                    !done[k] && t >= at - before.min(room * 0.25) - EPS && t <= at + after.min(room * 0.6) + EPS
+                });
+                let Some(step) = step else { continue };
+                let gap = (n.steps[step] - t).max(0.0);
+                let pick = &mut closest[lane.index()];
+                if pick.is_none_or(|(_, _, previous)| gap <= previous) {
+                    *pick = Some((i, step, gap));
+                }
+                continue;
+            }
             let now = n.steps[1..=last].partition_point(|&s| s <= t);
             // A stroke may still finish the last step, or already begin the next one.
             let slack = self.rules.scratch_slack.min((n.steps[1] - n.steps[0]) * 0.5);
@@ -1200,6 +1224,7 @@ impl Session {
             let lane = n.lane;
             let slow = matches!(n.kind, NoteKind::SlowScratch { .. });
             self.notes[i].steps[step] = true;
+            self.spent[lane.index()] |= !slow;
             self.sound(lane);
             let points = self.award(if slow { self.rules.slow_step_points } else { self.rules.scratch_step_points });
             let dir = if sign > 0 { ScratchDir::Up } else { ScratchDir::Down };
@@ -1370,6 +1395,7 @@ impl Session {
         self.landed = to;
         self.time = to;
         self.last_motion = f64::NEG_INFINITY;
+        self.spent = [false; 3];
         self.dial.until = f64::NEG_INFINITY;
         (self.wrong_since, self.mix_lost) = (None, false);
         self.finished = false;

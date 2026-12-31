@@ -651,7 +651,8 @@ mod tests {
         let (mut keys, mut hand, config) = (Keyboard::default(), crate::Hand::default(), InputConfig::default());
         let mut plan = perfect_run(&chart).into_iter().peekable();
         let (mut held, mut tapped, mut side) = (vec![], vec![], 0);
-        let mut speed = 0;
+        // Every stroke is a push of a tenth of a second, as one that goes on is still the same.
+        let (mut speed, mut since) = (0, 0);
         for ms in 0..20_000 {
             let now = ms as f64 / 1000.0;
             while let Some(i) = plan.next_if(|i| i.time <= now) {
@@ -661,7 +662,7 @@ mod tests {
                         held.retain(|k| *k != b"ASD"[lane.index()]);
                         speed = 0;
                     }
-                    Action::Motion(m) => speed = m.signum(),
+                    Action::Motion(m) => (speed, since) = (m.signum(), ms),
                     Action::Fader(pos) => {
                         // One press for each step, the second one a moment later.
                         let to = pos as i32 - 1;
@@ -675,7 +676,7 @@ mod tests {
             let down = |c: u8| held.contains(&c) || tapped.iter().any(|t| t.0 == c && (t.1..t.1 + 20).contains(&ms));
             // A mouse that reports 1000 times a second, pushed at half a meter per second or so.
             let mut events = vec![];
-            let (x, y) = if speed == 0 { (0, 0) } else { rub(speed) };
+            let (x, y) = if speed == 0 || ms - since > 100 { (0, 0) } else { rub(speed) };
             keys.update(&config, Hands::KeysAndMouse, now, down, (x, y, 0), |e| events.push(e));
             for e in events {
                 let action = match e.kind {

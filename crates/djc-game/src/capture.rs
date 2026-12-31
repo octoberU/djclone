@@ -1358,6 +1358,8 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
         let mut cursor = first;
         let mut fader = 0.0;
         let mut started = false;
+        // A platter also tells when it stops.
+        let mut stop: Option<f64> = None;
         film(out, name, &mut renderer, &mut app, &mut canvas, seconds, |app, t| {
             use djc_core::Action;
             let now = djc_platform::host_time();
@@ -1381,13 +1383,19 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
             }
             let at = app.cx.audio.clock().at(now);
             let mut events = Vec::new();
+            if let Some(time) = stop.take_if(|s| *s <= now) {
+                events.push(event(Kind::Platter { raw: 0, dt: 0.01 }, time));
+            }
             while let Some(i) = inputs.next_if(|i| i.time <= at) {
                 let kind = match i.action {
                     Action::Down(lane) | Action::Up(lane) => Kind::Button {
                         button: [Button::Green, Button::Red, Button::Blue][lane.index()],
                         down: matches!(i.action, Action::Down(_)),
                     },
-                    Action::Motion(m) => Kind::Platter { raw: m.signum() * m.abs().max(2), dt: 0.01 },
+                    Action::Motion(m) => {
+                        stop = Some(now + i.time - at + 0.01);
+                        Kind::Platter { raw: m.signum() * m.abs().max(2), dt: 0.01 }
+                    }
                     Action::Fader(zone) => {
                         let position = zone as i32 as f32 - 1.0;
                         let delta = position - fader;

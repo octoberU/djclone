@@ -5,6 +5,8 @@ use crate::engine::{Action, Input};
 
 /// Seconds between movements of the platter or the dial.
 const REPORT: f64 = 0.025;
+/// Seconds until the stroke for an arrow.
+const ARROW: f64 = 0.02;
 
 pub fn perfect_run(chart: &Compiled) -> Vec<Input> {
     run(chart, |_| Some(0.0))
@@ -62,7 +64,10 @@ pub fn run(chart: &Compiled, mut play: impl FnMut(Task) -> Option<f64>) -> Vec<I
                     ScratchDir::Up => 1,
                     ScratchDir::Down => -1,
                 };
-                out.push(Input { time: w[0] + (w[1] - w[0]) * 0.25, action: Action::Motion(platter * 4) });
+                // An arrow wants its stroke right away.
+                let long = if dir == ScratchDir::Any { f64::INFINITY } else { ARROW };
+                let time = w[0] + ((w[1] - w[0]) * 0.25).min(long);
+                out.push(Input { time, action: Action::Motion(platter * 4) });
             }
         }
         if let NoteKind::SlowScratch { dir, .. } = n.kind {
