@@ -12,7 +12,7 @@ use djc_core::{
 };
 use djc_edit::Document;
 use djc_gfx::Renderer;
-use djc_input::{Button, Event, Kind, Source, code};
+use djc_input::{Button, Event, FaderKeys, Kind, Source, code};
 use djc_song::{ChartRef, SONG_VERSION, Song, SongFile, Stems, Track, write_json};
 use djc_ui::anim::Ease;
 use djc_ui::{Canvas, Color, Key, Mods, MouseButton, Paint, Press, Print, Rect, ShapeKind, Stage, rgb, vec2, vec3};
@@ -277,6 +277,10 @@ fn shots(cx: &mut Cx, out: &Path, names: &[String]) -> anyhow::Result<Vec<Shot>>
             (0..down).for_each(|_| _ = s.nav(cx, Nav::Down));
             add(name, 2.0, Box::new(s));
         }
+    }
+    if wanted("keys-news") {
+        add("keys-news", 2.0, Box::<KeysNews>::default());
+        add("keys-news-rebind", 3.4, Box::new(Patch::at_crossfader(cx)));
     }
     if wanted("songs") {
         add("songs", 2.0, Box::new(SongSelect::new(cx)));
@@ -671,7 +675,7 @@ fn film(
     seconds: f32,
     mut press: impl FnMut(&mut App, f32) -> Vec<Event>,
 ) -> anyhow::Result<()> {
-    let rate = if name.starts_with("film-disc-") { 30 } else { 60 };
+    let rate = if name.starts_with("film-disc-") || name.starts_with("film-fader-t") { 30 } else { 60 };
     let path = out.join(format!("{name}.mp4"));
     let silent = out.join(format!("{name}-silent.mp4"));
     let mut coder = std::process::Command::new("ffmpeg")
@@ -825,15 +829,20 @@ impl Typist {
                         let zone = [FaderPos::Left, FaderPos::Center, FaderPos::Right][(position + 1.0) as usize];
                         Kind::Fader { position, delta: 0.0, zone }
                     };
-                    match app.cx.settings.input.bindings.control(code) {
-                        Some(djc_input::Control::FaderLeft) if down => {
-                            self.fader = (self.fader - 1.0).max(-1.0);
+                    let input = &app.cx.settings.input;
+                    let control = input.control(code);
+                    match control.map(|c| c.key()) {
+                        Some(djc_input::Key::Fader(side)) if down => {
+                            self.fader = input.fader_keys.press(self.fader, side);
                             now.push(zone(self.fader));
                         }
-                        Some(djc_input::Control::FaderRight) if down => {
-                            self.fader = (self.fader + 1.0).min(1.0);
+                        Some(djc_input::Key::Fader(_)) if input.fader_keys == FaderKeys::Hold => {
+                            self.fader = 0.0;
                             now.push(zone(self.fader));
                         }
+                        _ => {}
+                    }
+                    match control {
                         Some(djc_input::Control::EffectsLeft) => self.turning = if down { -1.0 } else { 0.0 },
                         Some(djc_input::Control::EffectsRight) => self.turning = if down { 1.0 } else { 0.0 },
                         _ => {}
@@ -1083,8 +1092,39 @@ impl Screen for Reel {
     }
 }
 
+/// Seconds until a finger can press its key again. Only the best are faster for long.
+const FINGER: f64 = 0.14;
+
+/// A perfect run, but with fingers on the keys of the crossfader that take their time.
+fn with_fingers(chart: &djc_core::Compiled, style: FaderKeys) -> Vec<djc_core::Input> {
+    use djc_core::{Action, Input};
+    let (moves, mut inputs): (Vec<Input>, Vec<Input>) =
+        djc_core::perfect_run(chart).into_iter().partition(|i| matches!(i.action, Action::Fader(_)));
+    // When each key was last pressed, and when any was.
+    let (mut keys, mut any, mut at) = ([f64::MIN; 3], f64::MIN, 0.0f32);
+    for i in moves {
+        let Action::Fader(zone) = i.action else { continue };
+        let to = zone as i32 as f32 - 1.0;
+        let presses = if style == FaderKeys::Three { (to != at) as i32 } else { (to - at).abs() as i32 };
+        for n in 0..presses {
+            let side = if style == FaderKeys::Three { to } else { (to - at).signum() };
+            let key = &mut keys[(side + 1.0) as usize];
+            // Two presses are around the right moment.
+            let due = i.time + FINGER * (n as f64 - (presses - 1) as f64 / 2.0);
+            let time = due.max(*key + FINGER).max(any + 0.03);
+            (*key, any, at) = (time, time, style.press(at, side));
+            let zone = [FaderPos::Left, FaderPos::Center, FaderPos::Right][(at + 1.0) as usize];
+            inputs.push(Input { time, action: Action::Fader(zone) });
+        }
+    }
+    inputs.sort_by(|a, b| a.time.total_cmp(&b.time));
+    inputs
+}
+
 /// A song played on keyboard and mouse, with a picture of the hands' work.
 struct Hands {
+    /// Show the keys of the left hand from near.
+    near: bool,
     play: Play,
     patch: Patch,
     bot: Performer,
@@ -1137,7 +1177,12 @@ impl Screen for Hands {
                 }
                 Kind::Platter { raw, .. } => self.speed = raw.signum(),
                 Kind::Fader { position, .. } => {
-                    self.tap(cx, if position < self.fader { b'Q' } else { b'E' }, now + 0.12);
+                    let key = match cx.settings.input.fader_keys {
+                        FaderKeys::Three => b"QWE"[(position + 1.0) as usize],
+                        _ if position < self.fader => b'Q',
+                        _ => b'E',
+                    };
+                    self.tap(cx, key, now + 0.10);
                     self.fader = position;
                 }
                 Kind::Effects(v) if v != self.dial => {
@@ -1160,7 +1205,11 @@ impl Screen for Hands {
     }
     fn draw(&mut self, cx: &mut Cx, c: &mut Canvas) {
         self.play.draw(cx, c);
-        self.patch.draw_small(cx, c);
+        if self.near {
+            self.patch.draw_hand(cx, c, vec2(1440.0, 820.0));
+        } else {
+            self.patch.draw_small(cx, c);
+        }
     }
 }
 
@@ -1709,13 +1758,13 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
             (6.25, b'S', 0.12),
             (6.4, b'D', 0.25),
             (6.8, b'Q', 0.12),
-            (7.1, b'E', 0.12),
+            (7.1, b'W', 0.12),
             (7.4, b'E', 0.12),
-            (7.7, b'Q', 0.12),
+            (7.7, b'W', 0.12),
             (8.1, b'Z', 0.60),
             (8.9, b'C', 1.20),
             (10.3, b'Z', 0.60),
-            (11.0, b'W', 0.15),
+            (11.0, code::SPACE, 0.15),
             (11.8, b'R', 0.15),
             // Moving three of them. The second one is taken.
             (20.9, b'F', 0.15),
@@ -1730,10 +1779,11 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
         acts.extend((0..12).map(|i| (15.3 + 0.07 * i as f32, Nav(Right))));
         acts.extend([(16.4, Rub(9.0, 1.2, true)), (17.6, Rub(9.0, 1.0, false)), (19.0, Nav(Up)), (19.7, Nav(Confirm))]);
         acts.extend([(21.9, Nav(Right)), (22.3, Nav(Confirm))]);
-        acts.extend([(24.1, Nav(Left)), (24.3, Nav(Left)), (24.5, Nav(Left)), (24.8, Nav(Confirm))]);
+        acts.extend([24.0, 24.2, 24.4, 24.6].map(|t| (t, Nav(Left))));
+        acts.push((24.8, Nav(Confirm)));
         // One is pulled over to another key.
-        acts.extend([(28.2, Glide(312.0, 840.0, 0.7)), (29.0, Mouse(true)), (29.2, Glide(560.0, 1034.0, 1.0))]);
-        acts.extend([(30.4, Mouse(false)), (31.5, Key(0x20, true)), (31.8, Key(0x20, false))]);
+        acts.extend([(28.2, Glide(312.0, 840.0, 0.7)), (29.0, Mouse(true)), (29.2, Glide(361.0, 967.0, 1.0))]);
+        acts.extend([(30.4, Mouse(false)), (31.5, Key(b'X', true)), (31.8, Key(b'X', false))]);
         acts.extend([(33.0, Glide(1580.0, 938.0, 0.7)), (33.9, Mouse(true)), (34.0, Mouse(false)), (36.6, Nav(Back))]);
         // Before all that, the pointer goes over the sections of the mixer.
         acts.iter_mut().filter(|a| a.0 > 3.0).for_each(|a| a.0 += 5.0);
@@ -1745,6 +1795,48 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
         app.show(Box::new(SettingsScreen::new()));
         app.cx.desk.still = 9.0;
         film(out, "film-controls", &mut renderer, &mut app, &mut canvas, 43.0, |app, t| typist.play(app, t))?;
+    }
+    // The ways to move the crossfader: trying each, and then another key for the middle.
+    if names.iter().any(|n| n == "film-fader-keys") {
+        use Act::*;
+        use Button::{Confirm, Down, Left, Right, Up};
+        let mut acts: Vec<(f32, Act)> = vec![];
+        let mut press = |from: f32, keys: &[u8]| {
+            for (i, &key) in keys.iter().enumerate() {
+                let t = from + 0.28 * i as f32;
+                acts.extend([(t, Key(key, true)), (t + 0.16, Key(key, false))]);
+            }
+        };
+        press(2.4, b"QEQWEW");
+        press(7.0, b"QEEQ");
+        press(10.6, b"QEQE");
+        press(13.8, b"QEW");
+        press(17.8, b"X");
+        press(18.9, b"QEX");
+        acts.extend([4.6, 4.8, 5.0].map(|t| (t, Nav(Down))));
+        acts.extend([5.6, 9.4, 12.4].map(|t| (t, Nav(Right))));
+        acts.extend([15.2, 15.4, 15.6].map(|t| (t, Nav(Up))));
+        acts.extend([(16.0, Nav(Left)), (16.3, Nav(Left)), (17.0, Nav(Confirm))]);
+        let mut typist = Typist::new(acts);
+        app.show(Box::new(Patch::new(&app.cx, false)));
+        app.cx.desk.still = 9.0;
+        film(out, "film-fader-keys", &mut renderer, &mut app, &mut canvas, 20.5, |app, t| typist.play(app, t))?;
+    }
+    // One chart with the crossfader on three keys or on two, by the same fingers: `film-fader-two-<song id>-hard-30`.
+    for name in names.iter().filter(|n| n.starts_with("film-fader-t")) {
+        let (style, spec) = name["film-fader-".len()..].split_once('-').context("missing song")?;
+        let style = if style == "three" { FaderKeys::Three } else { FaderKeys::Two };
+        let (id, difficulty, seconds) = mix_spec(spec)?;
+        let song = app.cx.library.songs.iter().find(|s| s.id == id).context("unknown mix")?.clone();
+        app.cx.settings.input.set_fader_keys(style);
+        let chart = song.compiled(difficulty)?.0;
+        let mut bot = Performer::new(Source::Keyboard, &chart, &[]);
+        bot.inputs = with_fingers(&chart, style);
+        let play = Play::new(&mut app.cx, &song, difficulty, Mode::Player)?;
+        let mut patch = Patch::new(&app.cx, true);
+        patch.show(&mut app.cx, &[], &[]);
+        app.show(Box::new(Hands { near: true, play, patch, bot, taps: vec![], fader: 0.0, dial: 0.0, speed: 0 }));
+        film(out, name, &mut renderer, &mut app, &mut canvas, seconds as f32, |_, _| vec![])?;
     }
     // A mix of a disc on keyboard and mouse, the one with the most to do for the mouse and the crossfader.
     if names.iter().any(|n| n == "film-keys") {
@@ -1763,7 +1855,7 @@ pub fn run(root: &Path, out: &Path, names: &[String]) -> anyhow::Result<()> {
         let play = Play::new(&mut app.cx, &song, Difficulty::Hard, Mode::Player)?;
         let mut patch = Patch::new(&app.cx, true);
         patch.show(&mut app.cx, &[], &[]);
-        app.show(Box::new(Hands { play, patch, bot, taps: vec![], fader: 0.0, dial: 0.0, speed: 0 }));
+        app.show(Box::new(Hands { near: false, play, patch, bot, taps: vec![], fader: 0.0, dial: 0.0, speed: 0 }));
         film(out, "film-keys", &mut renderer, &mut app, &mut canvas, LENGTH as f32 + 5.0, |_, _| vec![])?;
     }
     // One change of screens a few times, such as `film-shift-drop`.

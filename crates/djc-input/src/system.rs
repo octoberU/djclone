@@ -3,7 +3,7 @@ use crate::keyboard::{FaderKeys, Hands, Key, code};
 use crate::pad::Profile;
 use crate::ps3::OpenError;
 use crate::rub::{Lean, Rub};
-use crate::{Calibration, Decoder, Event, KeyMap, Kind, RawPad, Source, keyboard};
+use crate::{Calibration, Control, Decoder, Event, KeyMap, Kind, RawPad, Source, keyboard};
 use djc_core::FaderPos;
 use djc_platform::{PreciseTimer, host_time};
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,31 @@ pub struct InputConfig {
     pub bindings: KeyMap,
     pub mouse: keyboard::Mouse,
     pub fader_keys: FaderKeys,
+}
+
+impl InputConfig {
+    /// The key of a control, if there is such a control now.
+    pub fn code(&self, control: Control) -> Option<u8> {
+        self.bindings.code(control).filter(|_| control.used(self.fader_keys))
+    }
+
+    /// What is on a key now.
+    pub fn control(&self, code: u8) -> Option<Control> {
+        self.bindings.control(code).filter(|c| c.used(self.fader_keys))
+    }
+
+    /// Whether the player put anything on another key.
+    pub fn own_keys(&self) -> bool {
+        let mut first = Self::default();
+        first.set_fader_keys(self.fader_keys);
+        self.bindings != first.bindings
+    }
+
+    /// Also moves the keys that depend on it.
+    pub fn set_fader_keys(&mut self, style: FaderKeys) {
+        self.fader_keys = style;
+        self.bindings.restyle(style);
+    }
 }
 
 /// Live state for the input test screen.
@@ -386,11 +411,13 @@ impl Keyboard {
             if self.held.iter().any(|h| h.0 == code) || !is_down(code) {
                 continue;
             }
-            let key = config.bindings.find(code, hands);
+            let key = config.bindings.find(code, hands, config.fader_keys);
             self.held.push((code, key));
             match key {
                 Some(Key::Button(button)) => send(Kind::Button { button, down: true }),
-                Some(Key::Fader(side)) => fader = (fader + side_of(side, config)).clamp(-1.0, 1.0),
+                Some(Key::Fader(side)) => {
+                    fader = config.fader_keys.press(fader, side_of(side, config));
+                }
                 _ => {}
             }
         }
@@ -487,13 +514,13 @@ impl Keyboard {
 
 /// With the deck turned around, left is the other side.
 fn side_of(side: f32, config: &InputConfig) -> f32 {
-    if config.flipped { -side } else { side }
+    if config.flipped { 0.0 - side } else { side }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Button, Control, Forward};
+    use crate::{Button, Forward};
 
     fn step(
         k: &mut Keyboard,
@@ -522,10 +549,36 @@ mod tests {
             step(1.003, b"Q"),
             vec![button(Button::Green, false), Kind::Fader { position: -1.0, delta: -1.0, zone: FaderPos::Left }]
         );
-        // The fader stays where it is, and a held key moves it only once.
+        // The fader stays where it is, and goes all the way at once.
         assert_eq!(step(1.0035, b"Q"), vec![]);
         assert_eq!(step(1.0036, b""), vec![]);
-        assert_eq!(step(1.0037, b"E"), vec![Kind::Fader { position: 0.0, delta: 1.0, zone: FaderPos::Center }]);
+        assert_eq!(step(1.0037, b"E"), vec![Kind::Fader { position: 1.0, delta: 2.0, zone: FaderPos::Right }]);
+        // The last key counts, also while others are still down.
+        assert_eq!(step(1.0038, b"EW"), vec![Kind::Fader { position: 0.0, delta: -1.0, zone: FaderPos::Center }]);
+        assert_eq!(step(1.0039, b"E"), vec![]);
+        assert_eq!(step(1.0040, b""), vec![]);
+    }
+
+    #[test]
+    fn with_two_keys_each_press_is_one_step() {
+        let mut config = InputConfig::default();
+        config.set_fader_keys(FaderKeys::Two);
+        let mut k = Keyboard::default();
+        let mut step = |t, keys: &[u8]| step(&mut k, &config, Hands::Keys, t, keys, (0, 0, 0));
+        assert_eq!(step(1.0, b"Q"), vec![Kind::Fader { position: -1.0, delta: -1.0, zone: FaderPos::Left }]);
+        assert_eq!(step(1.1, b"Q"), vec![], "a held key moves it only once");
+        assert_eq!(step(1.2, b"E"), vec![Kind::Fader { position: 0.0, delta: 1.0, zone: FaderPos::Center }]);
+        assert_eq!(step(1.3, b"W"), vec![button(Button::Euphoria, true)], "where it was before");
+    }
+
+    #[test]
+    fn three_keys_are_mirrored_with_the_deck() {
+        let config = InputConfig { flipped: true, ..Default::default() };
+        let mut k = Keyboard::default();
+        let mut to = |t, keys: &[u8]| step(&mut k, &config, Hands::Keys, t, keys, (0, 0, 0));
+        assert_eq!(to(1.0, b"Q"), vec![Kind::Fader { position: 1.0, delta: 1.0, zone: FaderPos::Right }]);
+        assert_eq!(to(1.1, b"W"), vec![Kind::Fader { position: 0.0, delta: -1.0, zone: FaderPos::Center }]);
+        assert_eq!(to(1.2, b"E"), vec![Kind::Fader { position: -1.0, delta: -1.0, zone: FaderPos::Left }]);
     }
 
     #[test]
@@ -618,17 +671,17 @@ mod tests {
 
     #[test]
     fn a_whole_chart_can_be_played_with_keys_and_mouse() {
-        play_with_mouse(|forward| (0, -8 * forward));
+        FaderKeys::ALL[..2].iter().for_each(|&style| play_with_mouse(style, |forward| (0, -8 * forward)));
     }
 
     #[test]
     fn a_whole_chart_can_be_played_sideways() {
-        play_with_mouse(|forward| (8 * forward, 2));
+        play_with_mouse(FaderKeys::Three, |forward| (8 * forward, 2));
     }
 
     /// Notes, holds, all kinds of scratches and crossfades, with nothing but keys and raw steps of a mouse. `rub` is
     /// what it does in a millisecond to turn the platter forward by 1 or back by -1.
-    fn play_with_mouse(rub: impl Fn(i32) -> (i32, i32)) {
+    fn play_with_mouse(style: FaderKeys, rub: impl Fn(i32) -> (i32, i32)) {
         use djc_core::*;
         let note = |beat, lane, kind| Note { tick: beat * PPQ, lane, kind };
         let scratch = |dir, parts| NoteKind::Scratch { len: 2 * PPQ, step: PPQ / parts, dir };
@@ -648,7 +701,8 @@ mod tests {
         let chart: Arc<Compiled> = chart.compile(&TempoMap::constant(120.0, 1.0)).unwrap().into();
 
         let mut session = Session::new(chart.clone(), Rules::default());
-        let (mut keys, mut hand, config) = (Keyboard::default(), crate::Hand::default(), InputConfig::default());
+        let (mut keys, mut hand, mut config) = (Keyboard::default(), crate::Hand::default(), InputConfig::default());
+        config.set_fader_keys(style);
         let mut plan = perfect_run(&chart).into_iter().peekable();
         let (mut held, mut tapped, mut side) = (vec![], vec![], 0);
         // Every stroke is a push of a tenth of a second, as one that goes on is still the same.
@@ -664,10 +718,14 @@ mod tests {
                     }
                     Action::Motion(m) => (speed, since) = (m.signum(), ms),
                     Action::Fader(pos) => {
-                        // One press for each step, the second one a moment later.
                         let to = pos as i32 - 1;
-                        let key = if to < side { b'Q' } else { b'E' };
-                        tapped.extend((0..(to - side).abs()).map(|n| (key, ms + 40 * n)));
+                        if style == FaderKeys::Three {
+                            tapped.push((b"QWE"[pos as usize], ms));
+                        } else {
+                            // One press for each step, the second one a moment later.
+                            let key = if to < side { b'Q' } else { b'E' };
+                            tapped.extend((0..(to - side).abs()).map(|n| (key, ms + 40 * n)));
+                        }
                         side = to;
                     }
                     _ => {}

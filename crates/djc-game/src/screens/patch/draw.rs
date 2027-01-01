@@ -152,6 +152,22 @@ impl Patch {
         });
     }
 
+    /// Only the keys of the left hand, in a box with this corner. For films.
+    pub fn draw_hand(&mut self, cx: &mut Cx, c: &mut Canvas, at: Vec2) {
+        // Only what is pressed moves.
+        self.waves.clear();
+        c.scope(|c| {
+            let hand = Rect::new(at.x, at.y, 480.0, 380.0);
+            c.clip(hand);
+            c.rect(hand, 0.0, rgb(0x211c26));
+            // From Q to F, and the space bar.
+            c.translate(at.x - 265.0, at.y - 1030.0).scale_at(Vec2::ZERO, 1.3, 1.3);
+            for layer in [Layer::Free, Layer::Faint, Layer::Clear] {
+                self.draw_keys(cx, c, layer);
+            }
+        });
+    }
+
     /// The pointer pulls cables around and changes the choices.
     fn touch(&mut self, cx: &mut Cx) {
         let all = Rect::new(0.0, 0.0, 1920.0, 1200.0);
@@ -160,7 +176,7 @@ impl Patch {
             if matches!(self.cables[ask.who].plug, Plug::Pulled) {
                 cx.desk.cursor = Cursor::Hand;
                 if !cx.desk.touch(Id::new("cable"), all).held {
-                    let old = cx.settings.input.bindings.code(Control::ALL[ask.who]);
+                    let old = cx.settings.input.code(Control::ALL[ask.who]);
                     match self.key_at(at).filter(|&c| Some(c) != old) {
                         Some(code) => self.put(cx, ask.who, code),
                         None => self.cables[ask.who].plug = Plug::Loose,
@@ -173,8 +189,8 @@ impl Patch {
             return;
         }
         let key = self.key_at(at);
-        let bound = key.and_then(|k| cx.settings.input.bindings.control(k));
-        let who = Control::ALL.iter().position(|c| Some(*c) == bound).or(Self::control_at(at));
+        let bound = key.and_then(|k| cx.settings.input.control(k));
+        let who = Control::ALL.iter().position(|c| Some(*c) == bound).or(self.control_at(at));
         let row = (0..Choice::ALL.len()).find(|&i| Self::row(i).contains(at));
         if who.is_none() && row.is_none() {
             return;
@@ -257,16 +273,24 @@ impl Patch {
                     _ => {}
                 }
             });
-            self.draw_tag(cx, c, who);
+            if self.cables[who].shown > 0.02 {
+                c.scope(|c| {
+                    c.fade(self.cables[who].shown);
+                    self.draw_tag(cx, c, who);
+                });
+            }
         }
     }
 
     /// The name of the key that a control is on.
     fn draw_tag(&self, cx: &mut Cx, c: &mut Canvas, who: usize) {
         let asked = self.ask.is_some_and(|a| a.who == who);
-        let key = cx.settings.input.bindings.code(Control::ALL[who]).map(code::name).unwrap_or_default();
+        let key = cx.settings.input.code(Control::ALL[who]).map(code::name).unwrap_or_default();
         let key = if asked { "?".into() } else { key };
-        let (key, size) = theme::shrink(&mut cx.fonts, Face::Bold, &key, 25.0, 15.0, 84.0);
+        // Three of them are close together.
+        let tight = section(who) == 1 && self.cables[place(Control::FaderMiddle)].used;
+        let room = if tight { 64.0 } else { 84.0 };
+        let (key, size) = theme::shrink(&mut cx.fonts, Face::Bold, &key, 25.0, 15.0, room);
         let w = (cx.fonts.width(Face::Bold, &key, size) + 18.0).max(38.0);
         let r = Rect::centered(vec2(JACKS[who], TAG), w, 34.0);
         c.rect(r.shift(0.0, 5.0).grow(3.0), 8.0, look::INK);
@@ -317,6 +341,12 @@ impl Patch {
             let lit = self.cables[who].lit.max(if self.focused(who) { 0.35 } else { 0.0 });
             let angle = if who == sides[0] { TAU / 2.0 } else { 0.0 };
             triangle(c, vec2(x, ART - 70.0), angle, vec2(22.0, 28.0), TRIM.fade(0.6).mix(look::ACID, lit));
+        }
+        let middle = &self.cables[place(Control::FaderMiddle)];
+        if middle.shown > 0.02 {
+            let lit = middle.lit.max(if self.focused(place(Control::FaderMiddle)) { 0.35 } else { 0.0 });
+            let paint = TRIM.fade(0.6).mix(look::ACID, lit).fade(middle.shown);
+            triangle(c, vec2((left + right) / 2.0, ART - 70.0), -UP, vec2(22.0, 28.0), paint);
         }
         for i in 0..5 {
             let x = left + (right - left) * i as f32 / 4.0;
@@ -409,7 +439,7 @@ impl Patch {
         let config = &cx.settings.input;
         let pointed = (self.ask.is_some() || cx.desk.still < 3.0).then(|| self.key_at(self.pointer)).flatten();
         for &(code, r) in &self.keys {
-            let control = config.bindings.control(code);
+            let control = config.control(code);
             let who = Control::ALL.iter().position(|c| Some(*c) == control);
             // Its cable is somewhere else for now.
             let who = who.filter(|&i| matches!(self.cables[i].plug, Plug::In));
@@ -482,10 +512,10 @@ impl Patch {
             }
         });
         let at = PAD.center() + self.mouse;
-        let bindings = &cx.settings.input.bindings;
+        let config = &cx.settings.input;
         let paint = |code: u8| {
             let lit = self.depth[code as usize].value.clamp(0.0, 1.0);
-            let own = Control::ALL.iter().position(|c| bindings.control(code) == Some(*c));
+            let own = Control::ALL.iter().position(|c| config.control(code) == Some(*c));
             let own = own.filter(|&i| matches!(self.cables[i].plug, Plug::In));
             own.map_or(rgb(0xe9e1d4), |i| color(Control::ALL[i])).mix(look::ACID, 0.7 * lit)
         };
@@ -531,7 +561,7 @@ impl Patch {
                     let (up, right) = (input.mouse.forward.up(), input.mouse.forward.right());
                     format!("{} / {}", if up { "Up" } else { "Down" }, if right { "Right" } else { "Left" })
                 }),
-                Choice::Fader => ("Crossfade", format!("{:?}", input.fader_keys)),
+                Choice::Fader => ("Crossfade", input.fader_keys.name().into()),
                 Choice::Reset => ("Reset", String::new()),
             };
             let r = Self::row(i);
@@ -565,7 +595,7 @@ impl Patch {
         let curves: Vec<_> = self.cables.iter().map(|cable| cable.rope.curve()).collect();
         let cord = self.cord.curve();
         let all = |curve: &rope::Curve| (0.0, curve.length());
-        for (curve, k) in curves.iter().zip(self.cables.iter().map(|c| c.clear)).chain([(&cord, 1.0)]) {
+        for (curve, k) in curves.iter().zip(self.cables.iter().map(|c| c.clear * c.shown)).chain([(&cord, 1.0)]) {
             if k > 0.02 {
                 curve.draw(c, all(curve), 8.0, vec2(7.0, 14.0), Paint::from(rgba(0, 0.40 * k)).soft(8.0));
             }
@@ -588,7 +618,12 @@ impl Patch {
             cord.draw(c, (far - 60.0, far), 7.0, Vec2::ZERO, light);
         }
         for i in 0..COUNT {
-            jack(c, self.jack(i), 12.0, color(Control::ALL[i]));
+            if self.cables[i].shown > 0.02 {
+                c.scope(|c| {
+                    c.fade(self.cables[i].shown);
+                    jack(c, self.jack(i), 12.0, color(Control::ALL[i]));
+                });
+            }
         }
         for i in order {
             self.draw_cable(c, i, &curves[i], false);
@@ -597,6 +632,9 @@ impl Patch {
 
     fn draw_cable(&self, c: &mut Canvas, who: usize, curve: &rope::Curve, near: bool) {
         let (cable, color) = (&self.cables[who], color(Control::ALL[who]));
+        if !cable.used {
+            return;
+        }
         let all = (0.0, curve.length());
         if near {
             curve.draw(c, all, 11.0 + 5.0 * cable.clear, Vec2::ZERO, Color::WHITE);
@@ -623,7 +661,7 @@ impl Patch {
 
     fn draw_plugs(&self, c: &mut Canvas) {
         let (order, chosen) = self.order();
-        for i in order {
+        for i in order.into_iter().filter(|&i| self.cables[i].used) {
             let color = rgb(0x37303f).mix(color(Control::ALL[i]), 0.35 + 0.65 * self.cables[i].clear);
             self.draw_plug(c, &self.cables[i], color, Some(i) == chosen);
         }

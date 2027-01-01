@@ -1,4 +1,4 @@
-use super::{DeckTest, EditList, List, SettingsScreen, SongSelect, UpdateScreen, Versus, campaigns};
+use super::{DeckTest, EditList, KeysNews, List, SettingsScreen, SongSelect, UpdateScreen, Versus, campaigns};
 use crate::app::{Cx, Go, Nav, Screen};
 use crate::look::{self, Hang};
 use crate::street::Spot;
@@ -142,6 +142,9 @@ impl Screen for MainMenu {
 
     fn update(&mut self, cx: &mut Cx, dt: f32) -> Go {
         self.t.tick(dt);
+        if cx.settings.keys_known < crate::settings::Settings::KEYS {
+            return Go::Push(Box::<KeysNews>::default());
+        }
         if self.offer.is_none()
             && let Some(release) = cx.update().cloned()
         {

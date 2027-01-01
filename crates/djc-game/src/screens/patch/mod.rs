@@ -23,7 +23,7 @@ use std::f32::consts::TAU;
 /// The mixer, and where the cable of each control leaves it.
 const MIXER: Rect = Rect { x: 96.0, y: 178.0, w: 1728.0, h: 304.0 };
 const COUNT: usize = Control::ALL.len();
-const JACKS: [f32; COUNT] = [163.0, 292.0, 442.0, 584.0, 690.0, 796.0, 932.0, 1074.0, 1224.0, 1382.0];
+const JACKS: [f32; COUNT] = [163.0, 272.0, 364.0, 456.0, 584.0, 690.0, 796.0, 932.0, 1074.0, 1224.0, 1382.0];
 const JACK: f32 = MIXER.y + MIXER.h + 14.0;
 const RECORD: (Vec2, f32) = (vec2(1666.0, 330.0), 121.0);
 /// The mat, and the size of the mouse that lies on it.
@@ -70,6 +70,9 @@ enum Plug {
 struct Cable {
     rope: Rope,
     plug: Plug,
+    /// Whether its control is there, and how much of that shows.
+    used: bool,
+    shown: f32,
     /// How clearly it can be seen, up to 1.
     clear: f32,
     /// Its control is being used, and how much that still shows.
@@ -139,7 +142,7 @@ fn color(control: Control) -> Color {
         Control::Green => theme::GREEN,
         Control::Red => theme::RED,
         Control::Blue => theme::BLUE,
-        Control::FaderLeft | Control::FaderRight => look::ACID,
+        Control::FaderLeft | Control::FaderMiddle | Control::FaderRight => look::ACID,
         Control::EffectsLeft | Control::EffectsRight => rgb(0xf07a12),
         Control::Euphoria => rgb(0x5a6cff),
         Control::Rewind => look::PAPER,
@@ -156,7 +159,7 @@ fn place(control: Control) -> usize {
 fn section(who: usize) -> u8 {
     match Control::ALL[who] {
         Control::Green | Control::Red | Control::Blue => 0,
-        Control::FaderLeft | Control::FaderRight => 1,
+        Control::FaderLeft | Control::FaderMiddle | Control::FaderRight => 1,
         Control::EffectsLeft | Control::EffectsRight => 2,
         Control::Euphoria => 3,
         Control::Rewind => 4,
@@ -167,9 +170,11 @@ fn section(who: usize) -> u8 {
 impl Patch {
     /// `in_song`: a song waits behind it, whose sound must stay as it is.
     pub fn new(cx: &Cx, in_song: bool) -> Self {
-        let cable = |x| Cable {
+        let cable = |(x, control): (f32, Control)| Cable {
             rope: Rope::new(vec2(x, JACK - 600.0), 130.0),
             plug: Plug::Loose,
+            used: control.used(cx.settings.input.fader_keys),
+            shown: if control.used(cx.settings.input.fader_keys) { 1.0 } else { 0.0 },
             clear: 1.0,
             down: false,
             lit: 0.0,
@@ -177,7 +182,7 @@ impl Patch {
         };
         Self {
             t: Timeline::default(),
-            cables: JACKS.into_iter().map(cable).collect(),
+            cables: JACKS.into_iter().zip(Control::ALL).map(cable).collect(),
             cord: Rope::new(vec2(RECORD.0.x, JACK - 600.0), 200.0),
             focus: Focus::Control(place(Control::Green)),
             was: place(Control::Green),
@@ -186,7 +191,7 @@ impl Patch {
             held: vec![],
             spent: None,
             repeat: None,
-            keys: board::keys(&cx.settings.input.bindings),
+            keys: board::keys(&cx.settings.input),
             depth: vec![Spring::new(0.0, 11.0, 0.55); 256],
             waves: vec![],
             drops: vec![],
@@ -207,6 +212,12 @@ impl Patch {
             in_song,
             leave: false,
         }
+    }
+
+    /// With the middle of the crossfader chosen, which needs [`FaderKeys::Three`].
+    pub fn at_crossfader(cx: &Cx) -> Self {
+        let was = place(Control::FaderMiddle);
+        Self { was, focus: Focus::Control(was), ..Self::new(cx, false) }
     }
 
     /// Open for a while, with some buttons pressed and keys held. For pictures.
@@ -276,15 +287,21 @@ impl Patch {
     }
 
     /// The part of the mixer that belongs to a control.
-    fn area(who: usize) -> Rect {
-        let half = |a: usize, b: usize| (JACKS[b] - JACKS[a]) / 2.0;
-        let left = if who == 0 { 60.0 } else { half(who - 1, who) };
-        let right = if who + 1 == COUNT { 70.0 } else { half(who, who + 1) };
+    fn area(&self, who: usize) -> Rect {
+        let half = |other: usize| (JACKS[other] - JACKS[who]).abs() / 2.0;
+        let left = (0..who).rev().find(|&i| self.cables[i].used).map_or(60.0, half);
+        let right = (who + 1..COUNT).find(|&i| self.cables[i].used).map_or(70.0, half);
         Rect::new(JACKS[who] - left, MIXER.y + 30.0, left + right, MIXER.h + 10.0)
     }
 
-    fn control_at(at: Vec2) -> Option<usize> {
-        (0..COUNT).find(|&i| Self::area(i).contains(at))
+    fn control_at(&self, at: Vec2) -> Option<usize> {
+        (0..COUNT).find(|&i| self.cables[i].used && self.area(i).contains(at))
+    }
+
+    /// The next control to the right, or to the left.
+    fn beside(&self, who: usize, right: bool) -> usize {
+        let step = if right { 1 } else { COUNT - 1 };
+        (1..COUNT).map(|n| (who + n * step) % COUNT).find(|&i| self.cables[i].used).unwrap_or(who)
     }
 
     fn row(i: usize) -> Rect {
@@ -351,7 +368,7 @@ impl Patch {
     fn put(&mut self, cx: &mut Cx, who: usize, code: u8) {
         self.ask = None;
         let other = cx.settings.input.bindings.put(Control::ALL[who], code);
-        self.keys = board::keys(&cx.settings.input.bindings);
+        self.keys = board::keys(&cx.settings.input);
         self.fly(who, 0.0);
         if let Some(i) = Control::ALL.iter().position(|c| Some(*c) == other) {
             self.fly(i, BEHIND);
@@ -361,7 +378,7 @@ impl Patch {
 
     /// A key went down.
     fn struck(&mut self, cx: &mut Cx, code: u8) {
-        let bound = cx.settings.input.bindings.control(code);
+        let bound = cx.settings.input.control(code);
         if let Some(at) = self.socket(code) {
             self.waves.push(Wave { at, t: 0.0, color: bound.map_or(look::PAPER, color) });
         }
@@ -376,7 +393,7 @@ impl Patch {
                 return self.cancel(cx);
             }
             // A click is on something in the picture, or stands for itself.
-            if let (true, Some(who)) = (left, Self::control_at(self.pointer)) {
+            if let (true, Some(who)) = (left, self.control_at(self.pointer)) {
                 return if who == ask.who { self.cancel(cx) } else { self.begin(cx, who, false) };
             }
             let meant = self.key_at(self.pointer).filter(|_| left).unwrap_or(code);
@@ -414,7 +431,11 @@ impl Patch {
                 input.mouse.forward = Forward::ALL[(i + d as i32).rem_euclid(n) as usize];
             }
             Choice::Fader => {
-                input.fader_keys = if input.fader_keys == FaderKeys::Tap { FaderKeys::Hold } else { FaderKeys::Tap };
+                let n = FaderKeys::ALL.len() as i32;
+                let i = FaderKeys::ALL.iter().position(|f| *f == input.fader_keys).unwrap_or(0) as i32;
+                let old = input.clone();
+                input.set_fader_keys(FaderKeys::ALL[(i + d as i32).rem_euclid(n) as usize]);
+                self.rewire(cx, &old);
             }
             Choice::Reset => return,
         }
@@ -422,19 +443,31 @@ impl Patch {
         cx.play_sfx(|s| &s.tick);
     }
 
+    /// The cables go where the keys are now, and controls come or go.
+    fn rewire(&mut self, cx: &Cx, old: &InputConfig) {
+        let input = &cx.settings.input;
+        self.keys = board::keys(input);
+        for (cable, control) in self.cables.iter_mut().zip(Control::ALL) {
+            cable.used = control.used(input.fader_keys);
+        }
+        if !self.cables[self.was].used {
+            self.was = self.beside(self.was, false);
+        }
+        let moved = (0..COUNT).filter(|&i| self.cables[i].used);
+        let moved: Vec<usize> = moved.filter(|&i| old.code(Control::ALL[i]) != input.code(Control::ALL[i])).collect();
+        for (n, who) in moved.into_iter().enumerate() {
+            self.fly(who, 0.05 * n as f32);
+        }
+    }
+
     /// Everything on this screen goes back to how it came.
     fn reset(&mut self, cx: &mut Cx) {
         let new = InputConfig::default();
         let input = &mut cx.settings.input;
-        let old = std::mem::take(&mut input.bindings);
-        (input.mouse, input.fader_keys) = (new.mouse, new.fader_keys);
-        let moved = Control::ALL.iter().enumerate().filter(|(_, c)| old.code(**c) != input.bindings.code(**c));
-        let moved: Vec<usize> = moved.map(|m| m.0).collect();
-        self.keys = board::keys(&input.bindings);
-        cx.input.configure(input.clone());
-        for (n, who) in moved.into_iter().enumerate() {
-            self.fly(who, 0.05 * n as f32);
-        }
+        let old = input.clone();
+        (input.bindings, input.mouse, input.fader_keys) = (new.bindings, new.mouse, new.fader_keys);
+        self.rewire(cx, &old);
+        cx.input.configure(cx.settings.input.clone());
         cx.play_sfx(|s| &s.confirm);
     }
 
@@ -447,8 +480,8 @@ impl Patch {
         }
         match (self.focus, nav) {
             (_, Nav::Back) => self.leave = true,
-            (Focus::Control(i), Nav::Left) => self.select(cx, Focus::Control((i + COUNT - 1) % COUNT)),
-            (Focus::Control(i), Nav::Right) => self.select(cx, Focus::Control((i + 1) % COUNT)),
+            (Focus::Control(i), Nav::Left) => self.select(cx, Focus::Control(self.beside(i, false))),
+            (Focus::Control(i), Nav::Right) => self.select(cx, Focus::Control(self.beside(i, true))),
             (Focus::Control(_), Nav::Down) => self.select(cx, Focus::Choice(0)),
             (Focus::Control(i), Nav::Confirm) => self.begin(cx, i, false),
             (Focus::Choice(0), Nav::Up) => self.select(cx, Focus::Control(self.was)),
@@ -505,7 +538,7 @@ impl Patch {
         let mut landed = vec![];
         for i in 0..self.cables.len() {
             let from = self.jack(i);
-            let home = config.bindings.code(Control::ALL[i]).and_then(|c| self.socket(c));
+            let home = config.code(Control::ALL[i]).and_then(|c| self.socket(c));
             let pointer = self.pointer;
             let cable = &mut self.cables[i];
             let to = match (&mut cable.plug, home) {
@@ -534,7 +567,9 @@ impl Patch {
             }
             let want = match to {
                 Some(to) => from.distance(to - vec2(0.0, draw::GRIP)) * 1.012 + 6.0,
-                None => 128.0,
+                None if cable.used => 128.0,
+                // Back into the mixer.
+                None => 20.0,
             };
             let rate = if to.is_some() { 26.0 } else { 14.0 };
             cable.rope.length += (want - cable.rope.length) * (1.0 - (-rate * dt).exp());
@@ -622,7 +657,7 @@ impl Screen for Patch {
         // The cables go in one after another when the screen opens.
         for i in 0..COUNT {
             let due = 0.80 + 0.06 * i as f32;
-            if self.t.t >= due && self.t.t - dt < due {
+            if self.cables[i].used && self.t.t >= due && self.t.t - dt < due {
                 self.fly(i, 0.0);
             }
         }
@@ -635,7 +670,7 @@ impl Screen for Patch {
             }
         }
         for i in self.wires(&cx.settings.input, dt) {
-            let Some(code) = cx.settings.input.bindings.code(Control::ALL[i]) else { continue };
+            let Some(code) = cx.settings.input.code(Control::ALL[i]) else { continue };
             let Some(at) = self.socket(code) else { continue };
             let color = color(Control::ALL[i]);
             self.depth[code as usize].velocity += 16.0;
@@ -654,9 +689,11 @@ impl Screen for Patch {
             }
         }
         for (cable, control) in self.cables.iter_mut().zip(Control::ALL) {
-            cable.down = cx.settings.input.bindings.code(control).is_some_and(|c| self.held.contains(&c));
+            cable.down = cx.settings.input.code(control).is_some_and(|c| self.held.contains(&c));
             cable.lit = if cable.down { 1.0 } else { (cable.lit - dt * 4.0).max(0.0) };
             cable.since += dt;
+            let to = if cable.used { 1.0 } else { 0.0 };
+            cable.shown += (to - cable.shown) * (1.0 - (-16.0 * dt).exp());
         }
         // The section that is chosen stands out from the others. At first, and beside the mixer, all are the same.
         let chosen = match (self.ask, self.focus) {
@@ -744,6 +781,7 @@ mod tests {
     }
 
     const ENTER: u8 = 0x0d;
+    const TEST_ROW: f32 = MIXER.y + 120.0;
 
     #[test]
     fn a_control_gets_the_next_key_and_the_other_one_moves_over() {
@@ -807,15 +845,48 @@ mod tests {
         assert_eq!(clear(&t), [Control::Green, Control::Red, Control::Blue]);
         t.tap(0x25, Some(Button::Left));
         t.wait(1.0);
-        assert_eq!(clear(&t), [Control::FaderLeft, Control::FaderRight]);
+        assert_eq!(clear(&t), [Control::FaderLeft, Control::FaderMiddle, Control::FaderRight]);
         // One that is used shows as well.
-        t.send(Kind::Key { code: b'W', down: true });
+        t.send(Kind::Key { code: code::SPACE, down: true });
         t.wait(1.0);
-        assert_eq!(clear(&t), [Control::FaderLeft, Control::FaderRight, Control::Euphoria]);
-        t.send(Kind::Key { code: b'W', down: false });
+        assert_eq!(clear(&t), [Control::FaderLeft, Control::FaderMiddle, Control::FaderRight, Control::Euphoria]);
+        t.send(Kind::Key { code: code::SPACE, down: false });
         t.tap(0x28, Some(Button::Down));
         t.wait(1.0);
         assert_eq!(clear(&t), Control::ALL);
+    }
+
+    #[test]
+    fn the_middle_of_the_crossfader_comes_and_goes() {
+        let mut t = Test::new();
+        let (middle, left) = (place(Control::FaderMiddle), place(Control::FaderLeft));
+        t.1.select(&mut t.0, Focus::Control(middle));
+        for _ in 0..3 {
+            t.tap(0x28, Some(Button::Down));
+        }
+        assert_eq!(t.1.focus, Focus::Choice(2));
+        t.tap(0x27, Some(Button::Right));
+        t.wait(1.0);
+        assert_eq!(t.0.settings.input.fader_keys, FaderKeys::Two);
+        assert_eq!(t.0.settings.input.code(Control::Euphoria), Some(b'W'));
+        assert!(t.1.cables.iter().enumerate().all(|(i, c)| matches!(c.plug, Plug::In) == (i != middle)));
+        // It cannot be reached by key or pointer.
+        for _ in 0..3 {
+            t.tap(0x26, Some(Button::Up));
+        }
+        assert_eq!(t.1.focus, Focus::Control(left));
+        t.tap(0x27, Some(Button::Right));
+        assert_eq!(t.1.focus, Focus::Control(place(Control::FaderRight)));
+        let at = vec2(JACKS[middle] - 5.0, TEST_ROW);
+        assert_eq!(t.1.control_at(at), Some(left));
+        // And back again.
+        let old = t.0.settings.input.clone();
+        t.1.adjust(&mut t.0, Choice::Fader, -1.0);
+        assert_ne!(t.0.settings.input, old);
+        t.wait(1.0);
+        assert_eq!(t.0.settings.input, InputConfig::default());
+        assert!(t.1.cables.iter().all(|c| matches!(c.plug, Plug::In)));
+        assert_eq!(t.1.control_at(at), Some(middle));
     }
 
     #[test]

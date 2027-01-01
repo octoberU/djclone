@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
     Button(Button),
-    /// Moves the fader to that side, see [`FaderKeys`].
+    /// Moves the fader to that side, or to the middle for 0, see [`FaderKeys`].
     Fader(f32),
     /// Turns the effects dial.
     Effects(f32),
@@ -22,6 +22,8 @@ pub enum Control {
     Red,
     Blue,
     FaderLeft,
+    /// Only with [`FaderKeys::Three`].
+    FaderMiddle,
     FaderRight,
     EffectsLeft,
     EffectsRight,
@@ -33,9 +35,10 @@ pub enum Control {
 impl Control {
     /// From left to right on the picture of the mixer. Their first keys lie in much the same order, so that few
     /// cables cross.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Pause,
         Self::FaderLeft,
+        Self::FaderMiddle,
         Self::FaderRight,
         Self::Green,
         Self::Red,
@@ -52,6 +55,7 @@ impl Control {
             Self::Red => Key::Button(Button::Red),
             Self::Blue => Key::Button(Button::Blue),
             Self::FaderLeft => Key::Fader(-1.0),
+            Self::FaderMiddle => Key::Fader(0.0),
             Self::FaderRight => Key::Fader(1.0),
             Self::EffectsLeft => Key::Effects(-1.0),
             Self::EffectsRight => Key::Effects(1.0),
@@ -61,16 +65,23 @@ impl Control {
         }
     }
 
+    /// Whether there is such a control. One that is not there keeps its key for later, but the key is free.
+    pub fn used(self, style: FaderKeys) -> bool {
+        self != Self::FaderMiddle || style == FaderKeys::Three
+    }
+
+    /// The crossfader is above the buttons: left of it over green, and right over blue.
     fn default_code(self) -> u8 {
         match self {
             Self::Green => b'A',
             Self::Red => b'S',
             Self::Blue => b'D',
             Self::FaderLeft => b'Q',
+            Self::FaderMiddle => b'W',
             Self::FaderRight => b'E',
             Self::EffectsLeft => b'Z',
             Self::EffectsRight => b'C',
-            Self::Euphoria => b'W',
+            Self::Euphoria => code::SPACE,
             Self::Rewind => b'R',
             Self::Pause => code::ESCAPE,
         }
@@ -87,6 +98,7 @@ pub mod code {
     pub const WHEEL_UP: u8 = 0x0e;
     pub const WHEEL_DOWN: u8 = 0x0f;
     pub const ESCAPE: u8 = 0x1b;
+    pub const SPACE: u8 = 0x20;
 
     /// Whether it is on the mouse.
     pub fn mouse(code: u8) -> bool {
@@ -206,16 +218,73 @@ impl KeyMap {
         other
     }
 
+    /// Where euphoria is while the middle of the crossfader has no key.
+    const EUPHORIA_WITHOUT: u8 = b'W';
+
+    /// Goes along with another way to move the crossfader. Keys that the player chose stay as they are.
+    pub(crate) fn restyle(&mut self, to: FaderKeys) {
+        let (middle, euphoria) = (self.code(Control::FaderMiddle), self.code(Control::Euphoria));
+        let first = (Some(Control::FaderMiddle.default_code()), Some(Control::Euphoria.default_code()));
+        if to == FaderKeys::Three {
+            self.find_middle();
+        } else if (middle, euphoria) == first {
+            self.0.remove(&Control::FaderMiddle);
+            self.0.insert(Control::Euphoria, Self::EUPHORIA_WITHOUT);
+        }
+    }
+
+    /// The keys between those for left and right, if they are in one row, from the middle on.
+    fn between(&self) -> Vec<u8> {
+        let sides = (self.code(Control::FaderLeft), self.code(Control::FaderRight));
+        let (Some(left), Some(right)) = sides else { return vec![] };
+        // The arrows, whose middle is down.
+        if (left, right) == (0x25, 0x27) {
+            return vec![0x28, 0x26];
+        }
+        for row in [&b"1234567890"[..], b"QWERTYUIOP", b"ASDFGHJKL", b"ZXCVBNM"] {
+            let place = |code| row.iter().position(|&c| c == code);
+            if let (Some(a), Some(b)) = (place(left), place(right)) {
+                let mut keys: Vec<usize> = (a.min(b) + 1..a.max(b)).collect();
+                keys.sort_by_key(|i| (2 * i).abs_diff(a + b));
+                return keys.into_iter().map(|i| row[i]).collect();
+            }
+        }
+        vec![]
+    }
+
+    /// Gives the middle of the crossfader a key if it has none.
+    fn find_middle(&mut self) {
+        if self.code(Control::FaderMiddle).is_some() {
+            return;
+        }
+        if let Some(code) = self.between().into_iter().find(|&c| self.control(c).is_none()) {
+            self.0.insert(Control::FaderMiddle, code);
+            return;
+        }
+        let euphoria = Control::Euphoria.default_code();
+        if self.code(Control::Euphoria) == Some(Self::EUPHORIA_WITHOUT) && self.control(euphoria).is_none() {
+            self.0.insert(Control::Euphoria, euphoria);
+        }
+        let near = [Control::FaderMiddle.default_code(), b'X', b'2', b'F', b'V'];
+        let free = near.into_iter().chain(b'A'..=b'Z').find(|&c| self.control(c).is_none());
+        if let Some(code) = free {
+            self.0.insert(Control::FaderMiddle, code);
+        }
+    }
+
     /// A file that was edited by hand can have anything in it. What makes no sense goes back to its first key, or to
-    /// none if that one is taken.
-    pub fn sane(mut self) -> Self {
+    /// none if that one is taken. One from before the middle of the crossfader had a key gets one.
+    pub fn sane(mut self, style: FaderKeys) -> Self {
         let mut taken = vec![];
         self.0.retain(|_, code| {
             let fine = code::usable(*code) && !taken.contains(code);
             taken.push(*code);
             fine
         });
-        for c in Control::ALL {
+        if style == FaderKeys::Three {
+            self.find_middle();
+        }
+        for c in Control::ALL.into_iter().filter(|c| c.used(style)) {
             if self.code(c).is_none() && self.control(c.default_code()).is_none() {
                 self.0.insert(c, c.default_code());
             }
@@ -231,8 +300,8 @@ impl KeyMap {
     }
 
     /// What a key does when it goes down.
-    pub(crate) fn find(&self, code: u8, hands: Hands) -> Option<Key> {
-        let game = self.control(code).map(Control::key);
+    pub(crate) fn find(&self, code: u8, hands: Hands, style: FaderKeys) -> Option<Key> {
+        let game = self.control(code).filter(|c| c.used(style)).map(Control::key);
         match hands {
             Hands::Menu if code::mouse(code) => None,
             Hands::Menu | Hands::Binding => menu(code).or(game).or_else(|| {
@@ -282,11 +351,34 @@ impl Hands {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FaderKeys {
-    /// One position for each press, where it stays.
+    /// A key for each position, where it stays. Files from before this was there have `tap` if nothing was chosen.
     #[default]
-    Tap,
+    #[serde(alias = "tap")]
+    Three,
+    /// One position further for each press, where it stays.
+    Two,
     /// To one side while held, and back to the middle.
     Hold,
+}
+
+impl FaderKeys {
+    pub const ALL: [Self; 3] = [Self::Three, Self::Two, Self::Hold];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Three => "3 keys",
+            Self::Two => "2 keys",
+            Self::Hold => "Hold",
+        }
+    }
+
+    /// Where the fader goes from `at` when a key goes down. `side` is from [`Key::Fader`].
+    pub fn press(self, at: f32, side: f32) -> f32 {
+        match self {
+            Self::Three => side,
+            Self::Two | Self::Hold => (at + side).clamp(-1.0, 1.0),
+        }
+    }
 }
 
 /// The movements of the mouse that turn the platter forward. Both ways to rub work, see [`crate::Lean`].
@@ -371,12 +463,13 @@ mod tests {
     #[test]
     fn odd_files_are_put_right() {
         let map: KeyMap = serde_json::from_str(r#"{"green":83,"red":83,"blue":255,"pause":80}"#).unwrap();
-        let map = map.sane();
+        let map = map.sane(FaderKeys::Three);
         assert_eq!(map.code(Control::Green), Some(b'S'));
         assert_eq!(map.code(Control::Red), None, "its first key is taken");
         assert_eq!(map.code(Control::Blue), Some(b'D'));
         assert_eq!(map.code(Control::Pause), Some(b'P'));
-        assert_eq!(map.code(Control::Euphoria), Some(b'W'));
+        assert_eq!(map.code(Control::Euphoria), Some(code::SPACE));
+        assert_eq!(map.code(Control::FaderMiddle), Some(b'W'));
         let text = serde_json::to_string(&KeyMap::default()).unwrap();
         assert_eq!(serde_json::from_str::<KeyMap>(&text).unwrap(), KeyMap::default());
     }
@@ -388,19 +481,89 @@ mod tests {
         map.put(Control::Green, 0x25);
         map.put(Control::Blue, code::LEFT_BUTTON);
         map.put(Control::Red, b'D');
-        assert_eq!(map.find(0x25, Hands::Menu), button(Button::Left));
-        assert_eq!(map.find(0x25, Hands::Keys), button(Button::Green));
-        assert_eq!(map.find(code::LEFT_BUTTON, Hands::Menu), None, "that is a click");
-        assert_eq!(map.find(code::LEFT_BUTTON, Hands::Keys), None);
-        assert_eq!(map.find(code::LEFT_BUTTON, Hands::KeysAndMouse), button(Button::Blue));
+        assert_eq!(map.find(0x25, Hands::Menu, FaderKeys::Three), button(Button::Left));
+        assert_eq!(map.find(0x25, Hands::Keys, FaderKeys::Three), button(Button::Green));
+        assert_eq!(map.find(code::LEFT_BUTTON, Hands::Menu, FaderKeys::Three), None, "that is a click");
+        assert_eq!(map.find(code::LEFT_BUTTON, Hands::Keys, FaderKeys::Three), None);
+        assert_eq!(map.find(code::LEFT_BUTTON, Hands::KeysAndMouse, FaderKeys::Three), button(Button::Blue));
         let blue = map.in_menus(Control::Blue).unwrap();
         assert_ne!(blue, b'D');
         assert!(map.watched().contains(&blue));
-        assert_eq!(map.find(blue, Hands::Menu), button(Button::Blue));
-        assert_eq!(map.find(blue, Hands::KeysAndMouse), None);
-        assert_eq!(map.find(code::ESCAPE, Hands::Menu), button(Button::Back));
-        assert_eq!(map.find(code::ESCAPE, Hands::Keys), button(Button::Start));
+        assert_eq!(map.find(blue, Hands::Menu, FaderKeys::Three), button(Button::Blue));
+        assert_eq!(map.find(blue, Hands::KeysAndMouse, FaderKeys::Three), None);
+        assert_eq!(map.find(code::ESCAPE, Hands::Menu, FaderKeys::Three), button(Button::Back));
+        assert_eq!(map.find(code::ESCAPE, Hands::Keys, FaderKeys::Three), button(Button::Start));
         map.put(Control::Pause, b'P');
-        assert_eq!(map.find(code::ESCAPE, Hands::Keys), button(Button::Back), "still leaves the song");
+        assert_eq!(
+            map.find(code::ESCAPE, Hands::Keys, FaderKeys::Three),
+            button(Button::Back),
+            "still leaves the song"
+        );
+    }
+
+    /// As it was saved before the middle of the crossfader had a key.
+    fn old(change: impl Fn(&mut KeyMap)) -> KeyMap {
+        let mut map = KeyMap::default();
+        map.0.remove(&Control::FaderMiddle);
+        map.put(Control::Euphoria, b'W');
+        change(&mut map);
+        map
+    }
+
+    #[test]
+    fn older_files_get_a_key_for_the_middle() {
+        assert_eq!(old(|_| {}).sane(FaderKeys::Three), KeyMap::default());
+        assert_eq!(old(|_| {}).sane(FaderKeys::Hold), old(|_| {}), "nothing changes without it");
+        // What the player chose stays, and the middle goes beside it.
+        let chosen = old(|m| _ = m.put(Control::Green, code::SPACE));
+        let map = chosen.clone().sane(FaderKeys::Three);
+        assert_eq!(map.code(Control::FaderMiddle), Some(b'X'));
+        assert!(chosen.0.iter().all(|(c, code)| map.code(*c) == Some(*code)));
+    }
+
+    #[test]
+    fn the_middle_goes_between_the_other_two() {
+        let middle = |left, right, taken: Option<u8>| {
+            let map = old(|m| {
+                m.put(Control::FaderLeft, left);
+                m.put(Control::FaderRight, right);
+                taken.into_iter().for_each(|code| _ = m.put(Control::Rewind, code));
+            });
+            let map = map.sane(FaderKeys::Three);
+            (map.code(Control::FaderMiddle).unwrap(), map.code(Control::Euphoria).unwrap())
+        };
+        // Nothing has to make room there.
+        assert_eq!(middle(b'J', b'L', None), (b'K', b'W'));
+        assert_eq!(middle(b'1', b'5', None), (b'3', b'W'));
+        assert_eq!(middle(b'1', b'5', Some(b'3')), (b'2', b'W'));
+        assert_eq!(middle(0x25, 0x27, None), (0x28, b'W'));
+        assert_eq!(middle(b'J', b'K', None), (b'W', code::SPACE), "no room between them");
+    }
+
+    #[test]
+    fn going_through_the_styles_loses_no_keys() {
+        for map in [
+            KeyMap::default(),
+            old(|m| _ = m.put(Control::Green, code::SPACE)).sane(FaderKeys::Three),
+            old(|m| _ = m.put(Control::Euphoria, b'G')).sane(FaderKeys::Three),
+        ] {
+            let mut now = map.clone();
+            for style in [FaderKeys::Two, FaderKeys::Hold, FaderKeys::Three] {
+                now.restyle(style);
+            }
+            assert_eq!(now, map);
+        }
+        let mut map = KeyMap::default();
+        map.restyle(FaderKeys::Two);
+        assert_eq!(map, old(|_| {}), "all as it was");
+    }
+
+    #[test]
+    fn a_middle_that_is_not_there_does_nothing() {
+        let mut map = KeyMap::default();
+        map.put(Control::Euphoria, b'G');
+        map.restyle(FaderKeys::Two);
+        assert_eq!(map.find(b'W', Hands::Keys, FaderKeys::Two), None);
+        assert_eq!(map.find(b'W', Hands::Keys, FaderKeys::Three), Some(Key::Fader(0.0)));
     }
 }

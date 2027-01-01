@@ -1,6 +1,6 @@
 //! Where every key is on the picture of the keyboard.
 
-use djc_input::{KeyMap, code};
+use djc_input::{InputConfig, code};
 use djc_ui::{Rect, Vec2, vec2};
 
 /// Size of a key, and the top left corner of the keyboard.
@@ -113,7 +113,7 @@ const ROWS: [&[(u8, f32)]; 6] = [
 ];
 
 /// The keys of the picture, as on the player's own keyboard, and then the others that are in use.
-pub fn keys(map: &KeyMap) -> Vec<(u8, Rect)> {
+pub fn keys(config: &InputConfig) -> Vec<(u8, Rect)> {
     let mut all = vec![];
     let european = code::european();
     let mut add = |code: u8, x: f32, y: usize, w: f32, h: f32| {
@@ -142,7 +142,7 @@ pub fn keys(map: &KeyMap) -> Vec<(u8, Rect)> {
     }
     let mut free = 0;
     for control in djc_input::Control::ALL {
-        if let Some(code) = map.code(control).filter(|&c| !code::mouse(c) && all.iter().all(|k| k.0 != c)) {
+        if let Some(code) = config.code(control).filter(|&c| !code::mouse(c) && all.iter().all(|k| k.0 != c)) {
             let (column, row) = (free / 6, free % 6);
             let at = LOOSE + vec2(column as f32 * (UNIT + 4.0), row as f32 * UNIT);
             all.push((code, Rect::new(at.x, at.y, UNIT, UNIT)));
@@ -159,9 +159,9 @@ mod tests {
 
     #[test]
     fn every_key_is_there_once_and_the_rows_are_full() {
-        let mut map = KeyMap::default();
-        map.put(Control::Green, 0x65);
-        let all = keys(&map);
+        let mut config = InputConfig::default();
+        config.bindings.put(Control::Green, 0x65);
+        let all = keys(&config);
         for (i, k) in all.iter().enumerate().filter(|k| k.1.0 != 0) {
             assert!(code::usable(k.0), "{:x}", k.0);
             assert!(all[..i].iter().all(|o| o.0 != k.0), "{:x}", k.0);

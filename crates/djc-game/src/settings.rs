@@ -53,6 +53,13 @@ pub struct Settings {
     /// The power deck for the campaign and for battles with them.
     pub deck: Option<Power>,
     pub input: InputConfig,
+    /// The last change of the keys that the player knows about, see [`Settings::KEYS`]. Older files have none.
+    #[serde(default = "no_keys")]
+    pub keys_known: u8,
+}
+
+fn no_keys() -> u8 {
+    0
 }
 
 impl Default for Settings {
@@ -78,6 +85,7 @@ impl Default for Settings {
             skill: 1,
             deck: None,
             input: InputConfig::default(),
+            keys_known: Self::KEYS,
         }
     }
 }
@@ -85,6 +93,8 @@ impl Default for Settings {
 impl Settings {
     /// Limit for both delays, in milliseconds.
     pub const MOST_DELAY: f32 = 300.0;
+    /// 1: the crossfader has a key for each position. Raise it to tell players with keys of their own about a change.
+    pub const KEYS: u8 = 1;
 
     /// A missing file means defaults. A broken one is renamed, so nothing is lost.
     pub fn load(path: &Path) -> Self {
@@ -115,13 +125,21 @@ impl Settings {
         fix(&mut self.sfx, 0.0, 1.0, 0.7);
         fix(&mut self.lane_speed, 0.5, 2.5, 1.0);
         fix(&mut self.input.mouse.sensitivity, Mouse::LEAST, Mouse::MOST, 1.0);
-        self.input.bindings = std::mem::take(&mut self.input.bindings).sane();
+        self.input.bindings = std::mem::take(&mut self.input.bindings).sane(self.input.fader_keys);
+        if !self.input.own_keys() {
+            self.keys_known = Self::KEYS;
+        }
         self.skill = self.skill.min(crate::screens::SKILLS - 1);
         self.player = self.player.trim().chars().take(10).collect();
         if self.player.is_empty() {
             self.player = "PLAYER".into();
         }
         self
+    }
+
+    #[cfg(test)]
+    pub fn parse(file: &str) -> Self {
+        serde_json::from_str::<Self>(file).unwrap().sane()
     }
 
     pub fn backend(&self) -> Backend {
@@ -142,6 +160,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use djc_input::{Control, FaderKeys, code};
 
     #[test]
     fn old_and_odd_files_still_load() {
@@ -152,6 +171,15 @@ mod tests {
         let old = r#"{"master":0.5,"input":{"flipped":true,"keys":[[65,{"button":"green"}],[74,{"platter":-6}]]}}"#;
         let s = serde_json::from_str::<Settings>(old).unwrap().sane();
         assert_eq!((s.master, s.input.flipped, s.input.bindings), (0.5, true, djc_input::KeyMap::default()));
+        // Nobody had chosen the style that every file had, so it makes way for the new one. Others stay.
+        let style = |name: &str| {
+            let file = format!(r#"{{"input":{{"fader_keys":"{name}","bindings":{{"euphoria":87}}}}}}"#);
+            let s = serde_json::from_str::<Settings>(&file).unwrap().sane();
+            (s.input.fader_keys, s.input.code(Control::FaderMiddle), s.input.code(Control::Euphoria))
+        };
+        assert_eq!(style("tap"), (FaderKeys::Three, Some(b'W'), Some(code::SPACE)));
+        assert_eq!(style("two"), (FaderKeys::Two, None, Some(b'W')));
+        assert_eq!(style("hold"), (FaderKeys::Hold, None, Some(b'W')));
         let all = serde_json::to_string(&Settings::default()).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&all).unwrap(), Settings::default());
     }

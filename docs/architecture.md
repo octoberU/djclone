@@ -117,6 +117,8 @@ Controls in `widgets.rs` are immediate mode and belong in `Screen::draw`. The tu
 
 `Screen::hands` says what keyboard and mouse are for. In menus Enter, Esc and the arrows always work, whatever the player put on them. In a song the player's own keys come first, and the mouse is held and turns the platter unless somebody plays with a controller. `screens/patch` is where keys are chosen, and gets every key as `Kind::Key`.
 
+Keys move the crossfader in one of the `FaderKeys` styles. With three keys, its middle is a control of its own (`Control::FaderMiddle`), which the other styles do not have; go through `InputConfig::code` and `control`, which know that. `Settings::keys_known` is for telling players with keys of their own about such a change once (`screens/keys_news.rs`).
+
 ## Editor
 
 `Document` holds a `Project` and its undo history. All changes go through `Document::edit`. Charts are in `Arc`s, so an undo step is a full copy of the project. `project.json` belongs to the editor; `song.json` and the charts are written from it, `song.json` last.
