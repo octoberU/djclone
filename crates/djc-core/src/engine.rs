@@ -624,6 +624,12 @@ impl Session {
         }
         5.0
     }
+    /// 0 to 1 from the last star to the score of a flawless run.
+    pub fn beyond_stars(&self) -> f32 {
+        let last = self.rules.stars[4];
+        let f = self.score as f64 / self.max_score.max(1) as f64;
+        ((f - last) / (1.0 - last)).clamp(0.0, 1.0) as f32
+    }
 
     pub fn stats(&self) -> Stats {
         let hit = |p: Phase| matches!(p, Phase::Hit | Phase::Active) as u32;

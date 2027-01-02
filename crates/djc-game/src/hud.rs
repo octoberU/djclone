@@ -25,7 +25,11 @@ pub struct Hud {
     tag_time: Timeline,
     popup: Option<Popup>,
     shown: f32,
+    /// Level of the meter, up to 6: the stars and the cell above them. It eases toward the progress and never quite
+    /// arrives, so it cannot say which stars are lit.
     stars: f32,
+    /// Stars that are earned.
+    lit: usize,
     star_pop: Timeline,
     streak_in: f32,
     streak: u32,
@@ -55,6 +59,7 @@ impl Hud {
             popup: None,
             shown: 0.0,
             stars: 0.0,
+            lit: 0,
             star_pop: Timeline { t: 9.0 },
             streak_in: 0.0,
             streak: 0,
@@ -99,7 +104,8 @@ impl Hud {
         if (s.score() as f32 - self.shown).abs() < 2.0 {
             self.shown = s.score() as f32;
         }
-        toward(&mut self.stars, s.star_progress(), 5.0);
+        toward(&mut self.stars, s.star_progress() + s.beyond_stars(), 5.0);
+        self.lit = s.star_progress().floor() as usize;
         toward(&mut self.streak_in, (s.streak() >= SHOW_STREAK) as u8 as f32, 14.0);
         // Keep the last number while the box folds away.
         if s.streak() >= SHOW_STREAK {
@@ -173,7 +179,8 @@ impl Hud {
         });
     }
 
-    /// Seven cells: blank, five stars, blank. A glass block rises from the bottom.
+    /// Seven cells: blank, five stars, blank. A glass block rises from the bottom. The last cell is full at the score of
+    /// a flawless run.
     fn star_meter(&self, c: &mut Canvas) {
         let front = [vec2(438.5, 588.0), vec2(519.0, 583.0), vec2(525.5, 970.0), vec2(479.0, 986.0)];
         let side = [vec2(414.0, 590.0), front[0], front[3], vec2(463.5, 977.0)];
@@ -208,8 +215,9 @@ impl Hud {
         }
         // The blank cell and the first star share the first star's worth of progress.
         let cells = if self.stars < 1.0 { self.stars * 2.0 } else { 1.0 + self.stars };
-        let below = (cells.min(6.0) as usize).min(5);
-        let y = lines[7 - below] + (lines[6 - below] - lines[7 - below]) * (cells.min(6.0) - below as f32);
+        let cells = cells.min(7.0);
+        let below = (cells as usize).min(6);
+        let y = lines[7 - below] + (lines[6 - below] - lines[7 - below]) * (cells - below as f32);
         let fill = (size.y - y).max(24.0);
         let edge = rgb(0x3a8cff);
         let y = size.y - fill;
@@ -245,9 +253,8 @@ impl Hud {
         panel(c, vec2(30.0, fill), left, |c| glass(c, 30.0, 0x0e1a78));
         panel(c, vec2(size.x, fill), face, |c| {
             glass(c, size.x, 0x1c2088);
-            for i in 0..self.stars.floor() as usize {
-                let pop =
-                    if i + 1 == self.stars.floor() as usize { 1.0 + 0.9 * self.star_pop.pulse(0.0, 0.5) } else { 1.0 };
+            for i in 0..self.lit {
+                let pop = if i + 1 == self.lit { 1.0 + 0.9 * self.star_pop.pulse(0.0, 0.5) } else { 1.0 };
                 let middle = (lines[5 - i] + lines[6 - i]) / 2.0 + 2.0;
                 c.star(
                     vec2(50.0, middle - (size.y - fill)),
@@ -365,5 +372,32 @@ impl Hud {
                 y += 40.0;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use djc_core::{Chart, Lane, Note, NoteKind, PPQ, Rules, TempoMap, perfect_run};
+
+    #[test]
+    fn the_meter_lights_every_star_that_is_earned() {
+        let notes = (2..40).map(|i| Note { tick: i * PPQ, lane: Lane::Red, kind: NoteKind::Tap }).collect();
+        let chart = Chart { notes, ..Default::default() }.compile(&TempoMap::constant(120.0, 0.0)).unwrap();
+        let chart = std::sync::Arc::new(chart);
+        let mut s = Session::new(chart.clone(), Rules::default());
+        let mut hud = Hud::new(SongTag { tracks: vec![] });
+        for input in perfect_run(&chart) {
+            s.input(input);
+            hud.update(1.0 / 60.0, &s);
+            assert_eq!(hud.lit, s.stats().stars as usize);
+            assert!(hud.lit == 5 || s.beyond_stars() == 0.0);
+        }
+        s.advance(chart.end + 1.0);
+        assert_eq!(s.beyond_stars(), 1.0, "a flawless run fills the last cell");
+        // However long it has, the level stays below the top.
+        (0..600).for_each(|_| hud.update(1.0 / 60.0, &s));
+        assert_eq!(hud.lit, 5);
+        assert!((5.99..=6.0).contains(&hud.stars));
     }
 }
